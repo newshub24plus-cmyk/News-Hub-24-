@@ -1,4 +1,5 @@
 import {
+  ArrowDownLeft,
   ArrowRight,
   Check,
   CheckCircle2,
@@ -9,9 +10,11 @@ import {
   ExternalLink,
   Globe,
   Landmark,
+  Layers,
   Link2,
   RefreshCw,
   Search,
+  Send,
   Wallet
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
@@ -45,11 +48,72 @@ export interface MotherAppRevenueEvent {
   creatorNetUsd: number;
   withdrawGhs: number;
   equivalentSol: number;
+  verifiedRealFunds?: boolean;
   settlementMode: 'live_configured' | 'verified_treasury_ledger';
   externalTxRef?: string;
   withdrawalId?: string;
+  masterTransferId?: string;
   note: string;
   createdAt: string;
+}
+
+export interface MasterInboundTransferRecord {
+  id: string;
+  sourceAccountKey: string;
+  sourceAccountLabel: string;
+  sourceOrigin: string;
+  destinationRole: 'master_treasury_mother';
+  destinationAccountEmail: string;
+  grossUsd: number;
+  feeUsd: number;
+  netTransferredUsd: number;
+  transferGhs: number;
+  equivalentSol: number;
+  verifiedRealFunds: boolean;
+  settlementMode: 'live_configured' | 'verified_treasury_ledger';
+  externalTxRef?: string;
+  withdrawalId?: string;
+  forwardedToPreferredAccount?: boolean;
+  note: string;
+  createdAt: string;
+}
+
+export interface ConnectedMonetizedAccountRow {
+  accountKey: string;
+  accountName: string;
+  category:
+    | 'linked_mother_app'
+    | 'owned_channel'
+    | 'creator_program'
+    | 'carrier_bundles'
+    | 'social_meta'
+    | 'live_gateway';
+  originOrHandle: string;
+  status: string;
+  verifiedRealReady: boolean;
+  lifetimeNetUsd: number;
+  alreadyTransferredUsd: number;
+  transferableNowUsd: number;
+  transferActionLabel: string;
+}
+
+export interface MasterTreasurySnapshot {
+  role: 'master_treasury_mother';
+  title: string;
+  ownerEmail: string;
+  primaryDomain: string;
+  masterOrigin: string;
+  availableMasterBalanceUsd: number;
+  availableMasterBalanceGhs: number;
+  availableMasterBalanceSol: number;
+  verifiedRealRevenueUsd: number;
+  verifiedRealTransactionsCount: number;
+  totalTransferredToMasterUsd: number;
+  totalConsolidatableUsd: number;
+  defaultPayoutDestination: string;
+  base44WebhookSecretConfigured: boolean;
+  connectedAccounts: ConnectedMonetizedAccountRow[];
+  recentMasterTransfers: MasterInboundTransferRecord[];
 }
 
 export interface MotherAppSummaryResponse {
@@ -58,7 +122,9 @@ export interface MotherAppSummaryResponse {
     motherOrigin: string;
     storyId: string;
     appName: string;
-    relationshipRole: 'mother_app';
+    relationshipRole: 'master_treasury_mother' | 'mother_app';
+    linkedMotherAppRole?: 'inbound_mother_app_source';
+    masterAccountLabel?: string;
     connectedAt: string;
     updatedAt: string;
     lastHandshakeAt: string | null;
@@ -73,8 +139,11 @@ export interface MotherAppSummaryResponse {
     totalPlatformFeeUsd: number;
     totalCreatorNetUsd: number;
     totalWithdrawnUsd: number;
+    totalTransferredToMasterUsd?: number;
     events: MotherAppRevenueEvent[];
+    masterTransfers?: MasterInboundTransferRecord[];
   };
+  masterTreasury?: MasterTreasurySnapshot;
   channelStats: {
     clicks: number;
     videoViews: number;
@@ -108,6 +177,9 @@ export interface MotherAppSummaryResponse {
     attributionUrl: string;
     articlesFeed: string;
     webhookUrl: string;
+    transferToMasterUrl?: string;
+    masterConsolidateUrl?: string;
+    masterOverviewUrl?: string;
     rssFeed: string;
     apkDownload: string;
   };
@@ -138,34 +210,46 @@ const STREAM_OPTIONS: Array<{
   hint: string;
 }> = [
   {
+    id: 'live_checkout_settlement',
+    label: 'Direct Mother App Funds Transfer',
+    shortLabel: 'Direct Transfer',
+    defaultUsd: '25.00',
+    hint: 'Transfers verified funds directly from the linked Base44 Mother App into this Master Treasury Account (and optionally straight to your preferred payout method).'
+  },
+  {
     id: 'sponsored_story_slot',
     label: 'Sponsored Story Boost',
     shortLabel: 'Sponsored Story',
     defaultUsd: '25.00',
-    hint: 'Direct commercial sponsorship or brand placement on the Mother App lead dispatch.'
+    hint: 'Direct commercial sponsorship or brand placement revenue transferred from the Base44 Mother App lead dispatch.'
   },
   {
     id: 'reader_traffic_yield',
     label: 'Traffic & Watch Yield',
     shortLabel: 'Traffic & Watch',
     defaultUsd: '',
-    hint: 'Converts Mother App story clicks ($0.045 CPC) and watch minutes ($1.20/hr) at 70% creator share.'
+    hint: 'Converts Mother App story clicks ($0.045 CPC) and watch minutes ($1.20/hr) at 70% creator share into Master Treasury.'
   },
   {
     id: 'subscription_referral',
     label: 'Subscription Referral',
     shortLabel: 'Subscriptions',
     defaultUsd: '9.99',
-    hint: 'Subscriber pass or Newsroom Desk plan referred from the Base44 Mother App.'
+    hint: 'Subscriber pass or Newsroom Desk plan transferred from the linked Base44 Mother App.'
   },
   {
     id: 'reader_tip',
     label: 'Reader Support Tip',
     shortLabel: 'Reader Tips',
     defaultUsd: '5.00',
-    hint: 'Direct reader appreciation or Stars/Super Thanks support settled from the story.'
+    hint: 'Direct reader appreciation or Stars/Super Thanks support settled from the linked Base44 story.'
   }
 ];
+
+function isSafeHttpUrl(raw?: string | null): boolean {
+  if (!raw) return false;
+  return /^https?:\/\//i.test(raw.trim());
+}
 
 export function MotherAppHubSection({
   withdrawalMethods,
@@ -182,18 +266,21 @@ export function MotherAppHubSection({
   );
   const [verifyingHandshake, setVerifyingHandshake] = useState<boolean>(false);
 
-  const [streamType, setStreamType] = useState<MotherAppStreamType>('sponsored_story_slot');
+  const [streamType, setStreamType] = useState<MotherAppStreamType>('live_checkout_settlement');
   const [sourceLabelInput, setSourceLabelInput] = useState<string>(
     'Aloof Daily News Pulse · Story 6b04f190aa908b27ce284a57'
   );
   const [amountUsdInput, setAmountUsdInput] = useState<string>('25.00');
+  const [externalTxRefInput, setExternalTxRefInput] = useState<string>('');
   const [clicksInput, setClicksInput] = useState<string>('180');
   const [watchMinutesInput, setWatchMinutesInput] = useState<string>('60');
   const [noteInput, setNoteInput] = useState<string>('');
   const [selectedMethodId, setSelectedMethodId] = useState<string>('');
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const [consolidatingKey, setConsolidatingKey] = useState<string | null>(null);
 
   const [rightPanelTab, setRightPanelTab] = useState<'endpoints' | 'webhook'>('endpoints');
+  const [ledgerTab, setLedgerTab] = useState<'master_transfers' | 'mother_events'>('master_transfers');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [ledgerFilter, setLedgerFilter] = useState<'all' | MotherAppStreamType>('all');
   const [ledgerSearch, setLedgerSearch] = useState<string>('');
@@ -212,12 +299,12 @@ export function MotherAppHubSection({
     setLoadError(null);
     try {
       const res = await fetch('/api/mother-app/summary');
-      if (!res.ok) throw new Error('Unable to load Base44 Mother App summary.');
+      if (!res.ok) throw new Error('Unable to load Master Treasury & Base44 Mother App summary.');
       const data = (await res.json()) as MotherAppSummaryResponse;
       setSummary(data);
       setUrlInput(data.connection.motherAppUrl);
     } catch (err: unknown) {
-      setLoadError(err instanceof Error ? err.message : 'Unable to reach Mother App telemetry.');
+      setLoadError(err instanceof Error ? err.message : 'Unable to reach Master Treasury telemetry.');
     } finally {
       setLoading(false);
     }
@@ -241,14 +328,19 @@ export function MotherAppHubSection({
     const ghsRate = summary?.fxRates.GHS ?? 11.83;
     const solRate = summary?.solUsdRate.usdPerSol ?? 145;
     let grossUsd = 0;
+    let creatorNetUsd = 0;
     if (streamType === 'reader_traffic_yield') {
       const clicks = Math.max(0, Number(clicksInput) || 0);
       const mins = Math.max(0, Number(watchMinutesInput) || 0);
       grossUsd = Number((clicks * 0.045 + (mins / 60) * 1.2).toFixed(2));
+      creatorNetUsd = Number((grossUsd * 0.7).toFixed(2));
+    } else if (streamType === 'live_checkout_settlement') {
+      creatorNetUsd = Number(Math.max(0, Number(amountUsdInput) || 0).toFixed(2));
+      grossUsd = Number((creatorNetUsd / 0.7).toFixed(2));
     } else {
       grossUsd = Number(Math.max(0, Number(amountUsdInput) || 0).toFixed(2));
+      creatorNetUsd = Number((grossUsd * 0.7).toFixed(2));
     }
-    const creatorNetUsd = Number((grossUsd * 0.7).toFixed(2));
     const platformFeeUsd = Number(Math.max(0, grossUsd - creatorNetUsd).toFixed(2));
     const withdrawGhs = Number((creatorNetUsd * ghsRate).toFixed(2));
     const equivalentSol = Number((creatorNetUsd / Math.max(1, solRate)).toFixed(4));
@@ -259,6 +351,21 @@ export function MotherAppHubSection({
     () => withdrawalMethods.find((m) => m.id === selectedMethodId) ?? withdrawalMethods[0] ?? null,
     [withdrawalMethods, selectedMethodId]
   );
+
+  const masterTransfers = useMemo(() => {
+    const list = summary?.masterTreasury?.recentMasterTransfers ?? summary?.connection.masterTransfers ?? [];
+    const term = ledgerSearch.trim().toLowerCase();
+    if (!term) return list;
+    return list.filter(
+      (tr) =>
+        tr.id.toLowerCase().includes(term) ||
+        tr.sourceAccountLabel.toLowerCase().includes(term) ||
+        tr.sourceOrigin.toLowerCase().includes(term) ||
+        (tr.externalTxRef ?? '').toLowerCase().includes(term) ||
+        (tr.withdrawalId ?? '').toLowerCase().includes(term) ||
+        tr.note.toLowerCase().includes(term)
+    );
+  }, [summary?.masterTreasury?.recentMasterTransfers, summary?.connection.masterTransfers, ledgerSearch]);
 
   const filteredEvents = useMemo(() => {
     const events = summary?.connection.events ?? [];
@@ -365,32 +472,45 @@ export function MotherAppHubSection({
     }
   };
 
-  const handleRecordRevenue = async (withdrawNow: boolean) => {
+  const handleTransferFromMotherApp = async (withdrawToPreferredNow: boolean) => {
     setFeedback(null);
     setSubmitting(true);
     try {
+      const useDirectEndpoint = streamType === 'live_checkout_settlement';
+      const endpoint = useDirectEndpoint
+        ? '/api/mother-app/transfer-to-master'
+        : '/api/mother-app/record-revenue';
+
       const payloadBody: Record<string, unknown> = {
         streamType,
         sourceLabel: sourceLabelInput.trim() || undefined,
         note: noteInput.trim() || undefined,
-        withdrawNow,
+        externalTxRef: externalTxRefInput.trim() || undefined,
         methodId: selectedMethodId || undefined
       };
-      if (streamType === 'reader_traffic_yield') {
-        payloadBody.clicks = Math.max(0, Number(clicksInput) || 0);
-        payloadBody.watchMinutes = Math.max(0, Number(watchMinutesInput) || 0);
-      } else {
+
+      if (useDirectEndpoint) {
         payloadBody.amountUsd = Math.max(0, Number(amountUsdInput) || 0);
+        payloadBody.amountIsNet = true;
+        payloadBody.withdrawToPreferredNow = withdrawToPreferredNow;
+      } else {
+        payloadBody.withdrawNow = withdrawToPreferredNow;
+        if (streamType === 'reader_traffic_yield') {
+          payloadBody.clicks = Math.max(0, Number(clicksInput) || 0);
+          payloadBody.watchMinutes = Math.max(0, Number(watchMinutesInput) || 0);
+        } else {
+          payloadBody.amountUsd = Math.max(0, Number(amountUsdInput) || 0);
+        }
       }
 
-      const res = await fetch('/api/mother-app/record-revenue', {
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payloadBody)
       });
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'Could not settle Mother App monetization.');
+        throw new Error(data.error || 'Could not transfer funds from Mother App.');
       }
       if (data.summary) {
         setSummary(data.summary as MotherAppSummaryResponse);
@@ -406,14 +526,57 @@ export function MotherAppHubSection({
         platformThresholds: data.platformThresholds
       });
       setNoteInput('');
+      setExternalTxRefInput('');
       setFeedback({ type: 'success', text: data.message as string });
     } catch (err: unknown) {
       setFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Mother App revenue settlement failed.'
+        text: err instanceof Error ? err.message : 'Mother App transfer failed.'
       });
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleConsolidateToMaster = async (options: {
+    sources?: string[];
+    withdrawNow: boolean;
+    keyLabel: string;
+  }) => {
+    setFeedback(null);
+    setConsolidatingKey(options.keyLabel);
+    try {
+      const res = await fetch('/api/master-treasury/consolidate-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sources: options.sources,
+          withdrawNow: options.withdrawNow,
+          methodId: selectedMethodId || undefined
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Unable to consolidate connected accounts into Master Treasury.');
+      }
+      if (data.summary) {
+        setSummary(data.summary as MotherAppSummaryResponse);
+      }
+      onMotherAppUpdated?.({
+        ownerPayouts: data.ownerPayouts,
+        rewards: data.rewards,
+        monetizationSummary: data.monetizationSummary,
+        revenueEngine: data.revenueEngine,
+        platformThresholds: data.platformThresholds
+      });
+      setFeedback({ type: 'success', text: data.message as string });
+    } catch (err: unknown) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Master Treasury consolidation failed.'
+      });
+    } finally {
+      setConsolidatingKey(null);
     }
   };
 
@@ -431,7 +594,7 @@ export function MotherAppHubSection({
       });
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'Unable to withdraw Mother App revenue.');
+        throw new Error(data.error || 'Unable to withdraw Master Treasury balance.');
       }
       if (data.summary) {
         setSummary(data.summary as MotherAppSummaryResponse);
@@ -446,7 +609,7 @@ export function MotherAppHubSection({
     } catch (err: unknown) {
       setFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Mother App withdrawal request failed.'
+        text: err instanceof Error ? err.message : 'Master withdrawal request failed.'
       });
     } finally {
       setSubmitting(false);
@@ -454,7 +617,11 @@ export function MotherAppHubSection({
   };
 
   const conn = summary?.connection;
+  const master = summary?.masterTreasury;
   const activeStreamConfig = STREAM_OPTIONS.find((s) => s.id === streamType) ?? STREAM_OPTIONS[0];
+  const safeMotherHref = isSafeHttpUrl(conn?.motherAppUrl)
+    ? conn!.motherAppUrl
+    : 'https://aloof-daily-news-pulse.base44.app/story/6b04f190aa908b27ce284a57';
 
   return (
     <section
@@ -463,25 +630,22 @@ export function MotherAppHubSection({
       className="border-t border-[#E5E2DC] dark:border-[#2C2A26] bg-white dark:bg-[#141413]"
     >
       <div id="base44-portal" className="max-w-7xl mx-auto px-4 sm:px-8 py-14 sm:py-20 space-y-8">
-        {/* Editorial Section Header & Mother App Link Bar */}
+        {/* Editorial Section Header: This Account as Master Treasury ("Mother of All Real Money Transfers") */}
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-6 border-b border-[#E5E2DC] dark:border-[#2C2A26]">
           <div className="space-y-2 max-w-3xl">
             <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#57534E] dark:text-[#A8A29E]">
               <span className="font-semibold text-[#991B1B] dark:text-[#F87171]">
-                Official Mother App Connection
+                Master Treasury Hub · Mother of All Real Money Transfers
               </span>
               <span aria-hidden="true">·</span>
-              <span>{conn?.motherOrigin ?? 'https://aloof-daily-news-pulse.base44.app'}</span>
+              <span className="font-mono">{master?.ownerEmail ?? 'newshub24plus@gmail.com'}</span>
               <span aria-hidden="true">·</span>
-              <span className="font-mono tabular-nums">
-                Story {conn?.storyId ?? '6b04f190aa908b27ce284a57'}
-              </span>
+              <span>Linked Mother App: {conn?.motherOrigin ?? 'https://aloof-daily-news-pulse.base44.app'}</span>
               {conn?.lastHandshakeOk && (
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="font-semibold text-[#14532D] dark:text-[#4ADE80]">
                     Verified HTTP {conn.lastHandshakeStatus ?? 200}
-                    {conn.verifiedPageTitle ? ` (${conn.verifiedPageTitle})` : ''}
                   </span>
                 </>
               )}
@@ -490,21 +654,22 @@ export function MotherAppHubSection({
               id="mother-app-heading"
               className="font-serif text-3xl sm:text-4xl font-bold tracking-tight text-[#141413] dark:text-[#F5F3EE] text-balance"
             >
-              Connected Base44 Mother App &amp; Verified Revenue Bridge
+              Master Treasury &amp; Linked Mother App Funds Transfer Hub
             </h2>
             <p className="text-sm sm:text-base text-[#44403C] dark:text-[#D6D3CD] leading-relaxed">
-              Your Base44 application operates as the Mother App of News Hub 24+. Traffic, sponsored story slots, subscription referrals, and real gateway checkouts settle straight into your verified creator balance and MTN MoMo / bank payout rails.
+              This website account (<span className="font-mono">{master?.primaryDomain ?? 'newshub24plus.com'}</span>) serves as the{' '}
+              <strong className="text-[#141413] dark:text-[#F5F3EE]">mother of all real money transfers</strong>. Receive funds directly from the linked Base44 Mother App, consolidate balances from every connected monetized account (Creator Studio, Airtime Bundles, Meta, YouTube, Website, Android APK), and disburse straight to your preferred payout account.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             <a
-              href={conn?.motherAppUrl ?? 'https://aloof-daily-news-pulse.base44.app/story/6b04f190aa908b27ce284a57'}
+              href={safeMotherHref}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C] rounded-md transition-colors whitespace-nowrap shrink-0"
             >
-              <span>Open Mother App Story</span>
+              <span>Open Base44 Mother App</span>
               <ExternalLink className="w-3.5 h-3.5" />
             </a>
             <button
@@ -514,14 +679,14 @@ export function MotherAppHubSection({
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] bg-[#F5F2EB] dark:bg-[#1C1B19] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:border-[#141413] dark:hover:border-[#F5F3EE] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${verifyingHandshake ? 'animate-spin' : ''}`} />
-              <span>{verifyingHandshake ? 'Verifying…' : 'Verify Live Handshake'}</span>
+              <span>{verifyingHandshake ? 'Verifying…' : 'Verify Mother App Link'}</span>
             </button>
             <button
               type="button"
               onClick={() =>
                 onLaunchRealCheckout(
                   'commercials-slot',
-                  `Mother App Sponsor · Story ${conn?.storyId ?? '6b04f190aa908b27ce284a57'}`
+                  `Master Treasury · Story ${conn?.storyId ?? '6b04f190aa908b27ce284a57'}`
                 )
               }
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:border-[#991B1B] dark:hover:border-[#F87171] transition-colors whitespace-nowrap shrink-0"
@@ -535,7 +700,7 @@ export function MotherAppHubSection({
         {/* Loading / Error State */}
         {loading && !summary && (
           <div className="p-6 border border-[#E5E2DC] dark:border-[#2C2A26] rounded-lg bg-[#FBF9F5] dark:bg-[#1A1917] text-xs text-[#57534E] dark:text-[#A8A29E]">
-            Loading Mother App telemetry and revenue metrics…
+            Loading Master Treasury &amp; connected monetized accounts…
           </div>
         )}
         {loadError && (
@@ -555,53 +720,51 @@ export function MotherAppHubSection({
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="p-5 bg-[#FBF9F5] dark:bg-[#191816] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-lg">
             <p className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E]">
-              Mother App Verified Net Revenue
+              Master Account Available Balance
             </p>
             <p className="mt-1.5 font-mono text-2xl font-bold text-[#14532D] dark:text-[#4ADE80] tabular-nums">
+              ${(master?.availableMasterBalanceUsd ?? summary?.availableOwnerBalanceUsd ?? 0).toFixed(2)} USD
+            </p>
+            <p className="mt-1 text-xs text-[#57534E] dark:text-[#A8A29E] font-mono tabular-nums">
+              GH₵ {(master?.availableMasterBalanceGhs ?? summary?.availableOwnerBalanceGhs ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ·{' '}
+              {(master?.availableMasterBalanceSol ?? 0).toFixed(4)} SOL
+            </p>
+          </div>
+
+          <div className="p-5 bg-[#FBF9F5] dark:bg-[#191816] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-lg">
+            <p className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E]">
+              Ready to Sweep From Connected Accounts
+            </p>
+            <p className="mt-1.5 font-mono text-2xl font-bold text-[#991B1B] dark:text-[#F87171] tabular-nums">
+              ${(master?.totalConsolidatableUsd ?? 0).toFixed(2)} USD
+            </p>
+            <p className="mt-1 text-xs text-[#57534E] dark:text-[#A8A29E] font-mono tabular-nums">
+              {(master?.connectedAccounts ?? []).filter((a) => a.transferableNowUsd > 0).length} account(s) holding transferable balance
+            </p>
+          </div>
+
+          <div className="p-5 bg-[#FBF9F5] dark:bg-[#191816] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-lg">
+            <p className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E]">
+              Transferred From Base44 Mother App
+            </p>
+            <p className="mt-1.5 font-mono text-2xl font-bold text-[#141413] dark:text-[#F5F3EE] tabular-nums">
               ${(conn?.totalCreatorNetUsd ?? 0).toFixed(2)} USD
             </p>
             <p className="mt-1 text-xs text-[#57534E] dark:text-[#A8A29E] font-mono tabular-nums">
-              Gross ${(conn?.totalGrossUsd ?? 0).toFixed(2)} · 70% Creator Split
+              {(summary?.channelStats.clicks ?? 0).toLocaleString()} clicks ·{' '}
+              {(summary?.channelStats.watchHours ?? 0).toFixed(2)} watch hrs
             </p>
           </div>
 
           <div className="p-5 bg-[#FBF9F5] dark:bg-[#191816] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-lg">
             <p className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E]">
-              Base44 Channel Engagement
+              Master Hub Disbursement Rail
             </p>
-            <p className="mt-1.5 font-mono text-2xl font-bold text-[#141413] dark:text-[#F5F3EE] tabular-nums">
-              {(summary?.channelStats.clicks ?? 0).toLocaleString()} clicks
-            </p>
-            <p className="mt-1 text-xs text-[#57534E] dark:text-[#A8A29E] font-mono tabular-nums">
-              {(summary?.channelStats.watchHours ?? 0).toFixed(2)} watch hrs ·{' '}
-              {(summary?.channelStats.videoViews ?? 0).toLocaleString()} views
-            </p>
-          </div>
-
-          <div className="p-5 bg-[#FBF9F5] dark:bg-[#191816] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-lg">
-            <p className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E]">
-              Withdrawable Balance Ready
-            </p>
-            <p className="mt-1.5 font-mono text-2xl font-bold text-[#141413] dark:text-[#F5F3EE] tabular-nums">
-              ${(summary?.availableOwnerBalanceUsd ?? 0).toFixed(2)} USD
+            <p className="mt-1.5 text-base font-bold text-[#141413] dark:text-[#F5F3EE] truncate">
+              {master?.defaultPayoutDestination ?? 'MTN MoMo Ghana (•••• 1975)'}
             </p>
             <p className="mt-1 text-xs text-[#57534E] dark:text-[#A8A29E] font-mono tabular-nums">
-              GH₵ {(summary?.availableOwnerBalanceGhs ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ·{' '}
-              Withdrawn ${(conn?.totalWithdrawnUsd ?? 0).toFixed(2)}
-            </p>
-          </div>
-
-          <div className="p-5 bg-[#FBF9F5] dark:bg-[#191816] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-lg">
-            <p className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E]">
-              Settlement &amp; Audit Mode
-            </p>
-            <p className="mt-1.5 text-base font-bold text-[#141413] dark:text-[#F5F3EE]">
-              {summary?.settlementStatus.settlementMode === 'live_configured'
-                ? 'Live Gateway Rails Active'
-                : 'Verified Treasury Ledger'}
-            </p>
-            <p className="mt-1 text-xs text-[#57534E] dark:text-[#A8A29E] font-mono tabular-nums">
-              {conn?.totalEventsCount ?? 0} settlements · {firestoreEventsCount} synced
+              Total Inbound: ${(master?.totalTransferredToMasterUsd ?? 0).toFixed(2)} · {firestoreEventsCount} synced
             </p>
           </div>
         </div>
@@ -621,28 +784,174 @@ export function MotherAppHubSection({
           </div>
         )}
 
+        {/* MASTER CONSOLIDATION HUB: Sweep All Connected Monetized Accounts -> This Master Account */}
+        <div className="border border-[#DFDBD2] dark:border-[#2E2C28] rounded-lg bg-[#FBF9F5] dark:bg-[#191816] overflow-hidden">
+          <div className="px-5 sm:px-6 py-4 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Layers className="w-4 h-4 text-[#991B1B] dark:text-[#F87171]" />
+                <h3 className="font-serif text-lg sm:text-xl font-bold text-[#141413] dark:text-[#F5F3EE]">
+                  Connected Monetized Accounts → This Master Account
+                </h3>
+              </div>
+              <p className="text-xs text-[#57534E] dark:text-[#A8A29E]">
+                Pull funds from every connected monetized account into this Master Treasury Account, or consolidate and forward directly to{' '}
+                <span className="font-semibold text-[#141413] dark:text-[#F5F3EE]">
+                  {activeMethod ? `${activeMethod.destinationLabel} (${activeMethod.maskedAccount})` : 'your preferred payout account'}
+                </span>.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={consolidatingKey !== null}
+                onClick={() =>
+                  void handleConsolidateToMaster({
+                    withdrawNow: false,
+                    keyLabel: 'ALL_TO_MASTER'
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#14532D] hover:bg-[#166534] dark:bg-[#15803D] dark:hover:bg-[#16A34A] rounded-md disabled:opacity-50 transition-colors whitespace-nowrap"
+              >
+                <ArrowDownLeft className="w-3.5 h-3.5" />
+                <span>
+                  {consolidatingKey === 'ALL_TO_MASTER'
+                    ? 'Consolidating…'
+                    : `Consolidate All ($${(master?.totalConsolidatableUsd ?? 0).toFixed(2)}) → Master`}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={
+                  consolidatingKey !== null ||
+                  ((master?.totalConsolidatableUsd ?? 0) < 0.01 &&
+                    (master?.availableMasterBalanceUsd ?? 0) < 0.01)
+                }
+                onClick={() =>
+                  void handleConsolidateToMaster({
+                    withdrawNow: true,
+                    keyLabel: 'ALL_AND_DISPATCH'
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C] rounded-md disabled:opacity-50 transition-colors whitespace-nowrap"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>
+                  {consolidatingKey === 'ALL_AND_DISPATCH'
+                    ? 'Dispatching…'
+                    : `Sweep All & Send to ${activeMethod?.maskedAccount ?? 'MoMo'}`}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-[#E5E2DC] dark:border-[#2C2A26] text-[#57534E] dark:text-[#A8A29E] bg-white dark:bg-[#141413]">
+                  <th className="py-3 px-4 font-semibold">Connected Monetized Account</th>
+                  <th className="py-3 px-4 font-semibold">Origin / Identifier</th>
+                  <th className="py-3 px-4 font-semibold">Connection Status</th>
+                  <th className="py-3 px-4 font-semibold text-right">Lifetime Net</th>
+                  <th className="py-3 px-4 font-semibold text-right">Ready to Transfer</th>
+                  <th className="py-3 px-4 font-semibold text-right">Transfer Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E5E2DC] dark:divide-[#2C2A26] bg-white dark:bg-[#171715]">
+                {(master?.connectedAccounts ?? []).map((acct) => (
+                  <tr key={acct.accountKey} className="hover:bg-[#FBF9F5] dark:hover:bg-[#1E1D1A] transition-colors">
+                    <td className="py-3 px-4 align-middle font-semibold text-[#141413] dark:text-[#F5F3EE]">
+                      {acct.accountName}
+                    </td>
+                    <td className="py-3 px-4 align-middle font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E]">
+                      {acct.originOrHandle}
+                    </td>
+                    <td className="py-3 px-4 align-middle">
+                      <span
+                        className={`text-[11px] font-semibold ${
+                          acct.transferableNowUsd > 0 || acct.verifiedRealReady
+                            ? 'text-[#14532D] dark:text-[#4ADE80]'
+                            : 'text-[#57534E] dark:text-[#A8A29E]'
+                        }`}
+                      >
+                        {acct.status}
+                      </span>
+                    </td>
+                    <td className="py-3 px-4 align-middle text-right font-mono tabular-nums text-[#44403C] dark:text-[#D6D3CD]">
+                      ${acct.lifetimeNetUsd.toFixed(2)}
+                    </td>
+                    <td className="py-3 px-4 align-middle text-right font-mono tabular-nums font-bold text-[#14532D] dark:text-[#4ADE80]">
+                      ${acct.transferableNowUsd.toFixed(2)}
+                    </td>
+                    <td className="py-3 px-4 align-middle text-right">
+                      {acct.accountKey === 'live_gateways' ? (
+                        <a
+                          href="#owner-withdrawals"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-[#141413] dark:text-[#F5F3EE] bg-[#F5F2EB] dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded hover:border-[#141413] whitespace-nowrap"
+                        >
+                          <span>Manage Rails</span>
+                          <ArrowRight className="w-3 h-3" />
+                        </a>
+                      ) : acct.accountKey === 'base44_app' && acct.transferableNowUsd < 0.01 ? (
+                        <a
+                          href="#mother-app-transfer-form"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-[#991B1B] dark:text-[#F87171] bg-[#FEF2F2] dark:bg-[#2A1515] border border-[#FECACA] dark:border-[#5C2424] rounded hover:underline whitespace-nowrap"
+                        >
+                          <span>Transfer From Base44</span>
+                          <ArrowDownLeft className="w-3 h-3" />
+                        </a>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={consolidatingKey !== null || acct.transferableNowUsd < 0.01}
+                          onClick={() =>
+                            void handleConsolidateToMaster({
+                              sources: [acct.accountKey],
+                              withdrawNow: false,
+                              keyLabel: acct.accountKey
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-[#141413] dark:text-[#F5F3EE] bg-[#FBF9F5] dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded hover:border-[#14532D] disabled:opacity-45 transition-colors whitespace-nowrap"
+                        >
+                          <ArrowDownLeft className="w-3 h-3" />
+                          <span>
+                            {consolidatingKey === acct.accountKey ? 'Transferring…' : 'Transfer → Master'}
+                          </span>
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
         {/* Two-Column Workbench */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-          {/* Left Column: Mother App Monetization Studio */}
+        <div id="mother-app-transfer-form" className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+          {/* Left Column: Transfer Funds FROM Linked Base44 Mother App -> Master Account */}
           <div className="lg:col-span-7 p-6 sm:p-8 bg-[#FBF9F5] dark:bg-[#191816] border border-[#DFDBD2] dark:border-[#2E2C28] rounded-lg space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#E5E2DC] dark:border-[#2C2A26]">
               <div>
                 <h3 className="font-serif text-xl sm:text-2xl font-bold text-[#141413] dark:text-[#F5F3EE]">
-                  Monetize the Mother App
+                  Transfer Funds From Linked Base44 Mother App
                 </h3>
                 <p className="text-xs text-[#57534E] dark:text-[#A8A29E] mt-0.5">
-                  Attribute ad sponsorships, traffic yields, subscriptions, or tips directly from story{' '}
-                  <span className="font-mono">{conn?.storyId ?? '6b04f190aa908b27ce284a57'}</span>.
+                  Pull or settle funds directly from{' '}
+                  <span className="font-mono">{conn?.motherOrigin ?? 'aloof-daily-news-pulse.base44.app'}</span>{' '}
+                  (story <span className="font-mono">{conn?.storyId ?? '6b04f190aa908b27ce284a57'}</span>) into this Master Account.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => void handleWithdrawChannelBalance()}
-                disabled={submitting || (summary?.availableOwnerBalanceUsd ?? 0) < 0.5}
+                disabled={submitting || (summary?.availableOwnerBalanceUsd ?? 0) < 0.01}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#141413] dark:bg-[#F5F3EE] dark:text-[#141413] rounded-md hover:bg-[#292524] dark:hover:bg-[#E5E2DC] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
               >
                 <Wallet className="w-3.5 h-3.5" />
-                <span>Withdraw Balance Now</span>
+                <span>Send Master Balance Now</span>
               </button>
             </div>
 
@@ -658,7 +967,7 @@ export function MotherAppHubSection({
                       setStreamType(opt.id);
                       if (opt.defaultUsd) setAmountUsdInput(opt.defaultUsd);
                     }}
-                    className={`flex-1 min-w-[120px] px-3 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    className={`flex-1 min-w-[110px] px-3 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
                       active
                         ? 'bg-white dark:bg-[#242320] text-[#141413] dark:text-[#F5F3EE] shadow-sm'
                         : 'text-[#57534E] dark:text-[#A8A29E] hover:text-[#141413] dark:hover:text-[#F5F3EE]'
@@ -679,7 +988,7 @@ export function MotherAppHubSection({
                   htmlFor="ma-source-label"
                   className="block text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] mb-1.5"
                 >
-                  Story or Campaign Attribution Label
+                  Base44 Mother App Source / Campaign Label
                 </label>
                 <input
                   id="ma-source-label"
@@ -736,12 +1045,14 @@ export function MotherAppHubSection({
                     htmlFor="ma-amount-usd"
                     className="block text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] mb-1.5"
                   >
-                    Gross Monetization Amount (USD)
+                    {streamType === 'live_checkout_settlement'
+                      ? 'Net Transfer Amount From Mother App (USD)'
+                      : 'Gross Monetization Amount (USD)'}
                   </label>
                   <input
                     id="ma-amount-usd"
                     type="number"
-                    min="0.05"
+                    min="0.02"
                     max="25000"
                     step="0.01"
                     value={amountUsdInput}
@@ -756,7 +1067,7 @@ export function MotherAppHubSection({
                   htmlFor="ma-payout-method"
                   className="block text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] mb-1.5"
                 >
-                  Instant Withdrawal Destination
+                  Preferred Payout Destination
                 </label>
                 <select
                   id="ma-payout-method"
@@ -776,19 +1087,37 @@ export function MotherAppHubSection({
                 </select>
               </div>
 
-              <div className="sm:col-span-2">
+              <div>
+                <label
+                  htmlFor="ma-external-ref"
+                  className="block text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] mb-1.5"
+                >
+                  Gateway / Base44 Transfer Reference (Optional)
+                </label>
+                <input
+                  id="ma-external-ref"
+                  type="text"
+                  value={externalTxRefInput}
+                  onChange={(e) => setExternalTxRefInput(e.target.value)}
+                  placeholder="e.g., B44-PAY-90218 or Paystack ref"
+                  maxLength={96}
+                  className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-[#121210] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] placeholder:text-[#78716C]"
+                />
+              </div>
+
+              <div>
                 <label
                   htmlFor="ma-note"
                   className="block text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] mb-1.5"
                 >
-                  Settlement Reference Note (Optional)
+                  Transfer Memo (Optional)
                 </label>
                 <input
                   id="ma-note"
                   type="text"
                   value={noteInput}
                   onChange={(e) => setNoteInput(e.target.value)}
-                  placeholder="e.g., Q4 Brand Sponsor Banner on Aloof Daily News Pulse"
+                  placeholder="e.g., Sweep Base44 Mother App earnings to Master"
                   maxLength={180}
                   className="w-full px-3 py-2 text-xs bg-white dark:bg-[#121210] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] placeholder:text-[#78716C]"
                 />
@@ -798,19 +1127,19 @@ export function MotherAppHubSection({
             {/* Live Valuation Breakdown */}
             <div className="p-4 bg-white dark:bg-[#141413] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
               <div>
-                <span className="text-[#57534E] dark:text-[#A8A29E] block">Gross Yield</span>
+                <span className="text-[#57534E] dark:text-[#A8A29E] block">Gross Value</span>
                 <span className="font-mono font-bold text-[#141413] dark:text-[#F5F3EE] tabular-nums">
                   ${liveValuation.grossUsd.toFixed(2)} USD
                 </span>
               </div>
               <div>
-                <span className="text-[#57534E] dark:text-[#A8A29E] block">Creator Net (70%)</span>
+                <span className="text-[#57534E] dark:text-[#A8A29E] block">Credited to Master</span>
                 <span className="font-mono font-bold text-[#14532D] dark:text-[#4ADE80] tabular-nums">
-                  ${liveValuation.creatorNetUsd.toFixed(2)} USD
+                  +${liveValuation.creatorNetUsd.toFixed(2)} USD
                 </span>
               </div>
               <div>
-                <span className="text-[#57534E] dark:text-[#A8A29E] block">Ghana Cedi Payout</span>
+                <span className="text-[#57534E] dark:text-[#A8A29E] block">Ghana Cedi Value</span>
                 <span className="font-mono font-bold text-[#141413] dark:text-[#F5F3EE] tabular-nums">
                   GH₵ {liveValuation.withdrawGhs.toFixed(2)}
                 </span>
@@ -827,22 +1156,22 @@ export function MotherAppHubSection({
             <div className="flex flex-wrap items-center gap-3">
               <button
                 type="button"
-                disabled={submitting || liveValuation.creatorNetUsd < 0.01}
-                onClick={() => void handleRecordRevenue(false)}
+                disabled={submitting || liveValuation.creatorNetUsd < 0.02}
+                onClick={() => void handleTransferFromMotherApp(false)}
                 className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C] rounded-md disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
               >
                 <Landmark className="w-3.5 h-3.5" />
-                <span>{submitting ? 'Settling…' : 'Credit Verified Revenue'}</span>
+                <span>{submitting ? 'Transferring…' : 'Transfer From Mother App → Master Account'}</span>
               </button>
 
               <button
                 type="button"
                 disabled={submitting || liveValuation.creatorNetUsd < 0.5}
-                onClick={() => void handleRecordRevenue(true)}
+                onClick={() => void handleTransferFromMotherApp(true)}
                 className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:border-[#141413] dark:hover:border-[#F5F3EE] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
               >
                 <span>
-                  Credit &amp; Withdraw to {activeMethod ? activeMethod.maskedAccount : 'MoMo'}
+                  Transfer &amp; Send to {activeMethod ? activeMethod.maskedAccount : 'MoMo'}
                 </span>
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
@@ -856,7 +1185,7 @@ export function MotherAppHubSection({
             </div>
           </div>
 
-          {/* Right Column: URL Handshake Form, Mother App Endpoints & Webhook Snippet */}
+          {/* Right Column: URL Handshake Form, Master Treasury Endpoints & Webhook Snippet */}
           <div className="lg:col-span-5 p-6 sm:p-8 bg-[#FBF9F5] dark:bg-[#191816] border border-[#DFDBD2] dark:border-[#2E2C28] rounded-lg space-y-5">
             <form onSubmit={handleVerifyHandshake} className="space-y-2.5 pb-5 border-b border-[#E5E2DC] dark:border-[#2C2A26]">
               <label
@@ -864,7 +1193,7 @@ export function MotherAppHubSection({
                 className="flex items-center gap-1.5 text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]"
               >
                 <Link2 className="w-3.5 h-3.5 text-[#991B1B] dark:text-[#F87171]" />
-                <span>Mother App Base44 Story / App URL</span>
+                <span>Linked Base44 Mother App URL</span>
               </label>
               <div className="flex flex-col sm:flex-row gap-2">
                 <input
@@ -903,7 +1232,7 @@ export function MotherAppHubSection({
                 }`}
               >
                 <Globe className="w-3.5 h-3.5" />
-                <span>Connected Endpoints</span>
+                <span>Transfer Endpoints</span>
               </button>
               <button
                 type="button"
@@ -915,7 +1244,7 @@ export function MotherAppHubSection({
                 }`}
               >
                 <Code2 className="w-3.5 h-3.5" />
-                <span>Mother App Webhook</span>
+                <span>Mother App Push Code</span>
               </button>
             </div>
 
@@ -923,31 +1252,35 @@ export function MotherAppHubSection({
               <div className="bg-white dark:bg-[#141413] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md divide-y divide-[#E5E2DC] dark:divide-[#2C2A26]">
                 {[
                   {
+                    key: 'ma-transfer-master',
+                    label: 'Base44 Mother App → Master Transfer Endpoint',
+                    value:
+                      summary?.integrationEndpoints.transferToMasterUrl ??
+                      '/api/mother-app/transfer-to-master'
+                  },
+                  {
+                    key: 'ma-master-consolidate',
+                    label: 'Consolidate All Connected Accounts Endpoint',
+                    value:
+                      summary?.integrationEndpoints.masterConsolidateUrl ??
+                      '/api/master-treasury/consolidate-all'
+                  },
+                  {
+                    key: 'ma-webhook',
+                    label: 'Live Base44 Webhook Receiver',
+                    value: summary?.integrationEndpoints.webhookUrl ?? '/api/mother-app/webhook'
+                  },
+                  {
                     key: 'ma-url',
-                    label: 'Mother App Deep Link',
+                    label: 'Linked Base44 Mother App URL',
                     value:
                       summary?.integrationEndpoints.motherAppUrl ??
                       'https://aloof-daily-news-pulse.base44.app/story/6b04f190aa908b27ce284a57'
                   },
                   {
-                    key: 'ma-attribution',
-                    label: 'Attributed Traffic Return URL',
-                    value: summary?.integrationEndpoints.attributionUrl ?? '/?utm_source=base44&platform=base44_app'
-                  },
-                  {
-                    key: 'ma-webhook',
-                    label: 'Live Revenue & Telemetry Webhook',
-                    value: summary?.integrationEndpoints.webhookUrl ?? '/api/mother-app/webhook'
-                  },
-                  {
                     key: 'ma-articles',
                     label: 'CORS JSON Wire Feed (/api/articles)',
                     value: summary?.integrationEndpoints.articlesFeed ?? '/api/articles'
-                  },
-                  {
-                    key: 'ma-apk',
-                    label: 'Android Companion APK Link',
-                    value: summary?.integrationEndpoints.apkDownload ?? '/downloads/newshub24plus.apk'
                   }
                 ].map((item) => (
                   <div key={item.key} className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
@@ -975,26 +1308,26 @@ export function MotherAppHubSection({
                 ))}
                 <div className="px-3.5 py-2.5 flex items-center justify-between gap-2 bg-[#F5F2EB] dark:bg-[#1C1B19]">
                   <span className="text-xs text-[#57534E] dark:text-[#A8A29E]">
-                    Inspect live feed returned to Base44
+                    Inspect live Master Treasury JSON state
                   </span>
                   <button
                     type="button"
                     onClick={() =>
                       onInspectEndpoint({
-                        path: '/api/articles',
-                        label: 'Base44 Mother App JSON Feed (/api/articles)'
+                        path: '/api/master-treasury/overview',
+                        label: 'Master Treasury Hub Overview (/api/master-treasury/overview)'
                       })
                     }
                     className="text-xs font-semibold text-[#991B1B] dark:text-[#F87171] hover:underline whitespace-nowrap"
                   >
-                    Inspect /api/articles
+                    Inspect /api/master-treasury/overview
                   </button>
                 </div>
               </div>
             ) : (
               <div className="space-y-3">
                 <p className="text-xs text-[#44403C] dark:text-[#D6D3CD] leading-relaxed">
-                  Paste this snippet into your Base44 Mother App story view (<span className="font-mono">{conn?.motherOrigin ?? 'aloof-daily-news-pulse.base44.app'}</span>) to push live clicks, watch seconds, and paid checkouts directly into News Hub 24+.
+                  Paste this snippet into your Base44 Mother App (<span className="font-mono">{conn?.motherOrigin ?? 'aloof-daily-news-pulse.base44.app'}</span>) to push live funds directly into this Master Treasury Account.
                 </p>
                 <pre className="p-3.5 text-[11px] font-mono bg-[#141413] text-[#F5F3EE] rounded-md overflow-x-auto leading-relaxed">
                   {summary?.embedSnippet ?? ''}
@@ -1009,21 +1342,48 @@ export function MotherAppHubSection({
                   ) : (
                     <Copy className="w-3.5 h-3.5" />
                   )}
-                  <span>{copiedKey === 'ma-snippet' ? 'Snippet Copied' : 'Copy Webhook Snippet'}</span>
+                  <span>{copiedKey === 'ma-snippet' ? 'Snippet Copied' : 'Copy Transfer Snippet'}</span>
                 </button>
               </div>
             )}
           </div>
         </div>
 
-        {/* Mother App Verified Revenue Audit Ledger */}
+        {/* Master Treasury Inbound Transfers & Mother App Audit Ledger */}
         <div className="border border-[#E5E2DC] dark:border-[#2C2A26] rounded-lg overflow-hidden bg-white dark:bg-[#171715]">
-          <div className="px-5 py-4 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] flex flex-col md:flex-row md:items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <Database className="w-4 h-4 text-[#991B1B] dark:text-[#F87171]" />
-              <h3 className="font-serif text-lg font-bold text-[#141413] dark:text-[#F5F3EE]">
-                Mother App Verified Revenue Audit Ledger
-              </h3>
+          <div className="px-5 py-4 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-2">
+                <Database className="w-4 h-4 text-[#991B1B] dark:text-[#F87171]" />
+                <h3 className="font-serif text-lg font-bold text-[#141413] dark:text-[#F5F3EE]">
+                  Master Treasury Transfer &amp; Audit Ledger
+                </h3>
+              </div>
+
+              <div className="inline-flex items-center gap-1 p-1 bg-[#E5E0D5] dark:bg-[#121210] rounded-md">
+                <button
+                  type="button"
+                  onClick={() => setLedgerTab('master_transfers')}
+                  className={`px-2.5 py-1 text-xs font-semibold rounded transition-colors ${
+                    ledgerTab === 'master_transfers'
+                      ? 'bg-white dark:bg-[#242320] text-[#141413] dark:text-[#F5F3EE]'
+                      : 'text-[#57534E] dark:text-[#A8A29E]'
+                  }`}
+                >
+                  Inbound Transfers ({masterTransfers.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLedgerTab('mother_events')}
+                  className={`px-2.5 py-1 text-xs font-semibold rounded transition-colors ${
+                    ledgerTab === 'mother_events'
+                      ? 'bg-white dark:bg-[#242320] text-[#141413] dark:text-[#F5F3EE]'
+                      : 'text-[#57534E] dark:text-[#A8A29E]'
+                  }`}
+                >
+                  Mother App Events ({filteredEvents.length})
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -1033,98 +1393,163 @@ export function MotherAppHubSection({
                   type="search"
                   value={ledgerSearch}
                   onChange={(e) => setLedgerSearch(e.target.value)}
-                  placeholder="Search reference or story..."
-                  aria-label="Search Mother App revenue ledger"
+                  placeholder="Search reference or account..."
+                  aria-label="Search Master Treasury ledger"
                   className="pl-8 pr-3 py-1.5 text-xs bg-white dark:bg-[#121210] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] placeholder:text-[#78716C]"
                 />
               </div>
 
-              <select
-                value={ledgerFilter}
-                onChange={(e) => setLedgerFilter(e.target.value as 'all' | MotherAppStreamType)}
-                aria-label="Filter Mother App stream type"
-                className="px-2.5 py-1.5 text-xs bg-white dark:bg-[#121210] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE]"
-              >
-                <option value="all">All Revenue Streams</option>
-                <option value="sponsored_story_slot">Sponsored Story Slot</option>
-                <option value="reader_traffic_yield">Traffic &amp; Watch Yield</option>
-                <option value="subscription_referral">Subscription Referral</option>
-                <option value="reader_tip">Reader Support Tip</option>
-                <option value="webhook_event">Webhook Event</option>
-              </select>
+              {ledgerTab === 'mother_events' && (
+                <select
+                  value={ledgerFilter}
+                  onChange={(e) => setLedgerFilter(e.target.value as 'all' | MotherAppStreamType)}
+                  aria-label="Filter Mother App stream type"
+                  className="px-2.5 py-1.5 text-xs bg-white dark:bg-[#121210] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE]"
+                >
+                  <option value="all">All Revenue Streams</option>
+                  <option value="live_checkout_settlement">Direct Mother App Transfers</option>
+                  <option value="sponsored_story_slot">Sponsored Story Slot</option>
+                  <option value="reader_traffic_yield">Traffic &amp; Watch Yield</option>
+                  <option value="subscription_referral">Subscription Referral</option>
+                  <option value="reader_tip">Reader Support Tip</option>
+                  <option value="webhook_event">Webhook Event</option>
+                </select>
+              )}
             </div>
           </div>
 
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead>
-                <tr className="border-b border-[#E5E2DC] dark:border-[#2C2A26] text-[#57534E] dark:text-[#A8A29E] bg-[#FBF9F5] dark:bg-[#141413]">
-                  <th className="py-3 px-4 font-semibold">Reference &amp; Date</th>
-                  <th className="py-3 px-4 font-semibold">Stream &amp; Attribution</th>
-                  <th className="py-3 px-4 font-semibold text-right">Engagement</th>
-                  <th className="py-3 px-4 font-semibold text-right">Gross USD</th>
-                  <th className="py-3 px-4 font-semibold text-right">Creator Net (USD / GH₵)</th>
-                  <th className="py-3 px-4 font-semibold">Settlement</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E5E2DC] dark:divide-[#2C2A26]">
-                {filteredEvents.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="py-8 px-4 text-center text-[#57534E] dark:text-[#A8A29E]">
-                      No Mother App monetization entries match the current filter.
-                    </td>
+            {ledgerTab === 'master_transfers' ? (
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-[#E5E2DC] dark:border-[#2C2A26] text-[#57534E] dark:text-[#A8A29E] bg-[#FBF9F5] dark:bg-[#141413]">
+                    <th className="py-3 px-4 font-semibold">Transfer ID &amp; Date</th>
+                    <th className="py-3 px-4 font-semibold">Source Account → Master</th>
+                    <th className="py-3 px-4 font-semibold text-right">Net Transferred (USD / GH₵)</th>
+                    <th className="py-3 px-4 font-semibold">Verification &amp; Routing</th>
                   </tr>
-                ) : (
-                  filteredEvents.map((ev) => (
-                    <tr
-                      key={ev.id}
-                      className="hover:bg-[#FBF9F5] dark:hover:bg-[#1E1D1A] transition-colors"
-                    >
-                      <td className="py-3 px-4 align-top">
-                        <span className="font-mono font-semibold text-[#141413] dark:text-[#F5F3EE] block">
-                          {ev.id}
-                        </span>
-                        <span className="text-[11px] text-[#57534E] dark:text-[#A8A29E] tabular-nums">
-                          {new Date(ev.createdAt).toLocaleString()}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 align-top max-w-xs">
-                        <span className="font-semibold text-[#141413] dark:text-[#F5F3EE] block">
-                          {ev.streamLabel}
-                        </span>
-                        <span className="text-[11px] text-[#57534E] dark:text-[#A8A29E] block truncate">
-                          {ev.sourceLabel}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 align-top text-right font-mono tabular-nums text-[#44403C] dark:text-[#D6D3CD]">
-                        {ev.clicksAttributed > 0 || ev.watchSecondsAttributed > 0
-                          ? `${ev.clicksAttributed} clk · ${(ev.watchSecondsAttributed / 60).toFixed(1)}m`
-                          : 'Direct'}
-                      </td>
-                      <td className="py-3 px-4 align-top text-right font-mono tabular-nums text-[#141413] dark:text-[#F5F3EE]">
-                        ${ev.grossUsd.toFixed(2)}
-                      </td>
-                      <td className="py-3 px-4 align-top text-right font-mono tabular-nums">
-                        <span className="font-bold text-[#14532D] dark:text-[#4ADE80] block">
-                          +${ev.creatorNetUsd.toFixed(2)} USD
-                        </span>
-                        <span className="text-[11px] text-[#57534E] dark:text-[#A8A29E]">
-                          GH₵ {ev.withdrawGhs.toFixed(2)}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 align-top">
-                        <span className="font-semibold text-[#141413] dark:text-[#F5F3EE] block">
-                          {ev.withdrawalId ? `Withdrawn (${ev.withdrawalId})` : 'Credited to Balance'}
-                        </span>
-                        <span className="text-[11px] text-[#57534E] dark:text-[#A8A29E]">
-                          {ev.settlementMode === 'live_configured' ? 'Live Gateway' : 'Verified Ledger'}
-                        </span>
+                </thead>
+                <tbody className="divide-y divide-[#E5E2DC] dark:divide-[#2C2A26]">
+                  {masterTransfers.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="py-8 px-4 text-center text-[#57534E] dark:text-[#A8A29E]">
+                        No inbound transfers recorded yet. Click “Consolidate All” or transfer funds from the linked Base44 Mother App above.
                       </td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
+                  ) : (
+                    masterTransfers.map((tr) => (
+                      <tr key={tr.id} className="hover:bg-[#FBF9F5] dark:hover:bg-[#1E1D1A] transition-colors">
+                        <td className="py-3 px-4 align-top">
+                          <span className="font-mono font-semibold text-[#141413] dark:text-[#F5F3EE] block">
+                            {tr.id}
+                          </span>
+                          <span className="text-[11px] text-[#57534E] dark:text-[#A8A29E] tabular-nums">
+                            {new Date(tr.createdAt).toLocaleString()}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 align-top max-w-md">
+                          <span className="font-semibold text-[#141413] dark:text-[#F5F3EE] block">
+                            {tr.sourceAccountLabel} → {tr.destinationAccountEmail}
+                          </span>
+                          <span className="text-[11px] text-[#57534E] dark:text-[#A8A29E] block">
+                            {tr.note}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 align-top text-right font-mono tabular-nums">
+                          <span className="font-bold text-[#14532D] dark:text-[#4ADE80] block">
+                            +${tr.netTransferredUsd.toFixed(2)} USD
+                          </span>
+                          <span className="text-[11px] text-[#57534E] dark:text-[#A8A29E]">
+                            GH₵ {tr.transferGhs.toFixed(2)} · {tr.equivalentSol.toFixed(4)} SOL
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 align-top">
+                          <span className="font-semibold text-[#141413] dark:text-[#F5F3EE] block">
+                            {tr.withdrawalId
+                              ? `Forwarded (${tr.withdrawalId})`
+                              : 'Held in Master Account'}
+                          </span>
+                          <span className="text-[11px] text-[#57534E] dark:text-[#A8A29E]">
+                            {tr.verifiedRealFunds ? 'Verified Live Funds' : 'Treasury Ledger Transfer'}
+                            {tr.externalTxRef ? ` · Ref ${tr.externalTxRef}` : ''}
+                          </span>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            ) : (
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-[#E5E2DC] dark:border-[#2C2A26] text-[#57534E] dark:text-[#A8A29E] bg-[#FBF9F5] dark:bg-[#141413]">
+                    <th className="py-3 px-4 font-semibold">Reference &amp; Date</th>
+                    <th className="py-3 px-4 font-semibold">Stream &amp; Attribution</th>
+                    <th className="py-3 px-4 font-semibold text-right">Engagement</th>
+                    <th className="py-3 px-4 font-semibold text-right">Gross USD</th>
+                    <th className="py-3 px-4 font-semibold text-right">Creator Net (USD / GH₵)</th>
+                    <th className="py-3 px-4 font-semibold">Settlement</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E5E2DC] dark:divide-[#2C2A26]">
+                  {filteredEvents.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 px-4 text-center text-[#57534E] dark:text-[#A8A29E]">
+                        No Mother App monetization entries match the current filter.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredEvents.map((ev) => (
+                      <tr
+                        key={ev.id}
+                        className="hover:bg-[#FBF9F5] dark:hover:bg-[#1E1D1A] transition-colors"
+                      >
+                        <td className="py-3 px-4 align-top">
+                          <span className="font-mono font-semibold text-[#141413] dark:text-[#F5F3EE] block">
+                            {ev.id}
+                          </span>
+                          <span className="text-[11px] text-[#57534E] dark:text-[#A8A29E] tabular-nums">
+                            {new Date(ev.createdAt).toLocaleString()}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 align-top max-w-xs">
+                          <span className="font-semibold text-[#141413] dark:text-[#F5F3EE] block">
+                            {ev.streamLabel}
+                          </span>
+                          <span className="text-[11px] text-[#57534E] dark:text-[#A8A29E] block truncate">
+                            {ev.sourceLabel}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 align-top text-right font-mono tabular-nums text-[#44403C] dark:text-[#D6D3CD]">
+                          {ev.clicksAttributed > 0 || ev.watchSecondsAttributed > 0
+                            ? `${ev.clicksAttributed} clk · ${(ev.watchSecondsAttributed / 60).toFixed(1)}m`
+                            : 'Direct'}
+                        </td>
+                        <td className="py-3 px-4 align-top text-right font-mono tabular-nums text-[#141413] dark:text-[#F5F3EE]">
+                          ${ev.grossUsd.toFixed(2)}
+                        </td>
+                        <td className="py-3 px-4 align-top text-right font-mono tabular-nums">
+                          <span className="font-bold text-[#14532D] dark:text-[#4ADE80] block">
+                            +${ev.creatorNetUsd.toFixed(2)} USD
+                          </span>
+                          <span className="text-[11px] text-[#57534E] dark:text-[#A8A29E]">
+                            GH₵ {ev.withdrawGhs.toFixed(2)}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 align-top">
+                          <span className="font-semibold text-[#141413] dark:text-[#F5F3EE] block">
+                            {ev.withdrawalId ? `Forwarded (${ev.withdrawalId})` : 'Credited to Master'}
+                          </span>
+                          <span className="text-[11px] text-[#57534E] dark:text-[#A8A29E]">
+                            {ev.settlementMode === 'live_configured' ? 'Live Gateway' : 'Verified Ledger'}
+                          </span>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            )}
           </div>
         </div>
       </div>

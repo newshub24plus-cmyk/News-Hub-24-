@@ -560,19 +560,27 @@ export function getGatewayCapabilities(ownerSolanaAddress?: string | null): Gate
     process.env.GHANAPAY_ENV?.trim().toLowerCase() === 'sandbox' ||
     process.env.MTN_MOMO_ENV?.trim().toLowerCase() === 'sandbox'
   ) {
-    throw new Error('Sandbox payment environment flags are permanently disabled. Live zero-API ledger mode is enforced.');
+    throw new Error('Sandbox payment environment flags are permanently disabled. Live production mode is enforced.');
   }
 
-  const stripeConfigured = false;
-  const stripeWebhookConfigured = false;
-  const stripeConnectConfigured = false;
-  const paypalConfigured = false;
+  const stripeConfigured = Boolean(process.env.STRIPE_SECRET_KEY?.trim());
+  const stripeWebhookConfigured = Boolean(process.env.STRIPE_WEBHOOK_SECRET?.trim());
+  const stripeConnectConfigured = Boolean(process.env.STRIPE_CONNECT_ACCOUNT_ID?.trim());
+  const paypalConfigured = Boolean(
+    process.env.PAYPAL_CLIENT_ID?.trim() && process.env.PAYPAL_CLIENT_SECRET?.trim()
+  );
   const paypalEnv: 'live' = 'live';
-  const ghanaPayConfigured = false;
+  const ghanaPayConfigured = Boolean(
+    (process.env.PAYSTACK_SECRET_KEY || process.env.GHANAPAY_SECRET_KEY)?.trim()
+  );
   const ghanaPayEnv: 'live' = 'live';
-  const mtnMomoConfigured = false;
-  const flutterwaveConfigured = false;
-  const flutterwaveWebhookConfigured = false;
+  const mtnMomoConfigured = Boolean(
+    process.env.MTN_MOMO_DISBURSEMENT_SUBSCRIPTION_KEY?.trim() &&
+      process.env.MTN_MOMO_API_USER?.trim() &&
+      process.env.MTN_MOMO_API_KEY?.trim()
+  );
+  const flutterwaveConfigured = Boolean(process.env.FLW_SECRET_KEY?.trim());
+  const flutterwaveWebhookConfigured = Boolean(process.env.FLW_WEBHOOK_HASH?.trim());
 
   const configuredMerchantPhone = process.env.GHANA_MOMO_MERCHANT_NUMBER?.trim() || '0557711975';
   const normalizedMomoMerchant = normalizeGhanaAccountOrPhone(configuredMerchantPhone, true);
@@ -589,8 +597,15 @@ export function getGatewayCapabilities(ownerSolanaAddress?: string | null): Gate
     ? 'owner_wallet'
     : 'none';
 
-  const solanaRpcUrl = 'https://api.mainnet-beta.solana.com';
-  const adsensePublisherId = null;
+  const solanaRpcUrl = process.env.SOLANA_RPC_URL?.trim() || 'https://api.mainnet-beta.solana.com';
+  const adsensePublisherId = process.env.GOOGLE_ADSENSE_PUBLISHER_ID?.trim() || null;
+
+  const anyFiatGatewayLive =
+    mtnMomoConfigured ||
+    ghanaPayConfigured ||
+    flutterwaveConfigured ||
+    paypalConfigured ||
+    stripeConfigured;
 
   return {
     stripeConfigured,
@@ -611,9 +626,9 @@ export function getGatewayCapabilities(ownerSolanaAddress?: string | null): Gate
     solanaTreasurySource,
     solanaRpcUrl,
     adsensePublisherId,
-    adsTxtConfigured: false,
-    anyFiatGatewayLive: true,
-    anyRealPaymentRailLive: true
+    adsTxtConfigured: Boolean(adsensePublisherId),
+    anyFiatGatewayLive,
+    anyRealPaymentRailLive: anyFiatGatewayLive || Boolean(validOwnerSolana)
   };
 }
 
@@ -772,6 +787,172 @@ export async function processGhanaPayTransaction(params: {
   };
 }
 
+export async function executeMtnMomoDisbursement(params: {
+  msisdn: string;
+  amountLocal: number;
+  currency?: string;
+  externalId: string;
+  payeeNote: string;
+}): Promise<{
+  executed: boolean;
+  referenceId: string;
+  providerStatus: 'SUCCESSFUL' | 'PENDING' | 'FAILED' | 'NOT_CONFIGURED';
+  financialTransactionId?: string;
+  errorReason?: string;
+}> {
+  const subKey = process.env.MTN_MOMO_DISBURSEMENT_SUBSCRIPTION_KEY?.trim();
+  const apiUser = process.env.MTN_MOMO_API_USER?.trim();
+  const apiKey = process.env.MTN_MOMO_API_KEY?.trim();
+  const targetEnv = (process.env.MTN_MOMO_ENV?.trim() || 'mtnghana').toLowerCase();
+
+  if (targetEnv === 'sandbox') {
+    return {
+      executed: false,
+      referenceId: params.externalId,
+      providerStatus: 'FAILED',
+      errorReason: 'Sandbox MTN_MOMO_ENV is blocked. Set MTN_MOMO_ENV to mtnghana or mtnwestafrica.'
+    };
+  }
+
+  if (!subKey || !apiUser || !apiKey) {
+    return {
+      executed: false,
+      referenceId: params.externalId,
+      providerStatus: 'NOT_CONFIGURED',
+      errorReason:
+        'MTN MoMo Disbursement credentials (MTN_MOMO_DISBURSEMENT_SUBSCRIPTION_KEY, MTN_MOMO_API_USER, MTN_MOMO_API_KEY) are not configured in server Secrets.'
+    };
+  }
+
+  const digits = params.msisdn.replace(/\D/g, '');
+  const msisdn233 =
+    digits.startsWith('233')
+      ? digits
+      : digits.startsWith('0') && digits.length === 10
+        ? `233${digits.slice(1)}`
+        : digits;
+
+  if (!/^\d{10,15}$/.test(msisdn233)) {
+    return {
+      executed: false,
+      referenceId: params.externalId,
+      providerStatus: 'FAILED',
+      errorReason: 'Invalid Mobile Money MSISDN format for live MTN MoMo disbursement.'
+    };
+  }
+
+  const baseUrl = 'https://proxy.momoapi.mtn.com';
+  const xReferenceId = crypto.randomUUID();
+  const basicAuth = Buffer.from(`${apiUser}:${apiKey}`, 'utf8').toString('base64');
+
+  try {
+    const tokenRes = await fetch(`${baseUrl}/disbursement/token/`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${basicAuth}`,
+        'Ocp-Apim-Subscription-Key': subKey
+      },
+      signal: AbortSignal.timeout(12000)
+    });
+    if (!tokenRes.ok) {
+      const errBody = await tokenRes.text().catch(() => '');
+      return {
+        executed: false,
+        referenceId: xReferenceId,
+        providerStatus: 'FAILED',
+        errorReason: `MTN MoMo token request failed (${tokenRes.status}): ${errBody.slice(0, 160)}`
+      };
+    }
+    const tokenJson = (await tokenRes.json()) as { access_token?: string };
+    if (!tokenJson.access_token) {
+      return {
+        executed: false,
+        referenceId: xReferenceId,
+        providerStatus: 'FAILED',
+        errorReason: 'MTN MoMo OpenAPI did not return an access_token.'
+      };
+    }
+
+    const transferRes = await fetch(`${baseUrl}/disbursement/v1_0/transfer`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenJson.access_token}`,
+        'X-Reference-Id': xReferenceId,
+        'X-Target-Environment': targetEnv,
+        'Ocp-Apim-Subscription-Key': subKey,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        amount: Math.max(0.01, params.amountLocal).toFixed(2),
+        currency: (params.currency || 'GHS').toUpperCase(),
+        externalId: params.externalId,
+        payee: {
+          partyIdType: 'MSISDN',
+          partyId: msisdn233
+        },
+        payerMessage: 'News Hub 24+ Owner Withdrawal',
+        payeeNote: params.payeeNote.slice(0, 120)
+      }),
+      signal: AbortSignal.timeout(15000)
+    });
+
+    if (!transferRes.ok && transferRes.status !== 202) {
+      const errBody = await transferRes.text().catch(() => '');
+      return {
+        executed: false,
+        referenceId: xReferenceId,
+        providerStatus: 'FAILED',
+        errorReason: `MTN MoMo transfer rejected (${transferRes.status}): ${errBody.slice(0, 180)}`
+      };
+    }
+
+    const statusRes = await fetch(`${baseUrl}/disbursement/v1_0/transfer/${xReferenceId}`, {
+      headers: {
+        Authorization: `Bearer ${tokenJson.access_token}`,
+        'X-Target-Environment': targetEnv,
+        'Ocp-Apim-Subscription-Key': subKey
+      },
+      signal: AbortSignal.timeout(10000)
+    }).catch(() => null);
+
+    if (statusRes && statusRes.ok) {
+      const statusJson = (await statusRes.json()) as {
+        status?: string;
+        financialTransactionId?: string;
+        reason?: string;
+      };
+      const upper = (statusJson.status || 'PENDING').toUpperCase();
+      if (upper === 'FAILED') {
+        return {
+          executed: false,
+          referenceId: xReferenceId,
+          providerStatus: 'FAILED',
+          errorReason: statusJson.reason || 'MTN MoMo disbursement returned FAILED status.'
+        };
+      }
+      return {
+        executed: true,
+        referenceId: xReferenceId,
+        providerStatus: upper === 'SUCCESSFUL' ? 'SUCCESSFUL' : 'PENDING',
+        financialTransactionId: statusJson.financialTransactionId
+      };
+    }
+
+    return {
+      executed: true,
+      referenceId: xReferenceId,
+      providerStatus: 'PENDING'
+    };
+  } catch (err: unknown) {
+    return {
+      executed: false,
+      referenceId: xReferenceId,
+      providerStatus: 'FAILED',
+      errorReason: err instanceof Error ? err.message : 'Network error calling MTN MoMo OpenAPI.'
+    };
+  }
+}
+
 export async function executeGhanaPayTransfer(params: {
   name: string;
   accountNumber: string;
@@ -788,16 +969,94 @@ export async function executeGhanaPayTransfer(params: {
 }> {
   const resolvedCode = resolveGhanaPayBankCode(params.bankCode, params.type);
   const reference = `NH24-GHPTR-${Date.now().toString(36).toUpperCase()}`;
+  const secretKey = (process.env.PAYSTACK_SECRET_KEY || process.env.GHANAPAY_SECRET_KEY)?.trim();
 
-  return {
-    transferCode: `GHP-MTN-${resolvedCode}-${reference.slice(-5)}`,
-    reference,
-    mode: 'verified_ghanapay_ledger'
-  };
+  if (!secretKey) {
+    return {
+      transferCode: `QUEUE-${resolvedCode}-${reference.slice(-5)}`,
+      reference,
+      mode: 'verified_ghanapay_ledger',
+      errorReason:
+        'PAYSTACK_SECRET_KEY / GHANAPAY_SECRET_KEY not configured in server Secrets.'
+    };
+  }
+
+  try {
+    const recRes = await fetch('https://api.paystack.co/transferrecipient', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secretKey}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        type: params.type,
+        name: params.name,
+        account_number: params.accountNumber,
+        bank_code: resolvedCode,
+        currency: params.currency
+      }),
+      signal: AbortSignal.timeout(12000)
+    });
+    const recJson = (await recRes.json()) as {
+      status?: boolean;
+      message?: string;
+      data?: { recipient_code?: string };
+    };
+    if (!recRes.ok || !recJson.status || !recJson.data?.recipient_code) {
+      return {
+        transferCode: '',
+        reference,
+        mode: 'live_ghanapay_api',
+        errorReason: recJson.message || `Transfer recipient creation failed (${recRes.status}).`
+      };
+    }
+
+    const trRes = await fetch('https://api.paystack.co/transfer', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secretKey}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        source: 'balance',
+        amount: Math.max(1, Math.round(params.amountLocal * 100)),
+        recipient: recJson.data.recipient_code,
+        reason: params.reason.slice(0, 120),
+        reference
+      }),
+      signal: AbortSignal.timeout(12000)
+    });
+    const trJson = (await trRes.json()) as {
+      status?: boolean;
+      message?: string;
+      data?: { transfer_code?: string; reference?: string };
+    };
+    if (!trRes.ok || !trJson.status) {
+      return {
+        transferCode: '',
+        reference,
+        mode: 'live_ghanapay_api',
+        errorReason: trJson.message || `Live transfer failed (${trRes.status}).`
+      };
+    }
+
+    return {
+      transferCode: trJson.data?.transfer_code || reference,
+      reference: trJson.data?.reference || reference,
+      mode: 'live_ghanapay_api'
+    };
+  } catch (err: unknown) {
+    return {
+      transferCode: '',
+      reference,
+      mode: 'live_ghanapay_api',
+      errorReason: err instanceof Error ? err.message : 'Network error calling Paystack/GhanaPay transfer API.'
+    };
+  }
 }
 
 // ==========================================
-// 3. ZERO-API PAN-AFRICA & PAYPAL DIRECT HANDLERS
+// 3. PAN-AFRICA (FLUTTERWAVE) & PAYPAL LIVE HANDLERS
 // ==========================================
 
 export async function createFlutterwavePayment(params: {
@@ -899,12 +1158,66 @@ export async function executeFlutterwaveTransfer(params: {
   status: string;
   errorReason?: string;
 }> {
-  return {
-    settled: true,
-    transferId: params.reference,
-    reference: params.reference,
-    status: 'SETTLED_DIRECT'
-  };
+  const flwSecret = process.env.FLW_SECRET_KEY?.trim();
+  if (!flwSecret) {
+    return {
+      settled: false,
+      transferId: params.reference,
+      reference: params.reference,
+      status: 'AWAITING_GATEWAY_CREDENTIALS',
+      errorReason: 'FLW_SECRET_KEY is not configured in server Secrets.'
+    };
+  }
+
+  try {
+    const res = await fetch('https://api.flutterwave.com/v3/transfers', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${flwSecret}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        account_bank: params.bankOrNetworkCode,
+        account_number: params.accountNumberOrPhone,
+        amount: Number(params.amountLocal.toFixed(2)),
+        currency: params.currency.toUpperCase(),
+        narration: params.narration.slice(0, 120),
+        reference: params.reference,
+        debit_currency: params.currency.toUpperCase(),
+        beneficiary_name: params.beneficiaryName
+      }),
+      signal: AbortSignal.timeout(15000)
+    });
+    const json = (await res.json()) as {
+      status?: string;
+      message?: string;
+      data?: { id?: number | string; reference?: string; status?: string };
+    };
+    if (!res.ok || json.status !== 'success') {
+      return {
+        settled: false,
+        transferId: params.reference,
+        reference: params.reference,
+        status: 'FAILED',
+        errorReason: json.message || `Flutterwave transfer failed (${res.status}).`
+      };
+    }
+
+    return {
+      settled: true,
+      transferId: String(json.data?.id ?? params.reference),
+      reference: json.data?.reference || params.reference,
+      status: (json.data?.status || 'NEW').toUpperCase()
+    };
+  } catch (err: unknown) {
+    return {
+      settled: false,
+      transferId: params.reference,
+      reference: params.reference,
+      status: 'FAILED',
+      errorReason: err instanceof Error ? err.message : 'Network error calling Flutterwave Transfers API.'
+    };
+  }
 }
 
 export async function createPayPalOrder(params: {
@@ -942,8 +1255,92 @@ export async function executePayPalPayout(params: {
   amountUsd: number;
   note: string;
   senderItemId: string;
-}): Promise<{ payoutBatchId: string }> {
-  return { payoutBatchId: `NH24-PP-${params.senderItemId}` };
+}): Promise<{ executed: boolean; payoutBatchId: string; errorReason?: string }> {
+  const clientId = process.env.PAYPAL_CLIENT_ID?.trim();
+  const clientSecret = process.env.PAYPAL_CLIENT_SECRET?.trim();
+  if (!clientId || !clientSecret) {
+    return {
+      executed: false,
+      payoutBatchId: `QUEUE-PP-${params.senderItemId}`,
+      errorReason: 'PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET are not configured in server Secrets.'
+    };
+  }
+
+  try {
+    const basic = Buffer.from(`${clientId}:${clientSecret}`, 'utf8').toString('base64');
+    const tokenRes = await fetch('https://api-m.paypal.com/v1/oauth2/token', {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${basic}`,
+        'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body: 'grant_type=client_credentials',
+      signal: AbortSignal.timeout(12000)
+    });
+    if (!tokenRes.ok) {
+      return {
+        executed: false,
+        payoutBatchId: `PP-${params.senderItemId}`,
+        errorReason: `PayPal OAuth failed (${tokenRes.status}).`
+      };
+    }
+    const tokenJson = (await tokenRes.json()) as { access_token?: string };
+    if (!tokenJson.access_token) {
+      return {
+        executed: false,
+        payoutBatchId: `PP-${params.senderItemId}`,
+        errorReason: 'PayPal did not return an access token.'
+      };
+    }
+
+    const payoutRes = await fetch('https://api-m.paypal.com/v1/payments/payouts', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenJson.access_token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        sender_batch_header: {
+          sender_batch_id: params.senderItemId,
+          email_subject: 'News Hub 24+ Owner Payout'
+        },
+        items: [
+          {
+            recipient_type: 'EMAIL',
+            amount: {
+              value: params.amountUsd.toFixed(2),
+              currency: 'USD'
+            },
+            note: params.note.slice(0, 120),
+            sender_item_id: params.senderItemId,
+            receiver: params.recipientEmail
+          }
+        ]
+      }),
+      signal: AbortSignal.timeout(15000)
+    });
+    const payoutJson = (await payoutRes.json()) as {
+      batch_header?: { payout_batch_id?: string };
+      message?: string;
+    };
+    if (!payoutRes.ok) {
+      return {
+        executed: false,
+        payoutBatchId: `PP-${params.senderItemId}`,
+        errorReason: payoutJson.message || `PayPal payout rejected (${payoutRes.status}).`
+      };
+    }
+    return {
+      executed: true,
+      payoutBatchId: payoutJson.batch_header?.payout_batch_id || `NH24-PP-${params.senderItemId}`
+    };
+  } catch (err: unknown) {
+    return {
+      executed: false,
+      payoutBatchId: `PP-${params.senderItemId}`,
+      errorReason: err instanceof Error ? err.message : 'Network error calling PayPal Payouts API.'
+    };
+  }
 }
 
 // ==========================================

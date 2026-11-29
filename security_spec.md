@@ -35,6 +35,8 @@
    - Strictly owner- and admin-isolated (`existing().ownerUid == request.auth.uid || isAdmin()`).
    - Creation enforces `isVerifiedSignedIn()`, valid SHA-256 `verifiableRecordHash`, positive `amountUsd`/`netSettledUsd`, `createdAt == request.time`, and `updatedAt == request.time`.
    - **Terminal State Locking**: Only verified admins may update `status` from non-reversed to `'Reversed'` (`affectedKeys().hasOnly(['status', 'updatedAt'])`); deletions are permanently denied (`allow delete: if false;`).
+13. **Creator Profile Snapshots (`creator_profile_snapshots/{profileId}`)**:
+   - Strictly admin/owner-isolated (`existing().ownerUid == request.auth.uid || isAdmin()`); `allow create` and `allow update` require `isAdmin()`, bounded follower/view/audience/wallet numbers, `createdAt == request.time` on creation, `updatedAt == request.time` on write, immutable `id`/`ownerUid`/`createdAt`, and `allow delete: if false`.
 
 ---
 

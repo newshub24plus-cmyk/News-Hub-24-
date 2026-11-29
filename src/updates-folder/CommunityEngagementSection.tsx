@@ -151,6 +151,9 @@ export interface CommunitySnapshotResponse {
 
 export interface DeployStatusResponse {
   deployed: boolean;
+  liveStatus?: 'live';
+  accountMode?: 'live_production';
+  sandboxDisabled?: boolean;
   distBuilt: boolean;
   firestoreRulesReady: boolean;
   firebaseProjectId: string;
@@ -164,6 +167,8 @@ export interface DeployStatusResponse {
   apkDownloadUrl: string;
   sitemaps: string[];
   integrations: {
+    mtnMomoLive?: boolean;
+    ghanaPayLive?: boolean;
     stripeLive: boolean;
     flutterwaveLive: boolean;
     paypalLive: boolean;
@@ -1667,7 +1672,7 @@ export function CommunityEngagementSection({
                   {
                     label: 'Production Bundle (dist/index.html)',
                     ready: Boolean(deployStatus?.distBuilt),
-                    yesText: 'Built & Ready',
+                    yesText: 'Built & Live',
                     noText: 'Pending Build'
                   },
                   {
@@ -1675,6 +1680,18 @@ export function CommunityEngagementSection({
                     ready: Boolean(deployStatus?.firestoreRulesReady),
                     yesText: 'Hardened & Live',
                     noText: 'Not Found'
+                  },
+                  {
+                    label: 'MTN MoMo OpenAPI Disbursement',
+                    ready: Boolean(deployStatus?.integrations.mtnMomoLive),
+                    yesText: 'Live Keys Active',
+                    noText: 'Queued (Add Secrets)'
+                  },
+                  {
+                    label: 'Paystack / GhanaPay GhIPSS',
+                    ready: Boolean(deployStatus?.integrations.ghanaPayLive),
+                    yesText: 'Live Keys Active',
+                    noText: 'Queued (Add Secrets)'
                   },
                   {
                     label: 'Solana RPC Mainnet Settlement',

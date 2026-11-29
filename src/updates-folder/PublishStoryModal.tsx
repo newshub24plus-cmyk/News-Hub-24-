@@ -40,6 +40,7 @@ export function PublishStoryModal({
   const [pullQuote, setPullQuote] = useState('');
   const [body, setBody] = useState('');
   const [breaking, setBreaking] = useState(false);
+  const [sendFollowerEmailAlerts, setSendFollowerEmailAlerts] = useState(true);
   const [targetPlatforms, setTargetPlatforms] = useState<string[]>([
     'website',
     'android_apk',
@@ -118,7 +119,8 @@ export function PublishStoryModal({
           pullQuote: pullQuote.trim(),
           body: body.trim(),
           breaking,
-          publishPlatforms: targetPlatforms
+          publishPlatforms: targetPlatforms,
+          sendFollowerEmailAlerts
         })
       });
 
@@ -135,7 +137,9 @@ export function PublishStoryModal({
       setPullQuote('');
       setBody('');
       setBreaking(false);
-      onPublished(payload.article as NewsArticle, payload.message as string);
+      const alertSummary =
+        payload.emailAlertDispatch?.note ? ` (${payload.emailAlertDispatch.note})` : '';
+      onPublished(payload.article as NewsArticle, `${payload.message as string}${alertSummary}`);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to publish story right now.');
     } finally {
@@ -329,15 +333,27 @@ export function PublishStoryModal({
             />
           </div>
 
-          <label className="flex items-center gap-2.5 text-xs text-[#292524] dark:text-[#D6D3CD] cursor-pointer select-none pt-1">
-            <input
-              type="checkbox"
-              checked={breaking}
-              onChange={(e) => setBreaking(e.target.checked)}
-              className="h-4 w-4 rounded-sm border-[#D6D1C7] dark:border-[#3A3732] accent-[#991B1B]"
-            />
-            <span>Feature in the live Breaking News wire banner</span>
-          </label>
+          <div className="space-y-2 pt-1">
+            <label className="flex items-center gap-2.5 text-xs text-[#292524] dark:text-[#D6D3CD] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={breaking}
+                onChange={(e) => setBreaking(e.target.checked)}
+                className="h-4 w-4 rounded-sm border-[#D6D1C7] dark:border-[#3A3732] accent-[#991B1B]"
+              />
+              <span>Feature in the live Breaking News wire banner</span>
+            </label>
+
+            <label className="flex items-center gap-2.5 text-xs text-[#292524] dark:text-[#D6D3CD] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={sendFollowerEmailAlerts}
+                onChange={(e) => setSendFollowerEmailAlerts(e.target.checked)}
+                className="h-4 w-4 rounded-sm border-[#D6D1C7] dark:border-[#3A3732] accent-[#991B1B]"
+              />
+              <span>Email new story alert with direct read link to matching followers</span>
+            </label>
+          </div>
 
           {/* Cross-Platform Story Syndication Selector */}
           <fieldset className="p-3.5 bg-[#F5F2EB] dark:bg-[#1C1B19] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-2.5">

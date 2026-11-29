@@ -188,4 +188,13 @@ export const DIRTY_DOZEN_PAYLOADS: DirtyDozenCase[] = [
     payload: { amountUsd: 50000, status: 'Disbursed' },
     expectedResult: 'PERMISSION_DENIED',
   },
+  {
+    id: 20,
+    name: 'Non-Admin Creator Profile Snapshot Forgery',
+    operation: 'create',
+    path: 'creator_profile_snapshots/nh24_primary_creator',
+    auth: { uid: 'user_a', email: 'a@example.com', email_verified: true },
+    payload: { id: 'nh24_primary_creator', ownerUid: 'user_a', walletBalanceUsd: 999999 },
+    expectedResult: 'PERMISSION_DENIED',
+  },
 ];

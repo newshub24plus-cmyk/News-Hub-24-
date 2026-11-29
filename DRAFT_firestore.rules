@@ -603,6 +603,92 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidStoryEmailSubscription(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'email', 'followerName', 'catalogs',
+          'frequency', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'email', 'followerName', 'catalogs',
+          'frequency', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id) && data.id.size() >= 3
+        && isValidId(data.ownerUid)
+        && data.email is string && data.email.size() >= 5 && data.email.size() <= 160
+        && data.followerName is string && data.followerName.size() >= 1 && data.followerName.size() <= 80
+        && data.catalogs is list && data.catalogs.size() >= 1 && data.catalogs.size() <= 12
+        && data.catalogs[0] is string && data.catalogs[0].size() >= 2 && data.catalogs[0].size() <= 64
+        && (data.frequency == 'instant' || data.frequency == 'daily_digest')
+        && (data.status == 'active' || data.status == 'unsubscribed')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStoryEmailDispatch(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'storyId', 'storySlug', 'storyTitle',
+          'storyCategory', 'storyUrl', 'trigger', 'transportMode',
+          'recipientCount', 'sentCount', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'storyId', 'storySlug', 'storyTitle',
+          'storyCategory', 'storyUrl', 'trigger', 'transportMode',
+          'recipientCount', 'sentCount', 'createdAt'
+        ])
+        && isValidId(data.id) && data.id.size() >= 3
+        && isValidId(data.ownerUid)
+        && isValidId(data.storyId)
+        && data.storySlug is string && data.storySlug.size() >= 2 && data.storySlug.size() <= 160
+        && data.storyTitle is string && data.storyTitle.size() >= 4 && data.storyTitle.size() <= 240
+        && data.storyCategory is string && data.storyCategory.size() >= 2 && data.storyCategory.size() <= 64
+        && data.storyUrl is string && data.storyUrl.size() >= 10 && data.storyUrl.size() <= 400
+        && (
+          data.trigger == 'auto_publish' ||
+          data.trigger == 'ai_newsroom' ||
+          data.trigger == 'manual_broadcast' ||
+          data.trigger == 'welcome_confirmation'
+        )
+        && (
+          data.transportMode == 'live_resend' ||
+          data.transportMode == 'live_smtp' ||
+          data.transportMode == 'queued_smtp_unconfigured'
+        )
+        && data.recipientCount is number && data.recipientCount >= 0 && data.recipientCount <= 1000000
+        && data.sentCount is number && data.sentCount >= 0 && data.sentCount <= 1000000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCreatorProfileSnapshot(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'creatorHandle', 'totalFollowers',
+          'emailSubscribersCount', 'totalViews', 'audienceReached',
+          'walletBalanceUsd', 'totalTransferredFromConnectedUsd',
+          'totalExternalWithdrawnUsd', 'readyForExternalPayment',
+          'preferredDestinationLabel', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'creatorHandle', 'totalFollowers',
+          'emailSubscribersCount', 'totalViews', 'audienceReached',
+          'walletBalanceUsd', 'totalTransferredFromConnectedUsd',
+          'totalExternalWithdrawnUsd', 'readyForExternalPayment',
+          'preferredDestinationLabel', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id) && data.id.size() >= 3
+        && isValidId(data.ownerUid)
+        && data.creatorHandle is string && data.creatorHandle.size() >= 2 && data.creatorHandle.size() <= 64
+        && data.totalFollowers is number && data.totalFollowers >= 0 && data.totalFollowers <= 1000000000
+        && data.emailSubscribersCount is number && data.emailSubscribersCount >= 0 && data.emailSubscribersCount <= 1000000000
+        && data.totalViews is number && data.totalViews >= 0 && data.totalViews <= 100000000000
+        && data.audienceReached is number && data.audienceReached >= 0 && data.audienceReached <= 100000000000
+        && data.walletBalanceUsd is number && data.walletBalanceUsd >= 0 && data.walletBalanceUsd <= 100000000
+        && data.totalTransferredFromConnectedUsd is number && data.totalTransferredFromConnectedUsd >= 0 && data.totalTransferredFromConnectedUsd <= 100000000
+        && data.totalExternalWithdrawnUsd is number && data.totalExternalWithdrawnUsd >= 0 && data.totalExternalWithdrawnUsd <= 100000000
+        && data.readyForExternalPayment is bool
+        && data.preferredDestinationLabel is string && data.preferredDestinationLabel.size() >= 2 && data.preferredDestinationLabel.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection: /admins/{userId}
     // -------------------------------------------------------------------------
@@ -1087,6 +1173,90 @@ service cloud.firestore {
         && existing().status != 'Reversed'
         && incoming().status == 'Reversed'
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /story_email_followers/{subscriptionId}
+    // Owner-isolated follower email alert subscriptions (contains PII: email).
+    // -------------------------------------------------------------------------
+    match /story_email_followers/{subscriptionId} {
+      allow get: if isValidId(subscriptionId)
+        && isSignedIn()
+        && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn()
+        && (existing().ownerUid == request.auth.uid || isBootstrapAdmin());
+      allow create: if isVerifiedSignedIn()
+        && isValidId(subscriptionId)
+        && isValidStoryEmailSubscription(incoming())
+        && incoming().id == subscriptionId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedSignedIn()
+        && isValidId(subscriptionId)
+        && isValidStoryEmailSubscription(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (existing().ownerUid == request.auth.uid || isAdmin())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'followerName', 'catalogs', 'frequency', 'status', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedSignedIn()
+        && isValidId(subscriptionId)
+        && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /story_email_dispatches/{dispatchId}
+    // Non-PII editorial receipts for story email alerts sent by verified admins.
+    // -------------------------------------------------------------------------
+    match /story_email_dispatches/{dispatchId} {
+      allow get: if isValidId(dispatchId);
+      allow list: if true;
+      allow create: if isAdmin()
+        && isValidId(dispatchId)
+        && isValidStoryEmailDispatch(incoming())
+        && incoming().id == dispatchId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(dispatchId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /creator_profile_snapshots/{profileId}
+    // Admin-isolated Creator Profile Dashboard & Creator Wallet readiness state.
+    // -------------------------------------------------------------------------
+    match /creator_profile_snapshots/{profileId} {
+      allow get: if isValidId(profileId)
+        && isSignedIn()
+        && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn()
+        && (existing().ownerUid == request.auth.uid || isBootstrapAdmin());
+      allow create: if isAdmin()
+        && isValidId(profileId)
+        && isValidCreatorProfileSnapshot(incoming())
+        && incoming().id == profileId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(profileId)
+        && isValidCreatorProfileSnapshot(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'creatorHandle', 'totalFollowers', 'emailSubscribersCount',
+          'totalViews', 'audienceReached', 'walletBalanceUsd',
+          'totalTransferredFromConnectedUsd', 'totalExternalWithdrawnUsd',
+          'readyForExternalPayment', 'preferredDestinationLabel', 'updatedAt'
+        ]);
       allow delete: if false;
     }
   }

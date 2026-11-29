@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +16,21 @@ export type MotherAppStreamType =
   | 'reader_tip'
   | 'live_checkout_settlement'
   | 'webhook_event';
+
+export type ConnectedMonetizedSourceKey =
+  | 'base44_app'
+  | 'website'
+  | 'android_apk'
+  | 'meta_facebook'
+  | 'meta_instagram'
+  | 'meta_threads'
+  | 'meta_whatsapp'
+  | 'youtube'
+  | 'creator_studio'
+  | 'airtime_bundles'
+  | 'rewards_ledger'
+  | 'live_gateways'
+  | 'master_consolidation';
 
 export interface MotherAppRevenueEventRecord {
   id: string;
@@ -35,6 +51,28 @@ export interface MotherAppRevenueEventRecord {
   settlementMode: 'live_configured' | 'verified_treasury_ledger';
   externalTxRef?: string;
   withdrawalId?: string;
+  masterTransferId?: string;
+  note: string;
+  createdAt: string;
+}
+
+export interface MasterInboundTransferRecord {
+  id: string;
+  sourceAccountKey: ConnectedMonetizedSourceKey;
+  sourceAccountLabel: string;
+  sourceOrigin: string;
+  destinationRole: 'master_treasury_mother';
+  destinationAccountEmail: string;
+  grossUsd: number;
+  feeUsd: number;
+  netTransferredUsd: number;
+  transferGhs: number;
+  equivalentSol: number;
+  verifiedRealFunds: boolean;
+  settlementMode: 'live_configured' | 'verified_treasury_ledger';
+  externalTxRef?: string;
+  withdrawalId?: string;
+  forwardedToPreferredAccount?: boolean;
   note: string;
   createdAt: string;
 }
@@ -44,7 +82,9 @@ export interface MotherAppConnectionState {
   motherOrigin: string;
   storyId: string;
   appName: string;
-  relationshipRole: 'mother_app';
+  relationshipRole: 'master_treasury_mother' | 'mother_app';
+  linkedMotherAppRole?: 'inbound_mother_app_source';
+  masterAccountLabel?: string;
   connectedAt: string;
   updatedAt: string;
   lastHandshakeAt: string | null;
@@ -59,7 +99,9 @@ export interface MotherAppConnectionState {
   totalPlatformFeeUsd: number;
   totalCreatorNetUsd: number;
   totalWithdrawnUsd: number;
+  totalTransferredToMasterUsd: number;
   events: MotherAppRevenueEventRecord[];
+  masterTransfers: MasterInboundTransferRecord[];
 }
 
 const motherAppLedgerPath = path.join(__dirname, 'mother-app-ledger.json');
@@ -89,6 +131,22 @@ export function isAllowedBase44MotherUrl(raw: string): boolean {
       host === 'base44.app' ||
       host.endsWith('.base44.app')
     );
+  } catch {
+    return false;
+  }
+}
+
+export function verifyBase44WebhookSignature(
+  rawPayload: string,
+  signatureHeader: string | undefined,
+  secret: string
+): boolean {
+  if (!secret || !signatureHeader) return false;
+  const normalizedSig = signatureHeader.trim().replace(/^sha256=/i, '');
+  if (!/^[a-f0-9]{64}$/i.test(normalizedSig)) return false;
+  const expected = crypto.createHmac('sha256', secret).update(rawPayload, 'utf8').digest('hex');
+  try {
+    return crypto.timingSafeEqual(Buffer.from(normalizedSig, 'hex'), Buffer.from(expected, 'hex'));
   } catch {
     return false;
   }
@@ -125,7 +183,9 @@ function buildInitialMotherAppState(initialUrl?: string): MotherAppConnectionSta
     motherOrigin: parts.origin,
     storyId: parts.storyId,
     appName: 'News Hub 24+ Base44 Mother App',
-    relationshipRole: 'mother_app',
+    relationshipRole: 'master_treasury_mother',
+    linkedMotherAppRole: 'inbound_mother_app_source',
+    masterAccountLabel: 'News Hub 24+ Master Treasury (Mother of All Real Money Transfers)',
     connectedAt: nowIso,
     updatedAt: nowIso,
     lastHandshakeAt: null,
@@ -140,7 +200,9 @@ function buildInitialMotherAppState(initialUrl?: string): MotherAppConnectionSta
     totalPlatformFeeUsd: 0,
     totalCreatorNetUsd: 0,
     totalWithdrawnUsd: 0,
-    events: []
+    totalTransferredToMasterUsd: 0,
+    events: [],
+    masterTransfers: []
   };
 }
 
@@ -156,10 +218,24 @@ export function loadMotherAppState(initialUrl?: string): MotherAppConnectionStat
           motherAppUrl: parts.cleanUrl,
           motherOrigin: parts.origin,
           storyId: parts.storyId,
+          relationshipRole: 'master_treasury_mother',
+          linkedMotherAppRole: 'inbound_mother_app_source',
+          masterAccountLabel: 'News Hub 24+ Master Treasury (Mother of All Real Money Transfers)',
+          totalTransferredToMasterUsd:
+            typeof parsed.totalTransferredToMasterUsd === 'number' &&
+            Number.isFinite(parsed.totalTransferredToMasterUsd)
+              ? parsed.totalTransferredToMasterUsd
+              : 0,
           events: Array.isArray(parsed.events)
             ? parsed.events.slice(0, 60).map((ev) => ({
                 ...ev,
                 verifiedRealFunds: ev.verifiedRealFunds === true
+              }))
+            : [],
+          masterTransfers: Array.isArray(parsed.masterTransfers)
+            ? parsed.masterTransfers.slice(0, 80).map((tr) => ({
+                ...tr,
+                verifiedRealFunds: tr.verifiedRealFunds === true
               }))
             : []
         };

@@ -122,6 +122,17 @@ function clampStr(value: string, maxLen: number, fallback = ''): string {
   return trimmed.slice(0, maxLen);
 }
 
+function clampBoundedStr(
+  value: string,
+  minLen: number,
+  maxLen: number,
+  fallback: string
+): string {
+  const cleaned = clampStr(value, maxLen, fallback);
+  if (cleaned.length >= minLen) return cleaned;
+  return clampStr(fallback, maxLen, fallback);
+}
+
 // ==========================================
 // 1. GHANAPAY LOGIN & WALLET PROFILE
 // ==========================================
@@ -1380,7 +1391,8 @@ export async function syncVerifiableRecordToFirestore(
   if (!SHA256_HEX_REGEX.test(rec.prevHash) || !SHA256_HEX_REGEX.test(rec.recordHash)) {
     return false;
   }
-  const docId = sanitizeDocId(rec.id, 'vdb');
+  const rawId = sanitizeDocId(rec.id, 'vdb');
+  const docId = rawId.length >= 4 ? rawId : `vdb-${rawId}`;
   const path = `verifiable_ledger_records/${docId}`;
   const docRef = doc(db, 'verifiable_ledger_records', docId);
   try {
@@ -1391,20 +1403,22 @@ export async function syncVerifiableRecordToFirestore(
       ownerUid: user.uid,
       seq: Math.max(1, Math.min(10000000, Math.round(rec.seq))),
       recordType: rec.recordType,
-      rail: clampStr(rec.rail, 64, 'live_treasury'),
-      networkCode: clampStr(rec.networkCode, 32, 'MTN'),
-      accountMasked: clampStr(rec.accountMasked, 80, '•••• 1975'),
+      rail: clampBoundedStr(rec.rail, 2, 64, 'live_treasury'),
+      networkCode: clampBoundedStr(rec.networkCode, 2, 32, 'MTN'),
+      accountMasked: clampBoundedStr(rec.accountMasked, 2, 80, '•••• 1975'),
       amountUsd: Math.max(0, Math.min(10000000, Number(rec.amountUsd.toFixed(2)))),
       deltaUsd: Math.max(-10000000, Math.min(10000000, Number(rec.deltaUsd.toFixed(2)))),
       ...(typeof rec.amountLocal === 'number' && Number.isFinite(rec.amountLocal)
         ? { amountLocal: Math.max(0, Math.min(500000000, Number(rec.amountLocal.toFixed(2)))) }
         : {}),
-      ...(rec.currencyLocal ? { currencyLocal: clampStr(rec.currencyLocal, 8, 'GHS') } : {}),
+      ...(rec.currencyLocal
+        ? { currencyLocal: clampBoundedStr(rec.currencyLocal, 3, 8, 'GHS') }
+        : {}),
       balanceBeforeUsd: Math.max(0, Math.min(100000000, Number(rec.balanceBeforeUsd.toFixed(2)))),
       balanceAfterUsd: Math.max(0, Math.min(100000000, Number(rec.balanceAfterUsd.toFixed(2)))),
-      referenceId: clampStr(rec.referenceId, 128, docId),
+      referenceId: clampBoundedStr(rec.referenceId, 2, 128, docId),
       settlementMode: rec.settlementMode,
-      note: clampStr(rec.note, 240, 'Verified live production entry'),
+      note: clampBoundedStr(rec.note, 2, 240, 'Verified live production entry'),
       prevHash: rec.prevHash,
       recordHash: rec.recordHash,
       createdAt: serverTimestamp()
@@ -1423,7 +1437,8 @@ export async function syncMomoWithdrawalOrderToFirestore(
   if (!SHA256_HEX_REGEX.test(order.verifiableRecordHash)) {
     return false;
   }
-  const docId = sanitizeDocId(order.id, 'momo');
+  const rawId = sanitizeDocId(order.id, 'momo');
+  const docId = rawId.length >= 4 ? rawId : `momo-${rawId}`;
   const path = `momo_withdrawal_orders/${docId}`;
   const docRef = doc(db, 'momo_withdrawal_orders', docId);
   try {
@@ -1437,25 +1452,25 @@ export async function syncMomoWithdrawalOrderToFirestore(
     await setDoc(docRef, {
       id: docId,
       ownerUid: user.uid,
-      destinationLabel: clampStr(order.destinationLabel, 120, 'MTN MoMo Ghana'),
-      maskedAccount: clampStr(order.maskedAccount, 64, '•••• 1975'),
-      networkCode: clampStr(order.networkCode, 32, 'MTN'),
-      currency: clampStr(order.currency, 8, 'GHS'),
+      destinationLabel: clampBoundedStr(order.destinationLabel, 2, 120, 'MTN MoMo Ghana'),
+      maskedAccount: clampBoundedStr(order.maskedAccount, 2, 64, '•••• 1975'),
+      networkCode: clampBoundedStr(order.networkCode, 2, 32, 'MTN'),
+      currency: clampBoundedStr(order.currency, 3, 8, 'GHS'),
       amountUsd,
       feeUsd,
       netSettledUsd,
       amountGhs: Math.max(0, Math.min(100000000, Number(order.amountGhs.toFixed(2)))),
       settlementMode: order.settlementMode,
-      settlementReference: clampStr(order.settlementReference, 128, docId),
+      settlementReference: clampBoundedStr(order.settlementReference, 2, 128, docId),
       status: order.status,
       verifiableRecordHash: order.verifiableRecordHash,
-      note: clampStr(order.note, 240, 'Express MTN MoMo withdrawal'),
+      note: clampBoundedStr(order.note, 2, 240, 'Express MTN MoMo withdrawal'),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp()
     });
     return true;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreError(error, OperationType.CREATE, path);
   }
 }
 
@@ -1485,6 +1500,230 @@ export async function loadVerifiableRecordsFromFirestore(
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
+
+export async function loadMomoWithdrawalOrdersFromFirestore(
+  uid: string
+): Promise<MomoWithdrawalOrderFirestore[]> {
+  const path = 'momo_withdrawal_orders';
+  try {
+    const q = query(collection(db, path), where('ownerUid', '==', uid), limit(50));
+    const snap = await getDocs(q);
+    const rows = snap.docs.map((d) => {
+      const raw = d.data() as MomoWithdrawalOrderFirestore;
+      const createdIso =
+        raw.createdAt && typeof raw.createdAt === 'object' && 'toDate' in raw.createdAt
+          ? raw.createdAt.toDate().toISOString()
+          : typeof raw.createdAt === 'string'
+            ? raw.createdAt
+            : new Date().toISOString();
+      const updatedIso =
+        raw.updatedAt && typeof raw.updatedAt === 'object' && 'toDate' in raw.updatedAt
+          ? raw.updatedAt.toDate().toISOString()
+          : typeof raw.updatedAt === 'string'
+            ? raw.updatedAt
+            : createdIso;
+      return {
+        ...raw,
+        createdAt: createdIso,
+        updatedAt: updatedIso
+      };
+    });
+    rows.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    return rows;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+// =========================================================================
+// 11. STORY EMAIL ALERT FOLLOWERS & DISPATCH RECEIPTS
+// =========================================================================
+
+export async function syncFollowerEmailSubscriptionToFirestore(
+  user: User,
+  sub: {
+    id: string;
+    email: string;
+    followerName: string;
+    catalogs: string[];
+    frequency: 'instant' | 'daily_digest';
+    status: 'active' | 'unsubscribed';
+  }
+): Promise<boolean> {
+  if (!user.emailVerified) return false;
+  const rawId = sanitizeDocId(sub.id, 'sub');
+  const docId = rawId.length >= 3 ? rawId : `sub-${rawId}`;
+  const path = `story_email_followers/${docId}`;
+  const docRef = doc(db, 'story_email_followers', docId);
+  try {
+    const existing = await getDoc(docRef);
+    const catalogs = (sub.catalogs.length > 0 ? sub.catalogs : ['All Dispatches'])
+      .slice(0, 12)
+      .map((c) => clampBoundedStr(c, 2, 64, 'All Dispatches'));
+    const followerName = clampBoundedStr(sub.followerName, 1, 80, 'News Hub Reader');
+
+    if (existing.exists()) {
+      await updateDoc(docRef, {
+        followerName,
+        catalogs,
+        frequency: sub.frequency,
+        status: sub.status,
+        updatedAt: serverTimestamp()
+      });
+    } else {
+      await setDoc(docRef, {
+        id: docId,
+        ownerUid: user.uid,
+        email: clampBoundedStr(sub.email.trim().toLowerCase(), 5, 160, user.email || 'reader@newshub24plus.com'),
+        followerName,
+        catalogs,
+        frequency: sub.frequency,
+        status: sub.status,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    }
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function syncStoryEmailDispatchToFirestore(
+  user: User,
+  dispatch: {
+    id: string;
+    storyId: string;
+    storySlug: string;
+    storyTitle: string;
+    storyCategory: string;
+    storyUrl: string;
+    trigger: 'auto_publish' | 'ai_newsroom' | 'manual_broadcast' | 'welcome_confirmation';
+    transportMode: 'live_resend' | 'live_smtp' | 'queued_smtp_unconfigured';
+    recipientCount: number;
+    sentCount: number;
+  }
+): Promise<boolean> {
+  if (!isAgencyAdminUser(user)) return false;
+  const rawId = sanitizeDocId(dispatch.id, 'eml');
+  const docId = rawId.length >= 3 ? rawId : `eml-${rawId}`;
+  const storyId = sanitizeDocId(dispatch.storyId, 'art');
+  const path = `story_email_dispatches/${docId}`;
+  const docRef = doc(db, 'story_email_dispatches', docId);
+  try {
+    const existing = await getDoc(docRef);
+    if (existing.exists()) return true;
+    await setDoc(docRef, {
+      id: docId,
+      ownerUid: user.uid,
+      storyId,
+      storySlug: clampBoundedStr(dispatch.storySlug, 2, 160, storyId),
+      storyTitle: clampBoundedStr(dispatch.storyTitle, 4, 240, 'News Hub 24+ Story Dispatch'),
+      storyCategory: clampBoundedStr(dispatch.storyCategory, 2, 64, 'World'),
+      storyUrl: clampBoundedStr(dispatch.storyUrl, 10, 400, 'https://newshub24plus.com'),
+      trigger: dispatch.trigger,
+      transportMode: dispatch.transportMode,
+      recipientCount: Math.max(0, Math.min(1000000, Math.round(dispatch.recipientCount))),
+      sentCount: Math.max(0, Math.min(1000000, Math.round(dispatch.sentCount))),
+      createdAt: serverTimestamp()
+    });
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+// =========================================================================
+// 12. CREATOR PROFILE DASHBOARD & STABLE WALLET SNAPSHOTS
+// =========================================================================
+
+export interface CreatorProfileSnapshotFirestore {
+  id: string;
+  ownerUid: string;
+  creatorHandle: string;
+  totalFollowers: number;
+  emailSubscribersCount: number;
+  totalViews: number;
+  audienceReached: number;
+  walletBalanceUsd: number;
+  totalTransferredFromConnectedUsd: number;
+  totalExternalWithdrawnUsd: number;
+  readyForExternalPayment: boolean;
+  preferredDestinationLabel: string;
+  createdAt?: Timestamp | string;
+  updatedAt?: Timestamp | string;
+}
+
+export async function syncCreatorProfileSnapshotToFirestore(
+  user: User,
+  snap: Omit<CreatorProfileSnapshotFirestore, 'ownerUid' | 'createdAt' | 'updatedAt'>
+): Promise<boolean> {
+  if (!isAgencyAdminUser(user)) return false;
+  const rawId = sanitizeDocId(snap.id, 'prof');
+  const docId = rawId.length >= 3 ? rawId : `prof-${rawId}`;
+  const path = `creator_profile_snapshots/${docId}`;
+  const docRef = doc(db, 'creator_profile_snapshots', docId);
+  try {
+    const existing = await getDoc(docRef);
+    const payload = {
+      creatorHandle: clampBoundedStr(snap.creatorHandle, 2, 64, '@newshub24plus'),
+      totalFollowers: Math.max(0, Math.min(1000000000, Math.round(snap.totalFollowers))),
+      emailSubscribersCount: Math.max(0, Math.min(1000000000, Math.round(snap.emailSubscribersCount))),
+      totalViews: Math.max(0, Math.min(100000000000, Math.round(snap.totalViews))),
+      audienceReached: Math.max(0, Math.min(100000000000, Math.round(snap.audienceReached))),
+      walletBalanceUsd: Math.max(0, Math.min(100000000, Number(snap.walletBalanceUsd.toFixed(2)))),
+      totalTransferredFromConnectedUsd: Math.max(
+        0,
+        Math.min(100000000, Number(snap.totalTransferredFromConnectedUsd.toFixed(2)))
+      ),
+      totalExternalWithdrawnUsd: Math.max(
+        0,
+        Math.min(100000000, Number(snap.totalExternalWithdrawnUsd.toFixed(2)))
+      ),
+      readyForExternalPayment: Boolean(snap.readyForExternalPayment),
+      preferredDestinationLabel: clampBoundedStr(
+        snap.preferredDestinationLabel,
+        2,
+        120,
+        'MTN MoMo Ghana'
+      )
+    };
+    if (existing.exists()) {
+      await updateDoc(docRef, {
+        ...payload,
+        updatedAt: serverTimestamp()
+      });
+    } else {
+      await setDoc(docRef, {
+        id: docId,
+        ownerUid: user.uid,
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    }
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function loadCreatorProfileSnapshotFromFirestore(
+  profileId: string
+): Promise<CreatorProfileSnapshotFirestore | null> {
+  const docId = sanitizeDocId(profileId, 'prof');
+  const path = `creator_profile_snapshots/${docId}`;
+  try {
+    const snap = await getDoc(doc(db, 'creator_profile_snapshots', docId));
+    if (!snap.exists()) return null;
+    const raw = snap.data() as CreatorProfileSnapshotFirestore;
+    return raw;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+
 
 
 

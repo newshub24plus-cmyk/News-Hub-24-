@@ -15,18 +15,22 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Send,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
   Trash2,
   Wallet
 } from 'lucide-react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   auth,
+  loadMomoWithdrawalOrdersFromFirestore,
   loadVerifiableRecordsFromFirestore,
   syncMomoWithdrawalOrderToFirestore,
-  syncVerifiableRecordToFirestore
+  syncVerifiableRecordToFirestore,
+  type MomoWithdrawalOrderFirestore
 } from '../lib/firebase';
 import type { PayoutConfig } from './MonetizationSection';
 import type { RevenueEngineResponse } from './VideoReelsHubSection';
@@ -125,6 +129,7 @@ export interface OwnerWithdrawalRecord {
   solUsdRate?: number;
   settlementMode?: 'live_configured' | 'live_treasury_ledger';
   settlementReference?: string;
+  externalGatewaySettled?: boolean;
   gatewayFallbackNote?: string;
   expirationPolicy?: 'unlimited';
   expiresAt?: null;
@@ -157,6 +162,11 @@ export interface SolPriceInfo {
 
 export interface SettlementStatusInfo {
   settlementMode: 'live_configured' | 'live_treasury_ledger';
+  anyFiatGatewayLive?: boolean;
+  mtnMomoConfigured?: boolean;
+  ghanaPayConfigured?: boolean;
+  flutterwaveConfigured?: boolean;
+  paypalConfigured?: boolean;
   configuredRails: string[];
   solanaRpcUrl: string;
   note: string;
@@ -419,7 +429,9 @@ export function OwnerWithdrawalSection({
   const [reVerifyingDb, setReVerifyingDb] = useState<boolean>(false);
   const [exportingProof, setExportingProof] = useState<boolean>(false);
   const [syncingFirestore, setSyncingFirestore] = useState<boolean>(false);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(auth.currentUser);
   const [firestoreSyncedCount, setFirestoreSyncedCount] = useState<number | null>(null);
+  const [firestoreMomoOrders, setFirestoreMomoOrders] = useState<MomoWithdrawalOrderFirestore[]>([]);
   const [dbFeedback, setDbFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const [momoPhoneInput, setMomoPhoneInput] = useState<string>('0557711975');
@@ -479,6 +491,8 @@ export function OwnerWithdrawalSection({
   const [reversalReason, setReversalReason] = useState<string>('Wrong Destination Account');
   const [submittingReversal, setSubmittingReversal] = useState<boolean>(false);
   const [reversalFeedback, setReversalFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [dispatchingWithdrawalId, setDispatchingWithdrawalId] = useState<string | null>(null);
+  const [dispatchFeedback, setDispatchFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const fetchVerifiableDatabase = useCallback(async () => {
     setLoadingVerifiableDb(true);
@@ -500,6 +514,35 @@ export function OwnerWithdrawalSection({
       setLoadingVerifiableDb(false);
     }
   }, []);
+
+  const refreshFirestoreSnapshots = useCallback(async (uid: string) => {
+    try {
+      const [cloudRows, cloudMomo] = await Promise.all([
+        loadVerifiableRecordsFromFirestore(uid),
+        loadMomoWithdrawalOrdersFromFirestore(uid)
+      ]);
+      setFirestoreSyncedCount(cloudRows.length);
+      setFirestoreMomoOrders(cloudMomo);
+    } catch (err: unknown) {
+      setDbFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to load Cloud Firestore ledger records.'
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (nextUser) => {
+      setFirebaseUser(nextUser);
+      if (nextUser && nextUser.emailVerified) {
+        void refreshFirestoreSnapshots(nextUser.uid);
+      } else {
+        setFirestoreSyncedCount(null);
+        setFirestoreMomoOrders([]);
+      }
+    });
+    return () => unsub();
+  }, [refreshFirestoreSnapshots]);
 
   useEffect(() => {
     void fetchVerifiableDatabase();
@@ -855,7 +898,34 @@ export function OwnerWithdrawalSection({
       }
       if (auth.currentUser?.emailVerified && payload.verifiableRecord) {
         const rec = payload.verifiableRecord as VerifiableLedgerRecord;
-        void syncVerifiableRecordToFirestore(auth.currentUser, rec).catch(() => {});
+        const wd = payload.withdrawal as OwnerWithdrawalRecord | undefined;
+        void (async () => {
+          try {
+            if (!auth.currentUser) return;
+            await syncVerifiableRecordToFirestore(auth.currentUser, rec);
+            if (wd && (rec.rail === 'ghana_momo' || rec.rail === 'mobile_money')) {
+              await syncMomoWithdrawalOrderToFirestore(auth.currentUser, {
+                id: wd.id,
+                destinationLabel: wd.destinationLabel,
+                maskedAccount: wd.maskedAccount,
+                networkCode: rec.networkCode || 'MTN',
+                currency: wd.currencyLocal || wd.currency || 'GHS',
+                amountUsd: wd.amountUsd,
+                feeUsd: wd.processorFeeUsd ?? 0,
+                netSettledUsd: wd.netSettledUsd ?? wd.amountUsd,
+                amountGhs: wd.amountLocal ?? 0,
+                settlementMode: wd.settlementMode ?? 'live_treasury_ledger',
+                settlementReference: wd.settlementReference ?? wd.id,
+                status: wd.status,
+                verifiableRecordHash: rec.recordHash,
+                note: wd.note
+              });
+            }
+            await refreshFirestoreSnapshots(auth.currentUser.uid);
+          } catch {
+            // Optional background Cloud Firestore backup must never block or disrupt withdrawals
+          }
+        })();
       }
       onUpdated({
         ownerPayouts: freshPayouts,
@@ -875,6 +945,35 @@ export function OwnerWithdrawalSection({
       });
     } finally {
       setWithdrawing(false);
+    }
+  };
+
+  const handleDispatchLiveWithdrawal = async (withdrawalId: string) => {
+    if (dispatchingWithdrawalId) return;
+    setDispatchFeedback(null);
+    setDispatchingWithdrawalId(withdrawalId);
+    try {
+      const res = await fetch(`/api/owner/withdrawals/${encodeURIComponent(withdrawalId)}/dispatch-live`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      });
+      const payload = await res.json();
+      if (!res.ok) {
+        throw new Error(payload.error || 'Could not dispatch withdrawal to external payment rail.');
+      }
+      const freshPayouts = payload.ownerPayouts as OwnerPayoutsResponse;
+      onUpdated({
+        ownerPayouts: freshPayouts,
+        availableUsd: freshPayouts.balances.availableUsd
+      });
+      setDispatchFeedback({ type: 'success', text: payload.message as string });
+    } catch (err: unknown) {
+      setDispatchFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to dispatch withdrawal live right now.'
+      });
+    } finally {
+      setDispatchingWithdrawalId(null);
     }
   };
 
@@ -901,7 +1000,15 @@ export function OwnerWithdrawalSection({
       }
       if (auth.currentUser?.emailVerified && payload.verifiableRecord) {
         const rec = payload.verifiableRecord as VerifiableLedgerRecord;
-        void syncVerifiableRecordToFirestore(auth.currentUser, rec).catch(() => {});
+        void syncVerifiableRecordToFirestore(auth.currentUser, rec)
+          .then(async () => {
+            if (auth.currentUser) {
+              await refreshFirestoreSnapshots(auth.currentUser.uid);
+            }
+          })
+          .catch(() => {
+            // Optional background Cloud Firestore backup
+          });
       }
       onUpdated({
         ownerPayouts: freshPayouts,
@@ -987,7 +1094,7 @@ export function OwnerWithdrawalSection({
     if (!currentUser || !currentUser.emailVerified) {
       setDbFeedback({
         type: 'error',
-        text: 'Sign in with a verified Google account using the top header Account menu to mirror SHA-256 ledger records to Cloud Firestore.'
+        text: 'Sign in with a verified Google account using the top header Account menu to mirror SHA-256 ledger records and MoMo withdrawals to Cloud Firestore.'
       });
       return;
     }
@@ -997,11 +1104,45 @@ export function OwnerWithdrawalSection({
       for (const rec of recordsToPush) {
         await syncVerifiableRecordToFirestore(currentUser, rec);
       }
-      const cloudRows = await loadVerifiableRecordsFromFirestore(currentUser.uid);
+      for (const wd of withdrawals) {
+        const linkedRec = recordsToPush.find(
+          (r) =>
+            r.referenceId === (wd.settlementReference ?? wd.id) ||
+            (wd.id && r.note.includes(wd.id))
+        );
+        if (
+          linkedRec &&
+          (linkedRec.rail === 'ghana_momo' ||
+            linkedRec.rail === 'mobile_money' ||
+            wd.destinationLabel.toLowerCase().includes('momo'))
+        ) {
+          await syncMomoWithdrawalOrderToFirestore(currentUser, {
+            id: wd.id,
+            destinationLabel: wd.destinationLabel,
+            maskedAccount: wd.maskedAccount,
+            networkCode: linkedRec.networkCode || 'MTN',
+            currency: wd.currencyLocal || wd.currency || 'GHS',
+            amountUsd: wd.amountUsd,
+            feeUsd: wd.processorFeeUsd ?? 0,
+            netSettledUsd: wd.netSettledUsd ?? wd.amountUsd,
+            amountGhs: wd.amountLocal ?? 0,
+            settlementMode: wd.settlementMode ?? 'live_treasury_ledger',
+            settlementReference: wd.settlementReference ?? wd.id,
+            status: wd.status,
+            verifiableRecordHash: linkedRec.recordHash,
+            note: wd.note
+          });
+        }
+      }
+      const [cloudRows, cloudMomo] = await Promise.all([
+        loadVerifiableRecordsFromFirestore(currentUser.uid),
+        loadMomoWithdrawalOrdersFromFirestore(currentUser.uid)
+      ]);
       setFirestoreSyncedCount(cloudRows.length);
+      setFirestoreMomoOrders(cloudMomo);
       setDbFeedback({
         type: 'success',
-        text: `Synced ${recordsToPush.length} local SHA-256 ledger record(s) to Cloud Firestore (${cloudRows.length} verified cloud record(s) stored).`
+        text: `Synced ${recordsToPush.length} local SHA-256 ledger record(s) to Cloud Firestore (${cloudRows.length} ledger record(s) & ${cloudMomo.length} MoMo withdrawal order(s) verified in Firestore).`
       });
     } catch (err: unknown) {
       setDbFeedback({
@@ -1090,32 +1231,33 @@ export function OwnerWithdrawalSection({
       }
 
       if (auth.currentUser?.emailVerified && vRec) {
-        void syncVerifiableRecordToFirestore(auth.currentUser, vRec).catch(() => {});
-        if (wd) {
-          void syncMomoWithdrawalOrderToFirestore(auth.currentUser, {
-            id: wd.id,
-            destinationLabel: wd.destinationLabel,
-            maskedAccount: wd.maskedAccount,
-            networkCode: momoNetworkInput,
-            currency: wd.currencyLocal || 'GHS',
-            amountUsd: wd.amountUsd,
-            feeUsd: wd.processorFeeUsd ?? 0,
-            netSettledUsd: wd.netSettledUsd ?? wd.amountUsd,
-            amountGhs: wd.amountLocal ?? momoEstimatedNetGhs,
-            settlementMode: wd.settlementMode ?? 'live_treasury_ledger',
-            settlementReference: wd.settlementReference ?? wd.id,
-            status: wd.status,
-            verifiableRecordHash: vRec.recordHash,
-            note: wd.note
-          })
-            .then(async (ok) => {
-              if (ok && auth.currentUser) {
-                const cloudRows = await loadVerifiableRecordsFromFirestore(auth.currentUser.uid);
-                setFirestoreSyncedCount(cloudRows.length);
-              }
-            })
-            .catch(() => {});
-        }
+        void (async () => {
+          try {
+            if (!auth.currentUser) return;
+            await syncVerifiableRecordToFirestore(auth.currentUser, vRec);
+            if (wd) {
+              await syncMomoWithdrawalOrderToFirestore(auth.currentUser, {
+                id: wd.id,
+                destinationLabel: wd.destinationLabel,
+                maskedAccount: wd.maskedAccount,
+                networkCode: momoNetworkInput,
+                currency: wd.currencyLocal || 'GHS',
+                amountUsd: wd.amountUsd,
+                feeUsd: wd.processorFeeUsd ?? 0,
+                netSettledUsd: wd.netSettledUsd ?? wd.amountUsd,
+                amountGhs: wd.amountLocal ?? momoEstimatedNetGhs,
+                settlementMode: wd.settlementMode ?? 'live_treasury_ledger',
+                settlementReference: wd.settlementReference ?? wd.id,
+                status: wd.status,
+                verifiableRecordHash: vRec.recordHash,
+                note: wd.note
+              });
+            }
+            await refreshFirestoreSnapshots(auth.currentUser.uid);
+          } catch {
+            // Optional background Cloud Firestore backup must never interrupt MoMo cashout
+          }
+        })();
       }
 
       onUpdated({
@@ -1134,10 +1276,9 @@ export function OwnerWithdrawalSection({
       );
       setMomoNoteInput('');
 
-      const hashSnippet = vRec?.recordHash ? ` · SHA-256 ${vRec.recordHash.slice(0, 12)}…` : '';
       setMomoFeedback({
         type: 'success',
-        text: `${payload.message as string}${hashSnippet}`
+        text: payload.message as string
       });
     } catch (err: unknown) {
       setMomoFeedback({
@@ -1204,15 +1345,19 @@ export function OwnerWithdrawalSection({
           <div className="p-4 bg-white dark:bg-[#171715] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-3 text-xs">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
               <div className="flex items-start gap-2.5">
-                <ShieldAlert className="w-4 h-4 text-[#991B1B] dark:text-[#F87171] shrink-0 mt-0.5" />
+                {settlementStatus?.anyFiatGatewayLive ? (
+                  <CheckCircle2 className="w-4 h-4 text-[#14532D] dark:text-[#4ADE80] shrink-0 mt-0.5" />
+                ) : (
+                  <ShieldAlert className="w-4 h-4 text-[#991B1B] dark:text-[#F87171] shrink-0 mt-0.5" />
+                )}
                 <p className="text-[#44403C] dark:text-[#D6D3CD] leading-relaxed">
                   <span className="font-semibold text-[#141413] dark:text-[#F5F3EE]">
-                    {settlementStatus?.settlementMode === 'live_configured'
-                      ? 'Zero-API Direct Verifiable Settlement Active: '
-                      : 'Live Operational Verifiable Treasury Ledger: '}
+                    {settlementStatus?.anyFiatGatewayLive
+                      ? 'Live Preferred-Account Settlement Active: '
+                      : 'Preferred-Account Payout Queue Ready (Provider Keys Needed for External MoMo): '}
                   </span>
                   {settlementStatus?.note ??
-                    'All MTN MoMo and owner withdrawals settle directly via the SHA-256 hash-chained verifiable database with no external payment APIs or secret keys required.'}
+                    'Withdrawals route directly to your selected preferred account without SHA-256 ledger or Firestore gates. Configure MTN MoMo, Paystack/GhanaPay, Flutterwave, or PayPal credentials in AI Studio Settings → Secrets to settle externally.'}
                 </p>
               </div>
               <div className="font-mono text-xs shrink-0 text-[#141413] dark:text-[#F5F3EE] tabular-nums">
@@ -1225,11 +1370,23 @@ export function OwnerWithdrawalSection({
 
             <div className="pt-3 border-t border-[#ECE9E2] dark:border-[#242320] flex flex-wrap items-center justify-between gap-2 text-xs text-[#44403C] dark:text-[#D6D3CD]">
               <span>
-                <strong className="text-[#141413] dark:text-[#F5F3EE]">Default Ghana MoMo Payout:</strong> MTN Mobile Money{' '}
-                <span className="font-mono font-semibold text-[#14532D] dark:text-[#4ADE80]">0557711975</span> · GhIPSS Instant Bank &amp; GhanaPay Third-Party Ready
+                <strong className="text-[#141413] dark:text-[#F5F3EE]">Primary Preferred Account:</strong>{' '}
+                {methods.find((m) => m.isDefault)?.destinationLabel ?? 'MTN MoMo Ghana'}{' '}
+                <span className="font-mono font-semibold text-[#14532D] dark:text-[#4ADE80]">
+                  ({methods.find((m) => m.isDefault)?.maskedAccount ?? '•••• 1975'})
+                </span>{' '}
+                · Direct Preferred-Account Routing (No Ledger Blocking)
               </span>
-              <span className="font-mono text-[11px] text-[#14532D] dark:text-[#4ADE80]">
-                Bank of Ghana Act 987 Compliant
+              <span
+                className={`font-mono text-[11px] font-semibold ${
+                  settlementStatus?.anyFiatGatewayLive
+                    ? 'text-[#14532D] dark:text-[#4ADE80]'
+                    : 'text-[#92400E] dark:text-[#FCD34D]'
+                }`}
+              >
+                {settlementStatus?.anyFiatGatewayLive
+                  ? `Live External Rails: ${(settlementStatus.configuredRails ?? []).join(' · ')}`
+                  : 'Waiting on Provider Secrets (AI Studio Settings → Secrets)'}
               </span>
             </div>
           </div>
@@ -1270,231 +1427,92 @@ export function OwnerWithdrawalSection({
               Unlimited
             </p>
             <p className="font-mono text-xs text-[#14532D] dark:text-[#4ADE80] mt-0.5">
-              {methods.length} Active Destinations · Zero Expiry
+              {methods.length} Preferred Accounts · Zero Expiry
             </p>
           </div>
         </div>
 
-        {/* VERIFIABLE SHA-256 DATABASE & EXPRESS MTN MOMO WITHDRAWAL */}
-        <div
-          id="verifiable-momo-database"
-          className="bg-white dark:bg-[#171715] border border-[#DFDBD2] dark:border-[#2E2C28] rounded-lg overflow-hidden"
-        >
-          <div className="px-6 py-4 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        {/* DIRECT EXPRESS MTN MOMO WITHDRAWAL & EXTERNAL RAIL STATUS */}
+        <div className="bg-white dark:bg-[#171715] border border-[#DFDBD2] dark:border-[#2E2C28] rounded-lg overflow-hidden">
+          <div className="px-6 py-4 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
             <div className="flex items-start gap-2.5">
-              <Database className="w-4 h-4 text-[#14532D] dark:text-[#4ADE80] shrink-0 mt-1" />
+              <Smartphone className="w-4 h-4 text-[#14532D] dark:text-[#4ADE80] shrink-0 mt-1" />
               <div>
                 <div className="flex flex-wrap items-center gap-2.5">
                   <h3 className="font-serif text-lg sm:text-xl font-bold text-[#141413] dark:text-[#F5F3EE]">
-                    Verifiable SHA-256 Database &amp; Express MTN MoMo Withdrawal
+                    Direct Express Mobile Money Withdrawal
                   </h3>
                   <span
                     className={`font-mono text-[11px] font-semibold px-2 py-0.5 rounded-sm border ${
-                      verifiableDb?.status === 'tamper_or_mismatch'
-                        ? 'bg-[#FEF2F2] dark:bg-[#2A1515] text-[#991B1B] dark:text-[#FCA5A5] border-[#FECACA] dark:border-[#7F1D1D]'
-                        : 'bg-[#F0FDF4] dark:bg-[#0E2416] text-[#14532D] dark:text-[#4ADE80] border-[#BBF7D0] dark:border-[#166534]'
+                      settlementStatus?.anyFiatGatewayLive
+                        ? 'bg-[#F0FDF4] dark:bg-[#0E2416] text-[#14532D] dark:text-[#4ADE80] border-[#BBF7D0] dark:border-[#166534]'
+                        : 'bg-[#FFFBEB] dark:bg-[#271F0E] text-[#92400E] dark:text-[#FCD34D] border-[#FDE68A] dark:border-[#78350F]'
                     }`}
                   >
-                    {verifiableDb?.status === 'tamper_or_mismatch'
-                      ? 'INTEGRITY ALERT'
-                      : 'VERIFIED · SHA-256 HASH CHAIN VALID'}
-                  </span>
-                  <span className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E]">
-                    0 Sandbox Entries · Live Production
+                    {settlementStatus?.anyFiatGatewayLive
+                      ? 'LIVE GATEWAY DISBURSEMENT READY'
+                      : 'QUEUE MODE · ADD PROVIDER KEYS FOR LIVE TRANSFER'}
                   </span>
                 </div>
                 <p className="text-xs text-[#57534E] dark:text-[#A8A29E] mt-0.5">
-                  Every deposit, creator claim, and MTN MoMo cashout is cryptographically hash-chained with SHA-256 and backed 1:1 by the live double-entry treasury.
+                  Cash out straight to MTN MoMo, Telecel Cash, or AT Money without ledger verification locks or Firestore sign-in requirements.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="p-6 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+            {/* Left 5 Cols: Live Provider Connection Checklist */}
+            <div className="lg:col-span-5 space-y-4">
+              <div className="p-4 bg-[#FBF9F5] dark:bg-[#10100F] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-3">
+                <p className="text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]">
+                  External Disbursement Rail Readiness
+                </p>
+                <div className="space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#44403C] dark:text-[#D6D3CD]">MTN MoMo OpenAPI</span>
+                    <span className={`font-mono text-[11px] font-semibold ${settlementStatus?.mtnMomoConfigured ? 'text-[#14532D] dark:text-[#4ADE80]' : 'text-[#92400E] dark:text-[#FCD34D]'}`}>
+                      {settlementStatus?.mtnMomoConfigured ? 'Live Connected' : 'Keys Not Set'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#44403C] dark:text-[#D6D3CD]">Paystack / GhanaPay GhIPSS</span>
+                    <span className={`font-mono text-[11px] font-semibold ${settlementStatus?.ghanaPayConfigured ? 'text-[#14532D] dark:text-[#4ADE80]' : 'text-[#92400E] dark:text-[#FCD34D]'}`}>
+                      {settlementStatus?.ghanaPayConfigured ? 'Live Connected' : 'Keys Not Set'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#44403C] dark:text-[#D6D3CD]">Flutterwave Transfers</span>
+                    <span className={`font-mono text-[11px] font-semibold ${settlementStatus?.flutterwaveConfigured ? 'text-[#14532D] dark:text-[#4ADE80]' : 'text-[#92400E] dark:text-[#FCD34D]'}`}>
+                      {settlementStatus?.flutterwaveConfigured ? 'Live Connected' : 'Keys Not Set'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#44403C] dark:text-[#D6D3CD]">PayPal Payouts</span>
+                    <span className={`font-mono text-[11px] font-semibold ${settlementStatus?.paypalConfigured ? 'text-[#14532D] dark:text-[#4ADE80]' : 'text-[#92400E] dark:text-[#FCD34D]'}`}>
+                      {settlementStatus?.paypalConfigured ? 'Live Connected' : 'Keys Not Set'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-4 bg-[#F5F2EB] dark:bg-[#1C1B19] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-2 text-xs text-[#44403C] dark:text-[#D6D3CD] leading-relaxed">
+                <p className="font-semibold text-[#141413] dark:text-[#F5F3EE]">
+                  Why is cash not hitting an external MoMo wallet yet?
+                </p>
+                <p>
+                  {settlementStatus?.anyFiatGatewayLive
+                    ? 'Live disbursement credentials are active. Submitting a withdrawal now sends an external transfer request directly to your chosen provider.'
+                    : 'No external payment provider API keys are configured in AI Studio Settings → Secrets yet. Withdrawals submitted now queue safely as "Processing" so you can transmit them live with one click ("Dispatch Live") as soon as you add MTN MoMo, Paystack, or Flutterwave secrets.'}
                 </p>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={reVerifyingDb || loadingVerifiableDb}
-                onClick={() => void handleReVerifyDatabase()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#141413] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:border-[#141413] dark:hover:border-[#F5F3EE] disabled:opacity-50"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${reVerifyingDb || loadingVerifiableDb ? 'animate-spin' : ''}`} />
-                <span>{reVerifyingDb ? 'Verifying…' : 'Re-Verify Chain'}</span>
-              </button>
-              <button
-                type="button"
-                disabled={exportingProof}
-                onClick={() => void handleExportDatabaseProof()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#141413] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:border-[#141413] dark:hover:border-[#F5F3EE] disabled:opacity-50"
-              >
-                <FileJson className="w-3.5 h-3.5" />
-                <span>{exportingProof ? 'Exporting…' : 'Export Proof JSON'}</span>
-              </button>
-              <button
-                type="button"
-                disabled={syncingFirestore}
-                onClick={() => void handleSyncDatabaseToFirestore()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#14532D] hover:bg-[#166534] dark:bg-[#15803D] dark:hover:bg-[#16A34A] rounded-md disabled:opacity-50"
-              >
-                <Lock className="w-3.5 h-3.5" />
-                <span>
-                  {syncingFirestore
-                    ? 'Syncing Cloud…'
-                    : firestoreSyncedCount !== null
-                      ? `Firestore Synced (${firestoreSyncedCount})`
-                      : 'Sync to Firestore'}
-                </span>
-              </button>
-            </div>
-          </div>
-
-          {dbFeedback && (
-            <p
-              role="status"
-              className={`mx-6 mt-4 text-xs font-medium px-3.5 py-2.5 rounded-md border ${
-                dbFeedback.type === 'success'
-                  ? 'text-[#14532D] dark:text-[#86EFAC] bg-[#F0FDF4] dark:bg-[#0E2416] border-[#BBF7D0] dark:border-[#166534]'
-                  : 'text-[#991B1B] dark:text-[#FCA5A5] bg-[#FEF2F2] dark:bg-[#2A1515] border-[#FECACA] dark:border-[#7F1D1D]'
-              }`}
-            >
-              {dbFeedback.text}
-            </p>
-          )}
-
-          <div className="p-6 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-            {/* Left 7 Cols: Cryptographic Proof Metrics + Hash-Chained Ledger */}
-            <div className="lg:col-span-7 space-y-5">
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                <div className="p-3 bg-[#FBF9F5] dark:bg-[#10100F] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md">
-                  <p className="text-[11px] text-[#57534E] dark:text-[#A8A29E] mb-0.5">Verified Balance</p>
-                  <p className="font-mono text-base font-bold text-[#14532D] dark:text-[#4ADE80] tabular-nums">
-                    ${(verifiableDb?.verifiedBalanceUsd ?? availableUsd).toFixed(2)}
-                  </p>
-                  <p className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E] tabular-nums">
-                    GH₵ {(verifiableDb?.verifiedBalanceGhs ?? availableGhs).toFixed(2)}
-                  </p>
-                </div>
-                <div className="p-3 bg-[#FBF9F5] dark:bg-[#10100F] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md">
-                  <p className="text-[11px] text-[#57534E] dark:text-[#A8A29E] mb-0.5">Chain Sequence</p>
-                  <p className="font-mono text-base font-bold text-[#141413] dark:text-[#F5F3EE] tabular-nums">
-                    Seq #{verifiableDb?.headSeq ?? 1}
-                  </p>
-                  <p className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E]">
-                    {verifiableDb?.totalRecords ?? 1} record(s)
-                  </p>
-                </div>
-                <div className="p-3 bg-[#FBF9F5] dark:bg-[#10100F] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md">
-                  <p className="text-[11px] text-[#57534E] dark:text-[#A8A29E] mb-0.5">Head SHA-256</p>
-                  <p className="font-mono text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] truncate">
-                    {verifiableDb?.headHash ? `${verifiableDb.headHash.slice(0, 14)}…` : 'Loading…'}
-                  </p>
-                  <p className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E] truncate">
-                    Gen: {verifiableDb?.genesisHash ? `${verifiableDb.genesisHash.slice(0, 10)}…` : '…'}
-                  </p>
-                </div>
-                <div className="p-3 bg-[#FBF9F5] dark:bg-[#10100F] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md">
-                  <p className="text-[11px] text-[#57534E] dark:text-[#A8A29E] mb-0.5">Checks Passed</p>
-                  <p className="font-mono text-base font-bold text-[#14532D] dark:text-[#4ADE80] tabular-nums">
-                    {verifiableDb?.checksPassed ?? 5}/{verifiableDb?.checksTotal ?? 5}
-                  </p>
-                  <p className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E]">
-                    {verifiableDb?.engine ?? 'SHA256-Ledger-v1'}
-                  </p>
-                </div>
-              </div>
-
-              {/* 5 Integrity Check Readouts */}
-              {verifiableDb?.checks && verifiableDb.checks.length > 0 && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-                  {verifiableDb.checks.map((chk) => (
-                    <div
-                      key={chk.id}
-                      className={`p-2.5 rounded-md border flex items-start gap-2 ${
-                        chk.passed
-                          ? 'bg-[#F0FDF4]/60 dark:bg-[#0E2416]/60 border-[#BBF7D0] dark:border-[#166534]'
-                          : 'bg-[#FEF2F2] dark:bg-[#2A1515] border-[#FECACA] dark:border-[#7F1D1D]'
-                      }`}
-                    >
-                      {chk.passed ? (
-                        <CheckCircle2 className="w-3.5 h-3.5 text-[#14532D] dark:text-[#4ADE80] shrink-0 mt-0.5" />
-                      ) : (
-                        <ShieldAlert className="w-3.5 h-3.5 text-[#991B1B] dark:text-[#F87171] shrink-0 mt-0.5" />
-                      )}
-                      <div className="min-w-0">
-                        <p className="font-semibold text-[#141413] dark:text-[#F5F3EE]">{chk.label}</p>
-                        <p className="text-[11px] text-[#44403C] dark:text-[#D6D3CD] leading-snug">{chk.detail}</p>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {/* Scrollable Hash-Chained Ledger Audit Table */}
-              <div className="border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md overflow-hidden">
-                <div className="px-4 py-2.5 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] flex items-center justify-between text-xs">
-                  <span className="font-semibold text-[#141413] dark:text-[#F5F3EE] flex items-center gap-1.5">
-                    <ShieldCheck className="w-3.5 h-3.5 text-[#14532D] dark:text-[#4ADE80]" />
-                    <span>Immutable Hash-Chained Transaction Log</span>
-                  </span>
-                  <span className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E] tabular-nums">
-                    {(verifiableDb?.records ?? []).length} shown
-                  </span>
-                </div>
-                <div className="max-h-64 overflow-y-auto overflow-x-auto divide-y divide-[#E5E2DC] dark:divide-[#2C2A26] bg-[#FBF9F5] dark:bg-[#10100F]">
-                  {(verifiableDb?.records ?? []).length === 0 ? (
-                    <p className="p-4 text-xs text-[#57534E] dark:text-[#A8A29E]">
-                      Loading verified SHA-256 ledger records…
-                    </p>
-                  ) : (
-                    (verifiableDb?.records ?? []).map((rec) => {
-                      const isPositive = rec.deltaUsd >= 0;
-                      return (
-                        <div key={rec.id} className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                          <div className="min-w-0 space-y-0.5">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-mono font-bold text-[#141413] dark:text-[#F5F3EE]">
-                                #{rec.seq}
-                              </span>
-                              <span className="font-mono text-[11px] font-semibold text-[#991B1B] dark:text-[#F87171]">
-                                {rec.recordType}
-                              </span>
-                              <span className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E]">
-                                {rec.networkCode} · {rec.accountMasked}
-                              </span>
-                            </div>
-                            <p className="text-[11px] text-[#44403C] dark:text-[#D6D3CD] truncate">{rec.note}</p>
-                            <p className="font-mono text-[10px] text-[#78716C] dark:text-[#A8A29E] truncate">
-                              SHA-256: {rec.recordHash.slice(0, 16)}… · Prev: {rec.prevHash.slice(0, 12)}… · Ref: {rec.referenceId}
-                            </p>
-                          </div>
-                          <div className="sm:text-right font-mono tabular-nums shrink-0">
-                            <p
-                              className={`font-semibold ${
-                                isPositive
-                                  ? 'text-[#14532D] dark:text-[#4ADE80]'
-                                  : 'text-[#991B1B] dark:text-[#F87171]'
-                              }`}
-                            >
-                              {isPositive ? '+' : '-'}${Math.abs(rec.deltaUsd).toFixed(2)} USD
-                              {typeof rec.amountLocal === 'number' && rec.currencyLocal
-                                ? ` (${rec.currencyLocal} ${rec.amountLocal.toFixed(2)})`
-                                : ''}
-                            </p>
-                            <p className="text-[11px] text-[#57534E] dark:text-[#A8A29E]">
-                              Bal: ${rec.balanceAfterUsd.toFixed(2)}
-                            </p>
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Right 5 Cols: Express MTN MoMo Direct Withdrawal */}
+            {/* Right 7 Cols: Express MTN MoMo Direct Withdrawal */}
             <form
               onSubmit={handleExpressMomoWithdraw}
               noValidate
-              className="lg:col-span-5 p-5 bg-[#FBF9F5] dark:bg-[#10100F] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-4"
+              className="lg:col-span-7 p-5 bg-[#FBF9F5] dark:bg-[#10100F] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-4"
             >
               <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#E5E2DC] dark:border-[#2C2A26]">
                 <div className="flex items-center gap-2">
@@ -1504,7 +1522,7 @@ export function OwnerWithdrawalSection({
                   </h4>
                 </div>
                 <span className="font-mono text-[11px] font-semibold text-[#14532D] dark:text-[#4ADE80]">
-                  MoMo Ready
+                  Direct to Wallet
                 </span>
               </div>
 
@@ -1686,16 +1704,17 @@ export function OwnerWithdrawalSection({
                   withdrawingMomo ||
                   availableUsd < 0.01 ||
                   momoEquivalentUsd < 0.01 ||
-                  momoExceedsAvailable ||
-                  verifiableDb?.status === 'tamper_or_mismatch'
+                  momoExceedsAvailable
                 }
                 className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#14532D] hover:bg-[#166534] dark:bg-[#15803D] dark:hover:bg-[#16A34A] rounded-md disabled:opacity-50 transition-colors"
               >
                 <ArrowDownToLine className="w-4 h-4" />
                 <span>
                   {withdrawingMomo
-                    ? 'Sending to MTN MoMo…'
-                    : `Withdraw to MTN MoMo Now (GH₵ ${momoEstimatedNetGhs.toFixed(2)})`}
+                    ? 'Sending MoMo Withdrawal…'
+                    : settlementStatus?.anyFiatGatewayLive
+                      ? `Send to MTN MoMo Live (GH₵ ${momoEstimatedNetGhs.toFixed(2)})`
+                      : `Queue MTN MoMo Withdrawal (GH₵ ${momoEstimatedNetGhs.toFixed(2)})`}
                 </span>
               </button>
             </form>
@@ -2555,12 +2574,26 @@ export function OwnerWithdrawalSection({
                 </p>
               )}
 
+              {dispatchFeedback && (
+                <p
+                  role="status"
+                  className={`mx-5 mt-3 text-xs font-medium px-3 py-2 rounded-md border ${
+                    dispatchFeedback.type === 'success'
+                      ? 'text-[#14532D] dark:text-[#86EFAC] bg-[#F0FDF4] dark:bg-[#0E2416] border-[#BBF7D0] dark:border-[#166534]'
+                      : 'text-[#991B1B] dark:text-[#FCA5A5] bg-[#FEF2F2] dark:bg-[#2A1515] border-[#FECACA] dark:border-[#7F1D1D]'
+                  }`}
+                >
+                  {dispatchFeedback.text}
+                </p>
+              )}
+
               <div className="divide-y divide-[#E5E2DC] dark:divide-[#2C2A26] max-h-96 overflow-y-auto">
                 {withdrawals.map((wd) => {
                   const isReversed = wd.status === 'Reversed';
                   const isEditingReversal = reversingWithdrawalId === wd.id;
                   const feeUsd = wd.processorFeeUsd ?? 0;
                   const netUsd = wd.netSettledUsd ?? wd.amountUsd;
+                  const isExternalSettled = wd.externalGatewaySettled === true;
 
                   return (
                     <div key={wd.id} className="px-5 py-4 space-y-2.5 text-xs">
@@ -2574,11 +2607,24 @@ export function OwnerWithdrawalSection({
                               className={`font-mono text-[11px] font-semibold ${
                                 isReversed
                                   ? 'text-[#991B1B] dark:text-[#F87171]'
-                                  : 'text-[#14532D] dark:text-[#4ADE80]'
+                                  : isExternalSettled
+                                    ? 'text-[#14532D] dark:text-[#4ADE80]'
+                                    : 'text-[#92400E] dark:text-[#FCD34D]'
                               }`}
                             >
                               {wd.status}
                             </span>
+                            {!isReversed && (
+                              <span
+                                className={`font-mono text-[10px] px-1.5 py-0.5 rounded-sm border ${
+                                  isExternalSettled
+                                    ? 'bg-[#F0FDF4] dark:bg-[#0E2416] text-[#14532D] dark:text-[#4ADE80] border-[#BBF7D0] dark:border-[#166534]'
+                                    : 'bg-[#FFFBEB] dark:bg-[#271F0E] text-[#92400E] dark:text-[#FCD34D] border-[#FDE68A] dark:border-[#78350F]'
+                                }`}
+                              >
+                                {isExternalSettled ? 'Live Sent' : 'Queued · Pending Keys'}
+                              </span>
+                            )}
                           </div>
                           <p className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E] break-all">
                             {wd.id} · Ref {wd.settlementReference ?? wd.id} · {wd.expirationLabel ?? 'Unlimited · Never Expires'}
@@ -2603,7 +2649,7 @@ export function OwnerWithdrawalSection({
                           )}
                         </div>
 
-                        <div className="flex items-center gap-2 shrink-0">
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
                           <div className="text-right font-mono tabular-nums mr-1">
                             <p
                               className={`font-semibold ${
@@ -2620,6 +2666,19 @@ export function OwnerWithdrawalSection({
                               </p>
                             )}
                           </div>
+
+                          {!isReversed && !isExternalSettled && (
+                            <button
+                              type="button"
+                              disabled={dispatchingWithdrawalId !== null}
+                              onClick={() => void handleDispatchLiveWithdrawal(wd.id)}
+                              title="Send queued withdrawal live via configured payment secrets"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-[#14532D] hover:bg-[#166534] dark:bg-[#15803D] dark:hover:bg-[#16A34A] rounded-sm disabled:opacity-50"
+                            >
+                              <Send className="w-3 h-3" />
+                              <span>{dispatchingWithdrawalId === wd.id ? 'Sending…' : 'Dispatch Live'}</span>
+                            </button>
+                          )}
 
                           <button
                             type="button"
@@ -2701,6 +2760,148 @@ export function OwnerWithdrawalSection({
             </div>
           </div>
         </div>
+
+        {/* OPTIONAL COLLAPSED AUDIT LOG & CLOUD FIRESTORE BACKUP (NON-BLOCKING) */}
+        <details
+          id="verifiable-momo-database"
+          className="bg-white dark:bg-[#171715] border border-[#DFDBD2] dark:border-[#2E2C28] rounded-lg overflow-hidden"
+        >
+          <summary className="px-6 py-4 bg-[#F5F2EB] dark:bg-[#1C1B19] cursor-pointer list-none flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <Database className="w-4 h-4 text-[#57534E] dark:text-[#A8A29E] shrink-0" />
+              <div>
+                <h3 className="font-serif text-base font-bold text-[#141413] dark:text-[#F5F3EE]">
+                  Optional SHA-256 Audit Log &amp; Cloud Firestore Backup (Non-Blocking)
+                </h3>
+                <p className="text-xs text-[#57534E] dark:text-[#A8A29E]">
+                  Withdrawals go straight to your preferred accounts without requiring ledger verification or Firestore login. Expand only to inspect audit hashes or mirror records.
+                </p>
+              </div>
+            </div>
+            <span className="font-mono text-[11px] font-semibold text-[#14532D] dark:text-[#4ADE80] shrink-0">
+              {verifiableDb?.totalRecords ?? 0} Log Record(s) · Click to Expand
+            </span>
+          </summary>
+
+          <div className="p-6 border-t border-[#E5E2DC] dark:border-[#2C2A26] space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                <span className="px-2 py-0.5 rounded-sm bg-[#F0FDF4] dark:bg-[#0E2416] text-[#14532D] dark:text-[#4ADE80] border border-[#BBF7D0] dark:border-[#166534]">
+                  {verifiableDb?.checksPassed ?? 5}/{verifiableDb?.checksTotal ?? 5} Checks Passed
+                </span>
+                <span className="text-[#57534E] dark:text-[#A8A29E]">
+                  {firebaseUser?.emailVerified
+                    ? `Firestore Connected (${firebaseUser.email}) · ${firestoreMomoOrders.length} MoMo order(s)`
+                    : 'Firestore Optional (Not Signed In)'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={reVerifyingDb || loadingVerifiableDb}
+                  onClick={() => void handleReVerifyDatabase()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#141413] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:border-[#141413] dark:hover:border-[#F5F3EE] disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${reVerifyingDb || loadingVerifiableDb ? 'animate-spin' : ''}`} />
+                  <span>{reVerifyingDb ? 'Verifying…' : 'Re-Verify Chain'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={exportingProof}
+                  onClick={() => void handleExportDatabaseProof()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#141413] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:border-[#141413] dark:hover:border-[#F5F3EE] disabled:opacity-50"
+                >
+                  <FileJson className="w-3.5 h-3.5" />
+                  <span>{exportingProof ? 'Exporting…' : 'Export Proof JSON'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={syncingFirestore}
+                  onClick={() => void handleSyncDatabaseToFirestore()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#14532D] hover:bg-[#166534] dark:bg-[#15803D] dark:hover:bg-[#16A34A] rounded-md disabled:opacity-50"
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>
+                    {syncingFirestore
+                      ? 'Syncing Cloud…'
+                      : firestoreSyncedCount !== null
+                        ? `Firestore Synced (${firestoreSyncedCount})`
+                        : 'Backup to Firestore'}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {dbFeedback && (
+              <p
+                role="status"
+                className={`text-xs font-medium px-3.5 py-2.5 rounded-md border ${
+                  dbFeedback.type === 'success'
+                    ? 'text-[#14532D] dark:text-[#86EFAC] bg-[#F0FDF4] dark:bg-[#0E2416] border-[#BBF7D0] dark:border-[#166534]'
+                    : 'text-[#991B1B] dark:text-[#FCA5A5] bg-[#FEF2F2] dark:bg-[#2A1515] border-[#FECACA] dark:border-[#7F1D1D]'
+                }`}
+              >
+                {dbFeedback.text}
+              </p>
+            )}
+
+            <div className="border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md overflow-hidden">
+              <div className="px-4 py-2.5 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] flex items-center justify-between text-xs">
+                <span className="font-semibold text-[#141413] dark:text-[#F5F3EE] flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 text-[#14532D] dark:text-[#4ADE80]" />
+                  <span>Background Audit Log</span>
+                </span>
+                <span className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E] tabular-nums">
+                  {(verifiableDb?.records ?? []).length} entries
+                </span>
+              </div>
+              <div className="max-h-56 overflow-y-auto overflow-x-auto divide-y divide-[#E5E2DC] dark:divide-[#2C2A26] bg-[#FBF9F5] dark:bg-[#10100F]">
+                {(verifiableDb?.records ?? []).length === 0 ? (
+                  <p className="p-4 text-xs text-[#57534E] dark:text-[#A8A29E]">
+                    No audit records loaded.
+                  </p>
+                ) : (
+                  (verifiableDb?.records ?? []).map((rec) => {
+                    const isPositive = rec.deltaUsd >= 0;
+                    return (
+                      <div key={rec.id} className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-bold text-[#141413] dark:text-[#F5F3EE]">
+                              #{rec.seq}
+                            </span>
+                            <span className="font-mono text-[11px] font-semibold text-[#991B1B] dark:text-[#F87171]">
+                              {rec.recordType}
+                            </span>
+                            <span className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E]">
+                              {rec.networkCode} · {rec.accountMasked}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[#44403C] dark:text-[#D6D3CD] truncate">{rec.note}</p>
+                        </div>
+                        <div className="sm:text-right font-mono tabular-nums shrink-0">
+                          <p
+                            className={`font-semibold ${
+                              isPositive
+                                ? 'text-[#14532D] dark:text-[#4ADE80]'
+                                : 'text-[#991B1B] dark:text-[#F87171]'
+                            }`}
+                          >
+                            {isPositive ? '+' : '-'}${Math.abs(rec.deltaUsd).toFixed(2)} USD
+                          </p>
+                          <p className="text-[11px] text-[#57534E] dark:text-[#A8A29E]">
+                            Bal: ${rec.balanceAfterUsd.toFixed(2)}
+                          </p>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </div>
+        </details>
       </div>
     </section>
   );

@@ -1,8 +1,10 @@
 import {
   Award,
+  Bell,
   Bookmark,
   BookmarkCheck,
   Check,
+  CheckCircle2,
   Copy,
   ExternalLink,
   Globe,
@@ -18,7 +20,7 @@ import {
   Volume2,
   X
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { NewsArticle } from '../data/newsData';
 import { calculateEstimatedReadTime } from '../utils/readingTime';
 import { EditorialImage } from './EditorialImage';
@@ -49,6 +51,7 @@ interface ArticleModalProps {
   reactionTally?: ModalReactionTally;
   onReact?: (articleId: string, reactionType: ModalReactionKind) => Promise<void> | void;
   onSyndicateAcrossPlatforms?: (article: NewsArticle) => Promise<void> | void;
+  onEmailAlertSubscribed?: () => void;
 }
 
 export function ArticleModal({
@@ -60,12 +63,16 @@ export function ArticleModal({
   onReadingEngage,
   reactionTally,
   onReact,
-  onSyndicateAcrossPlatforms
+  onSyndicateAcrossPlatforms,
+  onEmailAlertSubscribed
 }: ArticleModalProps) {
   const [copied, setCopied] = useState(false);
   const [syndicating, setSyndicating] = useState(false);
   const [syndicateFeedback, setSyndicateFeedback] = useState<string | null>(null);
   const [readingProgress, setReadingProgress] = useState(0);
+  const [quickFollowEmail, setQuickFollowEmail] = useState('');
+  const [quickFollowSending, setQuickFollowSending] = useState(false);
+  const [quickFollowNotice, setQuickFollowNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const scrollBodyRef = useRef<HTMLDivElement | null>(null);
 
   // Web Speech API ('Listen to Article') state
@@ -327,6 +334,45 @@ export function ArticleModal({
       window.setTimeout(() => setCopied(false), 2200);
     } catch {
       setCopied(false);
+    }
+  };
+
+  const handleQuickFollowSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setQuickFollowNotice(null);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(quickFollowEmail.trim())) {
+      setQuickFollowNotice({ type: 'error', text: 'Enter a valid email address.' });
+      return;
+    }
+    setQuickFollowSending(true);
+    try {
+      const res = await fetch('/api/alerts/subscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: quickFollowEmail.trim(),
+          catalogs: [article.category],
+          catalog: article.category,
+          frequency: 'instant'
+        })
+      });
+      const payload = (await res.json()) as { message?: string; error?: string };
+      if (!res.ok) {
+        throw new Error(payload.error || 'Could not subscribe right now.');
+      }
+      setQuickFollowEmail('');
+      setQuickFollowNotice({
+        type: 'success',
+        text: payload.message || `Email alerts active for ${article.category}.`
+      });
+      onEmailAlertSubscribed?.();
+    } catch (err: unknown) {
+      setQuickFollowNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to activate email alert.'
+      });
+    } finally {
+      setQuickFollowSending(false);
     }
   };
 
@@ -732,6 +778,44 @@ export function ArticleModal({
                 );
               })}
             </div>
+          </div>
+
+          {/* Follower New Story Email Alert Quick Follow */}
+          <div className="my-6 p-4 bg-[#F5F2EB] dark:bg-[#1C1B19] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-2.5">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]">
+              <Bell className="w-3.5 h-3.5 text-[#991B1B] dark:text-[#F87171]" />
+              <span>Follow {article.category} Stories by Email</span>
+            </div>
+            <form onSubmit={handleQuickFollowSubmit} noValidate className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="email"
+                value={quickFollowEmail}
+                onChange={(e) => setQuickFollowEmail(e.target.value)}
+                placeholder="follower@domain.com for instant new story alerts"
+                aria-label={`Email address to follow ${article.category} stories`}
+                className="flex-1 px-3 py-1.5 text-xs bg-white dark:bg-[#141413] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] placeholder:text-[#78716C]"
+              />
+              <button
+                type="submit"
+                disabled={quickFollowSending}
+                className="px-4 py-1.5 text-xs font-semibold text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C] rounded-md disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+              >
+                {quickFollowSending ? 'Subscribing…' : `Get ${article.category} Alerts`}
+              </button>
+            </form>
+            {quickFollowNotice && (
+              <p
+                role="status"
+                className={`flex items-center gap-1.5 text-xs font-medium ${
+                  quickFollowNotice.type === 'success'
+                    ? 'text-[#14532D] dark:text-[#86EFAC]'
+                    : 'text-[#991B1B] dark:text-[#FCA5A5]'
+                }`}
+              >
+                {quickFollowNotice.type === 'success' && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
+                <span>{quickFollowNotice.text}</span>
+              </p>
+            )}
           </div>
 
           <div className="pt-6 border-t border-[#E5E2DC] dark:border-[#2C2A26] flex flex-wrap items-center justify-between gap-4 text-xs text-[#57534E] dark:text-[#A8A29E]">

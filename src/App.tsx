@@ -4,48 +4,44 @@ import {
   Bookmark,
   BookmarkCheck,
   Check,
-  Copy,
-  Database,
-  Download,
   ExternalLink,
-  FileCode2,
-  Lock,
+  FolderOpen,
   Menu,
   Moon,
-  PenSquare,
   Search,
-  Settings,
   Share2,
-  ShieldAlert,
-  Smartphone,
-  Sparkles,
   Sun,
   ThumbsUp,
   X
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
-import { AiNewsroomModal } from './components/AiNewsroomModal';
-import { AirtimeBundleRevenueSection } from './components/AirtimeBundleRevenueSection';
-import { ApkInspectionModal } from './components/ApkInspectionModal';
 import { ArticleModal } from './components/ArticleModal';
 import { AuthorProfileDrawer, type SelectedAuthorTarget } from './components/AuthorProfileDrawer';
 import { BreakingNewsBanner } from './components/BreakingNewsBanner';
-import {
-  CommunityEngagementSection,
-  type CommunitySnapshotResponse,
-  type DeployStatusResponse,
-  type PostReactionKind
-} from './components/CommunityEngagementSection';
-import { ConfidentialTipBotModal } from './components/ConfidentialTipBotModal';
+import { EditorialImage } from './components/EditorialImage';
+import { FollowerAlertsSection } from './components/FollowerAlertsSection';
+import { AiNewsroomModal } from './updates-folder/AiNewsroomModal';
+import { ApkInspectionModal } from './updates-folder/ApkInspectionModal';
+import type {
+  CommunitySnapshotResponse,
+  DeployStatusResponse,
+  PostReactionKind
+} from './updates-folder/CommunityEngagementSection';
+import { ConfidentialTipBotModal } from './updates-folder/ConfidentialTipBotModal';
 import {
   CreatorNotificationCenter,
   type CreatorNotificationItem,
   type NotificationsStateResponse
-} from './components/CreatorNotificationCenter';
-import { EditorialImage } from './components/EditorialImage';
-import { GlobalFinancialPlatformSection } from './components/GlobalFinancialPlatformSection';
-import { MonetizationSection, type MonetizationStateResponse, type PayoutConfig } from './components/MonetizationSection';
-import { MotherAppHubSection } from './components/MotherAppHubSection';
+} from './updates-folder/CreatorNotificationCenter';
+import type {
+  ApkInfoState,
+  SearchIndexStatusState,
+  SearchSubmitState
+} from './updates-folder/EditorialOpsAndApkSection';
+import type { EmailAlertsOverview } from './updates-folder/FollowerEmailAlertsSection';
+import type { MonetizationStateResponse, PayoutConfig } from './updates-folder/MonetizationSection';
+import type { DomainConfigResponse, DomainConfigState } from './updates-folder/OfficialDomainSection';
+import type { OwnerPayoutsResponse, RewardsSummaryResponse } from './updates-folder/OwnerWithdrawalSection';
 import {
   PaymentModal,
   type MonetizationPlan,
@@ -53,40 +49,24 @@ import {
   type MonetizationTransaction,
   type SponsoredCampaign,
   type TrendingAdBoost
-} from './components/PaymentModal';
-import {
-  OfficialDomainSection,
-  type DomainConfigResponse,
-  type DomainConfigState
-} from './components/OfficialDomainSection';
-import {
-  OwnerWithdrawalSection,
-  type OwnerPayoutsResponse,
-  type RewardsSummaryResponse
-} from './components/OwnerWithdrawalSection';
-import { PerformanceDashboardSection, type AnalyticsResponse } from './components/PerformanceDashboardSection';
-import {
-  PlatformThresholdSection,
-  type ConnectedVideoPlatform,
-  type PlatformThresholdsResponse
-} from './components/PlatformThresholdSection';
-import { PublishStoryModal } from './components/PublishStoryModal';
-import {
-  SearchVisibilityDiagnostics,
-  type SearchVisibilityAuditResponse
-} from './components/SearchVisibilityDiagnostics';
-import { SecurityShieldSection } from './components/SecurityShieldSection';
-import { SeoInspectorModal } from './components/SeoInspectorModal';
-import { DEFAULT_GLOBAL_SEO_SETTINGS, SeoSettingsModal } from './components/SeoSettingsModal';
-import { TreasuryIntegrityYieldSection } from './components/TreasuryIntegrityYieldSection';
-import { UploadVideoModal } from './components/UploadVideoModal';
-import {
-  VideoReelsHubSection,
-  type RevenueChannel,
-  type RevenueEngineResponse,
-  type RevenueEventItem
-} from './components/VideoReelsHubSection';
-import { WorkspaceHubSection } from './components/WorkspaceHubSection';
+} from './updates-folder/PaymentModal';
+import type { AnalyticsResponse } from './updates-folder/PerformanceDashboardSection';
+import type {
+  ConnectedVideoPlatform,
+  PlatformThresholdsResponse
+} from './updates-folder/PlatformThresholdSection';
+import { PublishStoryModal } from './updates-folder/PublishStoryModal';
+import type { SearchVisibilityAuditResponse } from './updates-folder/SearchVisibilityDiagnostics';
+import { SeoInspectorModal } from './updates-folder/SeoInspectorModal';
+import { DEFAULT_GLOBAL_SEO_SETTINGS, SeoSettingsModal } from './updates-folder/SeoSettingsModal';
+import { UpdatesFolderHub } from './updates-folder/UpdatesFolderHub';
+import type { CreatorProfileDashboardResponse } from './updates-folder/CreatorProfileDashboardSection';
+import { UploadVideoModal } from './updates-folder/UploadVideoModal';
+import type {
+  RevenueChannel,
+  RevenueEngineResponse,
+  RevenueEventItem
+} from './updates-folder/VideoReelsHubSection';
 import { calculateEstimatedReadTime } from './utils/readingTime';
 import {
   auth,
@@ -94,73 +74,24 @@ import {
   loadFrontPageUpdatesFromFirestore,
   loadSeoSettingsFromFirestore,
   syncCreatorNotificationToFirestore,
+  syncCreatorProfileSnapshotToFirestore,
   syncCrossPlatformSyndicationToFirestore,
   syncFrontPageUpdateToFirestore,
   syncPostReactionToFirestore,
   type GlobalSeoSettings
 } from './lib/firebase';
 import {
-  AGENCY_CAPABILITIES,
-  AGENCY_METRICS,
   APK_RELEASE_HISTORY,
   ARTICLE_CATALOGS,
   NEWS_ARTICLES,
-  VIDEO_REELS,
   type NewsArticle,
   type NewsCategory,
   type VideoReelItem
 } from './data/newsData';
 
-interface ApkInfoResponse {
-  filename: string;
-  version: string;
-  versionCode: number;
-  packageId: string;
-  minAndroid: string;
-  sizeBytes: number;
-  sizeFormatted: string;
-  sha256: string;
-  downloadUrl: string;
-  releasedAt: string;
-  downloadsCount: number;
-}
-
-interface SearchIndexStatusResponse {
-  canonicalOrigin: string;
-  base44AppUrl?: string;
-  indexNowKey?: string;
-  indexNowKeyUrl?: string;
-  sitemapIndexUrl?: string;
-  indexedEngines: Array<{
-    engine: string;
-    bot: string;
-    policy: string;
-    sitemap: string;
-  }>;
-  endpoints: Array<{
-    label: string;
-    path: string;
-    url: string;
-  }>;
-  structuredDataSchemas: string[];
-}
-
-interface SearchSubmitResponse {
-  submittedAt: string;
-  canonicalOrigin: string;
-  urlsSubmitted: number;
-  indexNow: {
-    attempted: boolean;
-    status: number | null;
-    accepted: boolean;
-    detail: string;
-  };
-  webmasterConsoles: Array<{
-    name: string;
-    url: string;
-    sitemapToSubmit: string;
-  }>;
-}
+type ApkInfoResponse = ApkInfoState;
+type SearchIndexStatusResponse = SearchIndexStatusState;
+type SearchSubmitResponse = SearchSubmitState;
 
 interface Base44LinkResponse {
   officialWebsiteUrl: string;
@@ -173,6 +104,26 @@ interface Base44LinkResponse {
     pressDeskApi: string;
   };
 }
+
+const UPDATES_HASH_TARGETS = new Set([
+  'creator-profile',
+  'mother-app',
+  'owner-withdrawals',
+  'treasury-integrity',
+  'monetization',
+  'global-transfers',
+  'airtime-revenue',
+  'video-hub',
+  'platform-thresholds',
+  'analytics',
+  'community',
+  'follower-email-alerts',
+  'workspace-hub',
+  'security-defense',
+  'android-apk',
+  'official-domain',
+  'agency'
+]);
 
 type CatalogTab = NewsCategory | 'Saved';
 
@@ -213,6 +164,21 @@ export default function App() {
       if (document.documentElement.classList.contains('dark')) return 'dark';
     }
     return 'light';
+  });
+
+  const [activeView, setActiveView] = useState<'stories' | 'updates'>(() => {
+    if (typeof window === 'undefined') return 'stories';
+    const params = new URLSearchParams(window.location.search);
+    const cleanHash = window.location.hash.replace(/^#/, '');
+    if (params.get('view') === 'updates' || UPDATES_HASH_TARGETS.has(cleanHash)) {
+      return 'updates';
+    }
+    return 'stories';
+  });
+  const [pendingUpdatesHash, setPendingUpdatesHash] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const cleanHash = window.location.hash.replace(/^#/, '');
+    return UPDATES_HASH_TARGETS.has(cleanHash) ? cleanHash : null;
   });
 
   const [articles, setArticles] = useState<NewsArticle[]>(NEWS_ARTICLES);
@@ -282,10 +248,14 @@ export default function App() {
   const [domainConfig, setDomainConfig] = useState<DomainConfigResponse | null>(null);
   const [ownerPayouts, setOwnerPayouts] = useState<OwnerPayoutsResponse | null>(null);
   const [rewardsData, setRewardsData] = useState<RewardsSummaryResponse | null>(null);
+  const [creatorProfile, setCreatorProfile] = useState<CreatorProfileDashboardResponse | null>(null);
+  const [creatorProfileLoading, setCreatorProfileLoading] = useState<boolean>(true);
   const [alertEmail, setAlertEmail] = useState<string>('');
   const [alertCatalog, setAlertCatalog] = useState<string>('All Dispatches');
   const [alertSubmitting, setAlertSubmitting] = useState<boolean>(false);
   const [alertFeedback, setAlertFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [emailAlertsOverview, setEmailAlertsOverview] = useState<EmailAlertsOverview | null>(null);
+  const [unsubscribeBanner, setUnsubscribeBanner] = useState<string | null>(null);
   const [searchVisibilityAudit, setSearchVisibilityAudit] = useState<SearchVisibilityAuditResponse | null>(null);
   const [seoSettingsModalOpen, setSeoSettingsModalOpen] = useState<boolean>(false);
   const [seoSettings, setSeoSettings] = useState<GlobalSeoSettings>(DEFAULT_GLOBAL_SEO_SETTINGS);
@@ -405,6 +375,51 @@ export default function App() {
       // Ignore non-fatal fetch error
     }
   }, []);
+
+  const refreshEmailAlertsOverview = useCallback(() => {
+    fetch('/api/alerts/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: EmailAlertsOverview | null) => {
+        if (data) setEmailAlertsOverview(data);
+      })
+      .catch(() => {
+        // Ignore non-fatal alert status fetch error
+      });
+  }, []);
+
+  const refreshCreatorProfile = useCallback(() => {
+    fetch('/api/creator/profile-dashboard')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: CreatorProfileDashboardResponse | null) => {
+        if (data) setCreatorProfile(data);
+        setCreatorProfileLoading(false);
+      })
+      .catch(() => {
+        setCreatorProfileLoading(false);
+      });
+  }, []);
+
+  useEffect(() => {
+    const user = auth.currentUser;
+    if (!creatorProfile || !user || !isAgencyAdminUser(user)) return;
+    void syncCreatorProfileSnapshotToFirestore(user, {
+      id: 'nh24_primary_creator',
+      creatorHandle: creatorProfile.profile.handle,
+      totalFollowers: creatorProfile.audienceStats.totalFollowers,
+      emailSubscribersCount: creatorProfile.audienceStats.emailSubscribersCount,
+      totalViews: creatorProfile.audienceStats.totalViews,
+      audienceReached: creatorProfile.audienceStats.audienceReached,
+      walletBalanceUsd: creatorProfile.creatorWallet.walletBalanceUsd,
+      totalTransferredFromConnectedUsd:
+        creatorProfile.creatorWallet.totalTransferredFromConnectedUsd,
+      totalExternalWithdrawnUsd: creatorProfile.creatorWallet.totalExternalWithdrawnUsd,
+      readyForExternalPayment: creatorProfile.creatorWallet.readyForExternalPayment,
+      preferredDestinationLabel:
+        creatorProfile.creatorWallet.preferredDestination?.destinationLabel ?? 'MTN MoMo Ghana'
+    }).catch(() => {
+      // Optional cloud backup never disrupts live dashboard
+    });
+  }, [creatorProfile]);
 
   useEffect(() => {
     if (!liveToastNotification) return;
@@ -629,6 +644,67 @@ export default function App() {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   };
 
+  const openUpdatesFolder = useCallback((hash?: string) => {
+    setActiveView('updates');
+    setMobileMenuOpen(false);
+    const cleanHash = hash ? hash.replace(/^#/, '') : null;
+    setPendingUpdatesHash(cleanHash);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.set('view', 'updates');
+      if (cleanHash) {
+        url.hash = `#${cleanHash}`;
+      } else {
+        url.hash = '';
+      }
+      window.history.replaceState({}, '', url.toString());
+      if (!cleanHash) {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    }
+  }, []);
+
+  const openStoriesFrontPage = useCallback((storySectionHash?: string) => {
+    setActiveView('stories');
+    setMobileMenuOpen(false);
+    setPendingUpdatesHash(null);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('view');
+      url.hash = storySectionHash ? `#${storySectionHash.replace(/^#/, '')}` : '';
+      window.history.replaceState({}, '', url.toString());
+      if (storySectionHash) {
+        const clean = storySectionHash.replace(/^#/, '');
+        window.setTimeout(() => {
+          document.getElementById(clean)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 60);
+      } else {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const syncRouteFromBrowser = () => {
+      const params = new URLSearchParams(window.location.search);
+      const cleanHash = window.location.hash.replace(/^#/, '');
+      if (UPDATES_HASH_TARGETS.has(cleanHash)) {
+        setActiveView('updates');
+        setPendingUpdatesHash(cleanHash);
+      } else if (params.get('view') === 'updates') {
+        setActiveView('updates');
+      } else {
+        setActiveView('stories');
+      }
+    };
+    window.addEventListener('hashchange', syncRouteFromBrowser);
+    window.addEventListener('popstate', syncRouteFromBrowser);
+    return () => {
+      window.removeEventListener('hashchange', syncRouteFromBrowser);
+      window.removeEventListener('popstate', syncRouteFromBrowser);
+    };
+  }, []);
+
   useEffect(() => {
     try {
       localStorage.setItem(SAVED_ARTICLES_STORAGE_KEY, JSON.stringify(savedArticleIds));
@@ -794,6 +870,8 @@ export default function App() {
 
     refreshOwnerPayouts();
     refreshRewardsSummary();
+    refreshEmailAlertsOverview();
+    refreshCreatorProfile();
     void refreshSearchVisibilityAudit();
     void refreshCommunityState();
     void refreshDeployStatus();
@@ -905,9 +983,25 @@ export default function App() {
           window.history.replaceState({}, '', cleanUrl);
         });
     }
+    const unsubscribeToken = urlParams.get('unsubscribe');
+    if (unsubscribeToken && unsubscribeToken !== 'manage') {
+      fetch(`/api/alerts/unsubscribe?token=${encodeURIComponent(unsubscribeToken)}`)
+        .then((res) => res.json())
+        .then((payload: { message?: string; error?: string }) => {
+          setUnsubscribeBanner(payload.message || payload.error || 'Updated email alert preferences.');
+          refreshEmailAlertsOverview();
+        })
+        .catch(() => {})
+        .finally(() => {
+          const cleanUrl = new URL(window.location.href);
+          cleanUrl.searchParams.delete('unsubscribe');
+          window.history.replaceState({}, '', cleanUrl.toString());
+        });
+    }
   }, [
     refreshCommunityState,
     refreshDeployStatus,
+    refreshEmailAlertsOverview,
     refreshOwnerPayouts,
     refreshRewardsSummary,
     refreshSearchVisibilityAudit
@@ -999,12 +1093,13 @@ export default function App() {
           setPlatformThresholds(payload.platformThresholds);
         }
         refreshOwnerPayouts();
+        refreshCreatorProfile();
         return payload.event;
       } catch {
         return null;
       }
     },
-    [refreshOwnerPayouts, attributedPlatform]
+    [refreshOwnerPayouts, refreshCreatorProfile, attributedPlatform]
   );
 
   const recordVideoWatch = useCallback(
@@ -1039,6 +1134,7 @@ export default function App() {
           setPlatformThresholds(payload.platformThresholds);
         }
         refreshOwnerPayouts();
+        refreshCreatorProfile();
         refreshNotifications();
         setTrendsRefreshKey((k) => k + 1);
         return payload.event;
@@ -1046,7 +1142,7 @@ export default function App() {
         return null;
       }
     },
-    [refreshOwnerPayouts, refreshNotifications, attributedPlatform]
+    [refreshOwnerPayouts, refreshCreatorProfile, refreshNotifications, attributedPlatform]
   );
 
   const handleReadingEngage = useCallback(
@@ -1180,6 +1276,8 @@ export default function App() {
         .catch(() => {});
     }
     refreshAnalytics();
+    refreshEmailAlertsOverview();
+    refreshCreatorProfile();
     void refreshCommunityState();
     window.setTimeout(() => setPublishNotice(null), 5000);
   };
@@ -1208,6 +1306,7 @@ export default function App() {
         };
       };
       setCommunityState(payload);
+      refreshCreatorProfile();
       if (currentUser?.emailVerified && payload.reaction) {
         void syncPostReactionToFirestore(currentUser, payload.reaction).catch(() => {});
       }
@@ -1283,6 +1382,7 @@ export default function App() {
     }
     setPublishNotice(message);
     refreshAnalytics();
+    refreshEmailAlertsOverview();
     window.setTimeout(() => setPublishNotice(null), 6000);
   };
 
@@ -1306,6 +1406,7 @@ export default function App() {
     );
     setTrendsRefreshKey((k) => k + 1);
     refreshOwnerPayouts();
+    refreshCreatorProfile();
   };
 
   const handlePayoutUpdated = (payoutConfig: PayoutConfig) => {
@@ -1333,6 +1434,7 @@ export default function App() {
     } else {
       refreshRewardsSummary();
     }
+    refreshCreatorProfile();
     setMonetization((prev) =>
       prev
         ? {
@@ -1536,6 +1638,8 @@ export default function App() {
       }
       setAlertEmail('');
       setAlertFeedback({ type: 'success', text: payload.message as string });
+      refreshEmailAlertsOverview();
+      refreshCreatorProfile();
     } catch (err: unknown) {
       setAlertFeedback({
         type: 'error',
@@ -1554,6 +1658,10 @@ export default function App() {
           {/* Zone 1: Single text element wordmark */}
           <a
             href="#top"
+            onClick={(e) => {
+              e.preventDefault();
+              openStoriesFrontPage();
+            }}
             className="font-serif text-xl sm:text-2xl font-bold tracking-tight text-[#141413] dark:text-[#F5F3EE] whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#991B1B]"
           >
             News Hub 24+
@@ -1562,65 +1670,68 @@ export default function App() {
           {/* Zone 2: Single-line navigation links */}
           <nav
             aria-label="Primary Navigation"
-            className="hidden lg:flex items-center gap-3 xl:gap-4 text-[13px] xl:text-sm font-medium text-[#44403C] dark:text-[#D6D3CD]"
+            className="hidden lg:flex items-center gap-5 text-sm font-medium text-[#44403C] dark:text-[#D6D3CD]"
           >
             <a
               href="#top-stories"
+              onClick={(e) => {
+                e.preventDefault();
+                openStoriesFrontPage('top-stories');
+              }}
               className="hover:text-[#141413] dark:hover:text-[#F5F3EE] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
               Top Stories
             </a>
             <a
               href="#world-wire"
+              onClick={(e) => {
+                e.preventDefault();
+                openStoriesFrontPage('world-wire');
+              }}
               className="hover:text-[#141413] dark:hover:text-[#F5F3EE] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
               World Wire
             </a>
             <a
-              href="#video-hub"
+              href="#investigations"
+              onClick={(e) => {
+                e.preventDefault();
+                openStoriesFrontPage('investigations');
+              }}
               className="hover:text-[#141413] dark:hover:text-[#F5F3EE] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
-              Video Hub
+              Investigations
             </a>
             <a
-              href="#analytics"
-              className="hover:text-[#141413] dark:hover:text-[#F5F3EE] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+              href="#follow-alerts"
+              onClick={(e) => {
+                e.preventDefault();
+                openStoriesFrontPage('follow-alerts');
+              }}
+              className="hover:text-[#991B1B] dark:hover:text-[#F87171] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
-              Analytics
+              Email Alerts
             </a>
-            <a
-              href="#monetization"
-              className="hover:text-[#141413] dark:hover:text-[#F5F3EE] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            <button
+              type="button"
+              onClick={() => openUpdatesFolder('creator-profile')}
+              className="hover:text-[#991B1B] dark:hover:text-[#F87171] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
-              Monetization
-            </a>
-            <a
-              href="#global-transfers"
-              className="hover:text-[#141413] dark:hover:text-[#F5F3EE] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+              Profile &amp; Wallet
+            </button>
+            <button
+              type="button"
+              onClick={() => openUpdatesFolder()}
+              className={`inline-flex items-center gap-1.5 hover:text-[#991B1B] dark:hover:text-[#F87171] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 ${
+                activeView === 'updates' ? 'font-semibold text-[#991B1B] dark:text-[#F87171] underline' : ''
+              }`}
             >
-              Remit &amp; *789#
-            </a>
-            <a
-              href="#airtime-revenue"
-              className="hover:text-[#141413] dark:hover:text-[#F5F3EE] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
-            >
-              Airtime Revenue
-            </a>
-            <a
-              href="#community"
-              className="hidden xl:inline-block hover:text-[#141413] dark:hover:text-[#F5F3EE] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
-            >
-              Community
-            </a>
-            <a
-              href="#workspace-hub"
-              className="hidden xl:inline-block hover:text-[#141413] dark:hover:text-[#F5F3EE] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
-            >
-              Gmail &amp; Slides
-            </a>
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>Updates Folder</span>
+            </button>
           </nav>
 
-          {/* Zone 3: Theme toggle + Primary Action + Mobile Menu Trigger */}
+          {/* Zone 3: Theme toggle + Updates Folder Switch + Mobile Menu Trigger */}
           <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
@@ -1645,45 +1756,16 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setNotificationCenterOpen(true)}
-              aria-label={`Creator Alerts (${notificationsState?.unreadCount ?? 0} unread)`}
-              title="Revenue Milestones & Withdrawal Alerts"
-              className="inline-flex items-center gap-1.5 h-9 px-2.5 text-xs font-medium text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#1C1B19] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:border-[#991B1B] dark:hover:border-[#F87171] transition-colors whitespace-nowrap shrink-0"
+              onClick={() => (activeView === 'updates' ? openStoriesFrontPage() : openUpdatesFolder())}
+              className={`inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#991B1B] ${
+                activeView === 'updates'
+                  ? 'text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#1C1B19] border border-[#D6D1C7] dark:border-[#3A3732] hover:bg-[#F5F2EB]'
+                  : 'text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C]'
+              }`}
             >
-              <Bell className="w-3.5 h-3.5 text-[#991B1B] dark:text-[#F87171]" />
-              <span className="hidden sm:inline">Alerts</span>
-              {(notificationsState?.unreadCount ?? 0) > 0 && (
-                <span className="px-1.5 py-0.5 text-[10px] font-mono font-bold tabular-nums bg-[#991B1B] dark:bg-[#DC2626] text-white rounded">
-                  {notificationsState?.unreadCount}
-                </span>
-              )}
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>{activeView === 'updates' ? 'Front Page Stories' : 'Updates Folder'}</span>
             </button>
-
-            <button
-              type="button"
-              onClick={() => setSeoSettingsModalOpen(true)}
-              title="Configure global SEO meta tags"
-              className="hidden md:inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#1C1B19] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:border-[#991B1B] dark:hover:border-[#F87171] transition-colors whitespace-nowrap shrink-0"
-            >
-              <Settings className="w-3.5 h-3.5 text-[#57534E] dark:text-[#A8A29E]" />
-              <span>SEO Meta</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setTipBotOpen(true)}
-              className="hidden sm:inline-flex items-center gap-1.5 h-9 px-3 text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] bg-[#F5F2EB] dark:bg-[#1C1B19] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:border-[#991B1B] dark:hover:border-[#F87171] transition-colors whitespace-nowrap shrink-0"
-            >
-              <ShieldAlert className="w-3.5 h-3.5 text-[#991B1B] dark:text-[#F87171]" />
-              <span>Confidential Tips</span>
-            </button>
-
-            <a
-              href="#android-apk"
-              className="inline-flex items-center justify-center px-4 py-2 text-xs font-semibold text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C] rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#991B1B]"
-            >
-              Download APK
-            </a>
 
             <button
               type="button"
@@ -1703,119 +1785,105 @@ export default function App() {
             aria-label="Mobile Navigation"
             className="lg:hidden border-t border-[#E5E2DC] dark:border-[#2C2A26] bg-[#FBF9F5] dark:bg-[#141413] px-4 py-4 flex flex-col gap-3 text-sm font-medium text-[#292524] dark:text-[#E5E2DC]"
           >
-            <a href="#top-stories" onClick={() => setMobileMenuOpen(false)} className="py-1.5">
+            <a
+              href="#top-stories"
+              onClick={(e) => {
+                e.preventDefault();
+                openStoriesFrontPage('top-stories');
+              }}
+              className="py-1.5"
+            >
               Top Stories
             </a>
-            <a href="#world-wire" onClick={() => setMobileMenuOpen(false)} className="py-1.5">
+            <a
+              href="#world-wire"
+              onClick={(e) => {
+                e.preventDefault();
+                openStoriesFrontPage('world-wire');
+              }}
+              className="py-1.5"
+            >
               World Wire
             </a>
-            <a href="#video-hub" onClick={() => setMobileMenuOpen(false)} className="py-1.5">
-              Video Hub
+            <a
+              href="#investigations"
+              onClick={(e) => {
+                e.preventDefault();
+                openStoriesFrontPage('investigations');
+              }}
+              className="py-1.5"
+            >
+              Investigations
             </a>
-            <a href="#analytics" onClick={() => setMobileMenuOpen(false)} className="py-1.5">
-              Analytics
-            </a>
-            <a href="#monetization" onClick={() => setMobileMenuOpen(false)} className="py-1.5">
-              Monetization
-            </a>
-            <a href="#global-transfers" onClick={() => setMobileMenuOpen(false)} className="py-1.5">
-              Global Remit, Airtime &amp; *789#
-            </a>
-            <a href="#airtime-revenue" onClick={() => setMobileMenuOpen(false)} className="py-1.5">
-              Airtime Bundle Revenue Converter
-            </a>
-            <a href="#mother-app" onClick={() => setMobileMenuOpen(false)} className="py-1.5">
-              Base44 Mother App &amp; Revenue
-            </a>
-            <a href="#community" onClick={() => setMobileMenuOpen(false)} className="py-1.5">
-              Community, Reactions &amp; Deploy
-            </a>
-            <a href="#workspace-hub" onClick={() => setMobileMenuOpen(false)} className="py-1.5">
-              Gmail, Google Slides &amp; Keep Notes
+            <a
+              href="#follow-alerts"
+              onClick={(e) => {
+                e.preventDefault();
+                openStoriesFrontPage('follow-alerts');
+              }}
+              className="py-1.5"
+            >
+              Follow &amp; Email Alerts
             </a>
             <button
               type="button"
-              onClick={() => {
-                setMobileMenuOpen(false);
-                setNotificationCenterOpen(true);
-              }}
-              className="py-1.5 text-left inline-flex items-center gap-2 font-semibold text-[#141413] dark:text-[#F5F3EE]"
+              onClick={() => openUpdatesFolder('creator-profile')}
+              className="py-1.5 text-left font-medium text-[#141413] dark:text-[#F5F3EE]"
             >
-              <Bell className="w-4 h-4 text-[#991B1B] dark:text-[#F87171]" />
-              <span>
-                Creator Alerts &amp; Milestones
-                {(notificationsState?.unreadCount ?? 0) > 0 ? ` (${notificationsState?.unreadCount})` : ''}
-              </span>
+              Creator Profile &amp; Wallet
             </button>
             <button
               type="button"
-              onClick={() => {
-                setMobileMenuOpen(false);
-                setTipBotOpen(true);
-              }}
+              onClick={() => openUpdatesFolder()}
               className="py-1.5 text-left inline-flex items-center gap-2 font-semibold text-[#991B1B] dark:text-[#F87171]"
             >
-              <ShieldAlert className="w-4 h-4" />
-              <span>Anonymous Confidential Tip Bot</span>
+              <FolderOpen className="w-4 h-4" />
+              <span>Open Separate Updates Folder</span>
             </button>
-            <a href="#android-apk" onClick={() => setMobileMenuOpen(false)} className="py-1.5 text-[#991B1B] dark:text-[#F87171] font-semibold">
-              Android APK ({apkInfo.filename})
-            </a>
           </nav>
         )}
       </header>
 
-      {/* Operational Masthead & Direct Visible APK Access Ribbon */}
+      {/* Clean Stories Edition Ribbon */}
       <div className="border-b border-[#E5E2DC] dark:border-[#2C2A26] bg-[#F5F2EB] dark:bg-[#141413]">
         <div className="max-w-7xl mx-auto px-4 sm:px-8 py-3 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#57534E] dark:text-[#A8A29E]">
-            <a
-              href="#official-domain"
-              className="font-semibold text-[#141413] dark:text-[#F5F3EE] hover:text-[#991B1B] dark:hover:text-[#F87171] hover:underline underline-offset-4"
-            >
-              {domainConfig?.config.primaryDomain ?? 'newshub24plus.com'} Official Website
-            </a>
+            <span className="font-semibold text-[#141413] dark:text-[#F5F3EE]">
+              {domainConfig?.config.primaryDomain ?? 'newshub24plus.com'} · Front Page Stories
+            </span>
             <span aria-hidden="true">·</span>
             <span>Friday, November 13, 2026</span>
             <span aria-hidden="true">·</span>
-            <a
-              href={base44Link.base44AppUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={() => void recordRevenueClick('app_apk', 'base44_app', 'base44-masthead', 'Mother App Story Launch')}
-              className="inline-flex items-center gap-1 font-medium text-[#141413] dark:text-[#F5F3EE] hover:text-[#991B1B] dark:hover:text-[#F87171] hover:underline underline-offset-4"
+            <button
+              type="button"
+              onClick={() => (activeView === 'updates' ? openStoriesFrontPage() : openUpdatesFolder())}
+              className="inline-flex items-center gap-1 font-medium text-[#991B1B] dark:text-[#F87171] hover:underline underline-offset-4"
             >
-              <span>Mother App (Base44)</span>
-              <ExternalLink className="w-3 h-3" />
-            </a>
-            <span aria-hidden="true">·</span>
-            <a
-              href={apkInfo.downloadUrl}
-              download={apkInfo.filename}
-              onClick={handleApkDownloadClick}
-              className="inline-flex items-center gap-1.5 font-mono font-medium text-[#991B1B] dark:text-[#F87171] hover:underline underline-offset-4"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>{apkInfo.filename}</span>
-            </a>
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>{activeView === 'updates' ? 'Return to Front Page Stories' : 'Open Updates Folder'}</span>
+            </button>
           </div>
 
-          <div className="relative w-full md:w-72">
-            <Search className="w-4 h-4 text-[#78716C] dark:text-[#A8A29E] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search headlines, catalogs, bureaus..."
-              aria-label="Search headlines, catalogs, bureaus"
-              className="w-full pl-9 pr-3 py-1.5 text-xs bg-white dark:bg-[#1C1B19] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] placeholder:text-[#78716C] dark:placeholder:text-[#A8A29E] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
-            />
-          </div>
+          {activeView === 'stories' && (
+            <div className="relative w-full md:w-72">
+              <Search className="w-4 h-4 text-[#78716C] dark:text-[#A8A29E] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search headlines, catalogs, bureaus..."
+                aria-label="Search headlines, catalogs, bureaus"
+                className="w-full pl-9 pr-3 py-1.5 text-xs bg-white dark:bg-[#1C1B19] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] placeholder:text-[#78716C] dark:placeholder:text-[#A8A29E] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
+              />
+            </div>
+          )}
         </div>
       </div>
 
       {/* Breaking News Banner pulling top-most article marked as breaking */}
-      <BreakingNewsBanner articles={articles} onSelectArticle={openArticle} />
+      {activeView === 'stories' && (
+        <BreakingNewsBanner articles={articles} onSelectArticle={openArticle} />
+      )}
 
       {/* Download confirmation toast */}
       {downloadFeedback && (
@@ -1824,6 +1892,25 @@ export default function App() {
           className="fixed top-20 right-5 z-50 px-4 py-3 bg-[#141413] dark:bg-[#F5F3EE] text-[#FBF9F5] dark:text-[#141413] text-xs font-medium rounded-md shadow-lg border border-[#292524] dark:border-[#D6D1C7]"
         >
           {downloadFeedback}
+        </div>
+      )}
+
+      {/* Email Alert Unsubscribe Confirmation */}
+      {unsubscribeBanner && (
+        <div
+          role="status"
+          className="bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#DFDBD2] dark:border-[#2E2C28] px-4 sm:px-8 py-3"
+        >
+          <div className="max-w-7xl mx-auto flex items-center justify-between gap-4 text-xs text-[#141413] dark:text-[#F5F3EE]">
+            <span>{unsubscribeBanner}</span>
+            <button
+              type="button"
+              onClick={() => setUnsubscribeBanner(null)}
+              className="font-semibold text-[#991B1B] dark:text-[#F87171] hover:underline shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
@@ -1838,7 +1925,107 @@ export default function App() {
       )}
 
       <main>
-        {/* SECTION 1: BROADSHEET FRONT PAGE (3-TIER SALIENCE) */}
+        {activeView === 'updates' ? (
+          <UpdatesFolderHub
+            onBackToStories={() => openStoriesFrontPage()}
+            targetHash={pendingUpdatesHash}
+            articles={articles}
+            onOpenArticle={openArticle}
+            creatorProfile={creatorProfile}
+            creatorProfileLoading={creatorProfileLoading}
+            setCreatorProfile={setCreatorProfile}
+            onRefreshCreatorProfile={refreshCreatorProfile}
+            trendsRefreshKey={trendsRefreshKey}
+            bumpTrendsRefreshKey={() => setTrendsRefreshKey((k) => k + 1)}
+            revenueEngine={revenueEngine}
+            setRevenueEngine={setRevenueEngine}
+            recordRevenueClick={recordRevenueClick}
+            recordVideoWatch={recordVideoWatch}
+            onWithdrawSuccess={handleWithdrawSuccess}
+            onOpenUploadModal={() => setUploadVideoModalOpen(true)}
+            onDeleteUploadedVideo={handleDeleteUploadedVideo}
+            featuredReelId={featuredReelId}
+            platformThresholds={platformThresholds}
+            setPlatformThresholds={setPlatformThresholds}
+            analytics={analytics}
+            analyticsLoading={analyticsLoading}
+            monetization={monetization}
+            setMonetization={setMonetization}
+            onSelectPlan={(plan, cycle) => setCheckoutTarget({ plan, cycle })}
+            onPayoutUpdated={handlePayoutUpdated}
+            onCheckoutSuccess={handleCheckoutSuccess}
+            ownerPayouts={ownerPayouts}
+            setOwnerPayouts={setOwnerPayouts}
+            refreshOwnerPayouts={refreshOwnerPayouts}
+            rewardsData={rewardsData}
+            setRewardsData={setRewardsData}
+            refreshRewardsSummary={refreshRewardsSummary}
+            notificationsState={notificationsState}
+            setNotificationsState={setNotificationsState}
+            refreshNotifications={refreshNotifications}
+            communityState={communityState}
+            setCommunityState={setCommunityState}
+            emailAlertsOverview={emailAlertsOverview}
+            onRefreshEmailAlerts={refreshEmailAlertsOverview}
+            deployStatus={deployStatus}
+            refreshDeployStatus={refreshDeployStatus}
+            onOpenPublishModal={() => setPublishModalOpen(true)}
+            onOpenAiNewsroom={() => setAiNewsroomOpen(true)}
+            onOpenNotificationCenter={() => setNotificationCenterOpen(true)}
+            onOpenSeoSettings={() => setSeoSettingsModalOpen(true)}
+            onOpenTipBot={() => setTipBotOpen(true)}
+            onInspectEndpoint={setInspectorTarget}
+            frontPageDbInfo={frontPageDbInfo}
+            base44AppUrl={base44Link.base44AppUrl}
+            onBase44UrlUpdated={(nextUrl) =>
+              setBase44Link((prev) => ({
+                ...prev,
+                base44AppUrl: nextUrl,
+                isCustomAppUrl: true
+              }))
+            }
+            apkInfo={apkInfo}
+            apkInfoLoading={apkInfoLoading}
+            hashCopied={hashCopied}
+            onCopyChecksum={handleCopyChecksum}
+            onApkDownloadClick={handleApkDownloadClick}
+            onOpenApkInspection={() => setApkInspectionModalOpen(true)}
+            domainConfig={domainConfig}
+            onDomainUpdated={(nextConfig) => {
+              setDomainConfig((prev) => (prev ? { ...prev, config: nextConfig } : null));
+              fetch('/api/domain-config')
+                .then((res) => (res.ok ? res.json() : null))
+                .then((fresh: DomainConfigResponse | null) => {
+                  if (fresh) setDomainConfig(fresh);
+                })
+                .catch(() => {});
+            }}
+            submittingSearchEngines={submittingSearchEngines}
+            onSubmitToSearchEngines={handleSubmitToSearchEngines}
+            searchSubmitError={searchSubmitError}
+            searchSubmitResult={searchSubmitResult}
+            searchVisibilityAudit={searchVisibilityAudit}
+            onRefreshSearchVisibilityAudit={refreshSearchVisibilityAudit}
+            onSearchVisibilityAuditUpdated={setSearchVisibilityAudit}
+            searchStatus={searchStatus}
+            formName={formName}
+            onFormNameChange={setFormName}
+            formEmail={formEmail}
+            onFormEmailChange={setFormEmail}
+            formOrg={formOrg}
+            onFormOrgChange={setFormOrg}
+            formType={formType}
+            onFormTypeChange={setFormType}
+            formMessage={formMessage}
+            onFormMessageChange={setFormMessage}
+            formSubmitting={formSubmitting}
+            formError={formError}
+            formReceipt={formReceipt}
+            onPressSubmit={handlePressSubmit}
+          />
+        ) : (
+          <>
+        {/* SECTION 1: BROADSHEET FRONT PAGE STORIES */}
         <section id="top-stories" className="max-w-7xl mx-auto px-4 sm:px-8 pt-8 pb-12 sm:pt-12 sm:pb-16">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-stretch">
             {/* Tier 1 Lead Story */}
@@ -1980,46 +2167,11 @@ export default function App() {
                   ))}
                 </div>
               </div>
-
-              {/* Direct Visible APK Quick Access Card */}
-              <div className="p-5 bg-white dark:bg-[#171715] border border-[#DFDBD2] dark:border-[#2C2A26] rounded-md">
-                <div className="flex items-center justify-between gap-2 mb-2">
-                  <span className="text-xs font-semibold text-[#991B1B] dark:text-[#F87171]">Official Android Release</span>
-                  <span className="font-mono text-xs text-[#57534E] dark:text-[#A8A29E] tabular-nums">v{apkInfo.version}</span>
-                </div>
-                <p className="font-serif text-lg font-semibold text-[#141413] dark:text-[#F5F3EE] mb-1.5">
-                  News Hub 24+ Mobile App
-                </p>
-                <p className="text-xs text-[#57534E] dark:text-[#A8A29E] leading-relaxed mb-4">
-                  Direct package download with offline edition caching and verified SHA-256 integrity.
-                </p>
-                <a
-                  href={apkInfo.downloadUrl}
-                  download={apkInfo.filename}
-                  onClick={handleApkDownloadClick}
-                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C] rounded-md transition-colors whitespace-nowrap"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Download {apkInfo.filename}</span>
-                </a>
-              </div>
             </div>
-          </div>
-
-          {/* 4-Column Agency Proof Strip */}
-          <div className="mt-12 pt-8 border-t border-[#E5E2DC] dark:border-[#2C2A26] grid grid-cols-2 lg:grid-cols-4 gap-6">
-            {AGENCY_METRICS.map((metric) => (
-              <div key={metric.label}>
-                <p className="font-serif text-3xl sm:text-4xl font-bold text-[#141413] dark:text-[#F5F3EE] tabular-nums">
-                  {metric.value}
-                </p>
-                <p className="text-xs sm:text-sm text-[#57534E] dark:text-[#A8A29E] mt-1">{metric.label}</p>
-              </div>
-            ))}
           </div>
         </section>
 
-        {/* SECTION 2: WORLD WIRE & EXPANDED READER CATALOGS */}
+        {/* SECTION 2: WORLD WIRE & STORY CATALOGS */}
         <section id="world-wire" className="border-t border-[#E5E2DC] dark:border-[#2C2A26] bg-white dark:bg-[#141413]">
           <div className="max-w-7xl mx-auto px-4 sm:px-8 py-14 sm:py-16">
             <div className="flex flex-col gap-5 pb-6 border-b border-[#E5E2DC] dark:border-[#2C2A26]">
@@ -2033,51 +2185,9 @@ export default function App() {
                   </h2>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setInspectorTarget({
-                        path: '/api/frontpage-updates',
-                        label: 'Front-Page Updates Database (Firestore + /api/frontpage-updates)'
-                      })
-                    }
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-mono text-[#14532D] dark:text-[#4ADE80] bg-[#F0FDF4] dark:bg-[#0E2416] border border-[#BBF7D0] dark:border-[#166534] rounded-md hover:opacity-90 whitespace-nowrap"
-                  >
-                    <Database className="w-3 h-3" />
-                    <span>
-                      Updates DB: {frontPageDbInfo.count} stories
-                      {frontPageDbInfo.firestoreCount > 0 ? ` (${frontPageDbInfo.firestoreCount} Firestore)` : ''}
-                    </span>
-                  </button>
-                  <span className="text-xs font-mono text-[#57534E] dark:text-[#A8A29E] tabular-nums">
-                    {filteredArticles.length} {filteredArticles.length === 1 ? 'story' : 'stories'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setTipBotOpen(true)}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] bg-[#F5F2EB] dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:border-[#991B1B] dark:hover:border-[#F87171] transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <Lock className="w-3.5 h-3.5 text-[#991B1B] dark:text-[#F87171]" />
-                    <span>Anonymous Tip Bot</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setAiNewsroomOpen(true)}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] bg-[#F5F2EB] dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:border-[#991B1B] dark:hover:border-[#F87171] transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <Sparkles className="w-3.5 h-3.5 text-[#991B1B] dark:text-[#F87171]" />
-                    <span>AI Trending Desk</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPublishModalOpen(true)}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C] rounded-md transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <PenSquare className="w-3.5 h-3.5" />
-                    <span>Publish Story</span>
-                  </button>
-                </div>
+                <span className="text-xs font-mono text-[#57534E] dark:text-[#A8A29E] tabular-nums">
+                  {filteredArticles.length} {filteredArticles.length === 1 ? 'story' : 'stories'}
+                </span>
               </div>
 
               {/* Interactive Catalog Filter Tabs */}
@@ -2123,18 +2233,9 @@ export default function App() {
                 <p className="text-sm text-[#57534E] dark:text-[#A8A29E] mb-5">
                   {selectedCategory === 'Saved' && !searchQuery
                     ? 'Click “Save for Later” on any story card to bookmark it for offline or later reading.'
-                    : `Publish a new story into ${selectedCategory === 'All' || selectedCategory === 'Saved' ? 'any catalog' : selectedCategory}, or reset your filters.`}
+                    : 'Reset your story catalog filters to view all dispatches.'}
                 </p>
                 <div className="flex flex-wrap items-center justify-center gap-3">
-                  {selectedCategory !== 'Saved' && (
-                    <button
-                      type="button"
-                      onClick={() => setPublishModalOpen(true)}
-                      className="px-4 py-2 text-xs font-semibold text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C] rounded-md transition-colors"
-                    >
-                      Publish Story
-                    </button>
-                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -2279,51 +2380,6 @@ export default function App() {
           </div>
         </section>
 
-        {/* SECTION 2B: VIDEO REELS & PER-CLICK REVENUE HUB */}
-        <VideoReelsHubSection
-          data={revenueEngine}
-          articles={articles}
-          onRecordClick={recordRevenueClick}
-          onRecordVideoWatch={recordVideoWatch}
-          onWithdrawSuccess={handleWithdrawSuccess}
-          onOpenArticle={openArticle}
-          onOpenUploadModal={() => setUploadVideoModalOpen(true)}
-          onDeleteUploadedVideo={handleDeleteUploadedVideo}
-          featuredReelId={featuredReelId}
-        />
-
-        {/* SECTION 2C: CONNECTED PLATFORMS & META VIDEO THRESHOLD SYSTEM */}
-        <PlatformThresholdSection
-          data={platformThresholds}
-          reels={revenueEngine?.reels ?? []}
-          onDataUpdated={(payload) => {
-            setPlatformThresholds(payload.platformThresholds);
-            if (payload.revenueEngine) {
-              setRevenueEngine(payload.revenueEngine as RevenueEngineResponse);
-            }
-            if (payload.monetizationSummary) {
-              setMonetization((prev) =>
-                prev
-                  ? { ...prev, summary: payload.monetizationSummary as MonetizationSummary }
-                  : prev
-              );
-            }
-            if (payload.ownerPayouts) {
-              setOwnerPayouts(payload.ownerPayouts as OwnerPayoutsResponse);
-            } else {
-              refreshOwnerPayouts();
-            }
-            refreshRewardsSummary();
-            fetch('/api/notifications')
-              .then((res) => (res.ok ? res.json() : null))
-              .then((freshNotifs: NotificationsStateResponse | null) => {
-                if (freshNotifs) setNotificationsState(freshNotifs);
-              })
-              .catch(() => {});
-            setTrendsRefreshKey((k) => k + 1);
-          }}
-        />
-
         {/* SECTION 3: INVESTIGATIONS & SPECIAL DOSSIERS */}
         <section id="investigations" className="border-t border-[#E5E2DC] dark:border-[#2C2A26] bg-[#FBF9F5] dark:bg-[#0D0D0C]">
           <div className="max-w-7xl mx-auto px-4 sm:px-8 py-14 sm:py-16">
@@ -2391,857 +2447,32 @@ export default function App() {
           </div>
         </section>
 
-        {/* SECTION 3B: CONTENT PERFORMANCE DASHBOARD (DAY, WEEK, MONTH, ANNUAL) */}
-        <PerformanceDashboardSection
-          analytics={analytics}
-          loading={analyticsLoading}
-          articles={articles}
-          onSelectArticle={openArticle}
-          trendsRefreshKey={trendsRefreshKey}
+        {/* SECTION 4: FOLLOWER ACCESS & EMAIL STORY ALERTS */}
+        <FollowerAlertsSection
+          alertStatus={emailAlertsOverview}
+          onSubscribed={() => refreshEmailAlertsOverview()}
+          defaultCatalog={selectedCategory}
         />
-
-        {/* SECTION 3C: MONETIZATION & PAYMENT METHODS */}
-        <MonetizationSection
-          data={monetization}
-          articles={articles}
-          trendsRefreshKey={trendsRefreshKey}
-          onSelectPlan={(plan, cycle) => setCheckoutTarget({ plan, cycle })}
-          onPayoutUpdated={handlePayoutUpdated}
-          onOpenArticle={openArticle}
-          onBoostsUpdated={({ trendingBoosts, summary }) => {
-            setMonetization((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    trendingBoosts,
-                    summary: summary ?? prev.summary
-                  }
-                : prev
-            );
-            refreshOwnerPayouts();
-            setTrendsRefreshKey((k) => k + 1);
-          }}
-          onTransactionReversed={({ summary, recentTransactions }) => {
-            setMonetization((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    summary,
-                    recentTransactions
-                  }
-                : prev
-            );
-            refreshOwnerPayouts();
-            refreshRewardsSummary();
-            setTrendsRefreshKey((k) => k + 1);
-            fetch('/api/revenue-engine')
-              .then((res) => (res.ok ? res.json() : null))
-              .then((rev: RevenueEngineResponse | null) => {
-                if (rev) setRevenueEngine(rev);
-              })
-              .catch(() => {
-                // Ignore non-fatal sync error
-              });
-          }}
-          onGhanaPayCheckout={handleCheckoutSuccess}
-          onCreatorSupportSuccess={({ summary, recentTransactions, revenueEngine: nextRev }) => {
-            setMonetization((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    summary,
-                    recentTransactions
-                  }
-                : prev
-            );
-            if (nextRev) {
-              setRevenueEngine(nextRev as RevenueEngineResponse);
-            }
-            refreshOwnerPayouts();
-            setTrendsRefreshKey((k) => k + 1);
-          }}
-          withdrawals={ownerPayouts?.withdrawals}
-          onRefreshWithdrawals={refreshOwnerPayouts}
-          onRealSessionUpdated={({ summary, recentTransactions, revenueEngine: nextRev, rewards: nextRewards, ownerPayouts: nextOwnerPayouts }) => {
-            setMonetization((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    summary: summary ?? prev.summary,
-                    recentTransactions: recentTransactions ?? prev.recentTransactions
-                  }
-                : prev
-            );
-            if (nextRev) {
-              setRevenueEngine(nextRev as RevenueEngineResponse);
-            }
-            if (nextRewards) {
-              setRewardsData(nextRewards as RewardsSummaryResponse);
-            }
-            if (nextOwnerPayouts) {
-              setOwnerPayouts(nextOwnerPayouts as OwnerPayoutsResponse);
-            } else {
-              refreshOwnerPayouts();
-            }
-            setTrendsRefreshKey((k) => k + 1);
-          }}
-        />
-
-        {/* SECTION 3C-II: GLOBAL REMITTANCE (AFRICA <-> CONTINENTS), UNIVERSAL AIRTIME, *789# & CUSTOMER KYC */}
-        <GlobalFinancialPlatformSection
-          fxRates={monetization?.fxRates}
-          onFinancialActivitySettled={() => {
-            fetch('/api/monetization')
-              .then((res) => (res.ok ? res.json() : null))
-              .then((freshMon: MonetizationStateResponse | null) => {
-                if (freshMon) setMonetization(freshMon);
-              })
-              .catch(() => {
-                // Ignore non-fatal refresh error
-              });
-            fetch('/api/notifications')
-              .then((res) => (res.ok ? res.json() : null))
-              .then((freshNotifs: NotificationsStateResponse | null) => {
-                if (freshNotifs) setNotificationsState(freshNotifs);
-              })
-              .catch(() => {
-                // Ignore non-fatal refresh error
-              });
-            refreshOwnerPayouts();
-            refreshRewardsSummary();
-            setTrendsRefreshKey((k) => k + 1);
-          }}
-        />
-
-        {/* SECTION 3C-III: HEALTHY COMMUNITY, POST REACTIONS, CROSS-PLATFORM PUBLISHING & DEPLOY STATUS */}
-        <CommunityEngagementSection
-          community={communityState}
-          deployStatus={deployStatus}
-          articles={articles}
-          onCommunityUpdated={(next) => setCommunityState(next)}
-          onRefreshDeployStatus={() => void refreshDeployStatus()}
-          onOpenArticle={openArticle}
-          onOpenPublishModal={() => setPublishModalOpen(true)}
-        />
-
-        {/* SECTION 3C-IV: AIRTIME BUNDLE-TO-VERIFIED-REVENUE CONVERTER & INSTANT WITHDRAWAL */}
-        <AirtimeBundleRevenueSection
-          articles={articles}
-          reels={revenueEngine?.reels ?? VIDEO_REELS}
-          withdrawalMethods={ownerPayouts?.methods ?? []}
-          availableBalanceUsd={
-            ownerPayouts?.balances.availableUsd ?? monetization?.summary.pendingCreatorPayoutUsd ?? 0
-          }
-          onRevenueConverted={({
-            ownerPayouts: nextOwnerPayouts,
-            rewards: nextRewards,
-            revenueEngine: nextRev,
-            availableUsd
-          }) => {
-            if (nextOwnerPayouts) {
-              setOwnerPayouts(nextOwnerPayouts as OwnerPayoutsResponse);
-            } else {
-              refreshOwnerPayouts();
-            }
-            if (nextRewards) {
-              setRewardsData(nextRewards as RewardsSummaryResponse);
-            } else {
-              refreshRewardsSummary();
-            }
-            if (nextRev) {
-              setRevenueEngine(nextRev as RevenueEngineResponse);
-            }
-            if (typeof availableUsd === 'number') {
-              setMonetization((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      summary: {
-                        ...prev.summary,
-                        pendingCreatorPayoutUsd: availableUsd
-                      }
-                    }
-                  : prev
-              );
-            }
-            fetch('/api/monetization')
-              .then((res) => (res.ok ? res.json() : null))
-              .then((freshMon: MonetizationStateResponse | null) => {
-                if (freshMon) setMonetization(freshMon);
-              })
-              .catch(() => {
-                // Ignore non-fatal sync
-              });
-            refreshNotifications();
-            setTrendsRefreshKey((k) => k + 1);
-          }}
-        />
-
-        {/* SECTION 3D: REWARDS CONVERTER & OWNER WITHDRAWAL METHODS */}
-        <OwnerWithdrawalSection
-          data={ownerPayouts}
-          rewardsData={rewardsData}
-          externalRefreshKey={trendsRefreshKey}
-          platformUncollectedUsd={platformThresholds?.totals.totalUncollectedAllPlatformsUsd ?? 0}
-          platformTotalClicks={platformThresholds?.totals.totalClicks ?? 0}
-          platformTotalWatchHours={platformThresholds?.totals.totalWatchHours ?? 0}
-          onUpdated={({
-            ownerPayouts: nextOwnerPayouts,
-            rewards: nextRewards,
-            payoutConfig,
-            revenueEngine: nextRev,
-            platformThresholds: nextPlatformThresholds,
-            availableUsd
-          }) => {
-            setOwnerPayouts(nextOwnerPayouts);
-            if (nextRewards) {
-              setRewardsData(nextRewards);
-            } else {
-              refreshRewardsSummary();
-            }
-            if (payoutConfig) {
-              handlePayoutUpdated(payoutConfig);
-            }
-            if (nextRev) {
-              setRevenueEngine(nextRev);
-            }
-            if (nextPlatformThresholds) {
-              setPlatformThresholds(nextPlatformThresholds as PlatformThresholdsResponse);
-            }
-            if (typeof availableUsd === 'number') {
-              setMonetization((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      summary: {
-                        ...prev.summary,
-                        pendingCreatorPayoutUsd: availableUsd
-                      }
-                    }
-                  : prev
-              );
-            }
-            fetch('/api/monetization')
-              .then((res) => (res.ok ? res.json() : null))
-              .then((freshMon: MonetizationStateResponse | null) => {
-                if (freshMon) setMonetization(freshMon);
-              })
-              .catch(() => {
-                // Ignore non-fatal sync
-              });
-            setTrendsRefreshKey((k) => k + 1);
-          }}
-        />
-
-        {/* SECTION 3D-II: LIVE TREASURY OPERATIONAL INTEGRITY, DOUBLE-ENTRY LEDGER & CAPITAL YIELD */}
-        <TreasuryIntegrityYieldSection
-          externalRefreshKey={trendsRefreshKey}
-          onTreasuryMutated={() => {
-            refreshOwnerPayouts();
-            refreshRewardsSummary();
-            fetch('/api/monetization')
-              .then((res) => (res.ok ? res.json() : null))
-              .then((freshMon: MonetizationStateResponse | null) => {
-                if (freshMon) setMonetization(freshMon);
-              })
-              .catch(() => {
-                // Ignore non-fatal sync
-              });
-            setTrendsRefreshKey((k) => k + 1);
-          }}
-        />
-
-        {/* SECTION 3E: BASE44 MOTHER APP CONNECTION & VERIFIED REVENUE BRIDGE */}
-        <MotherAppHubSection
-          withdrawalMethods={ownerPayouts?.methods ?? []}
-          onMotherAppUpdated={({
-            base44AppUrl: nextUrl,
-            ownerPayouts: nextOwnerPayouts,
-            rewards: nextRewards,
-            revenueEngine: nextRev,
-            platformThresholds: nextPlatformThresholds
-          }) => {
-            if (nextUrl) {
-              setBase44Link((prev) => ({
-                ...prev,
-                base44AppUrl: nextUrl,
-                isCustomAppUrl: true
-              }));
-            }
-            if (nextOwnerPayouts) {
-              setOwnerPayouts(nextOwnerPayouts as OwnerPayoutsResponse);
-            } else {
-              refreshOwnerPayouts();
-            }
-            if (nextRewards) {
-              setRewardsData(nextRewards as RewardsSummaryResponse);
-            } else {
-              refreshRewardsSummary();
-            }
-            if (nextRev) {
-              setRevenueEngine(nextRev as RevenueEngineResponse);
-            }
-            if (nextPlatformThresholds) {
-              setPlatformThresholds(nextPlatformThresholds as PlatformThresholdsResponse);
-            }
-            fetch('/api/monetization')
-              .then((res) => (res.ok ? res.json() : null))
-              .then((freshMon: MonetizationStateResponse | null) => {
-                if (freshMon) setMonetization(freshMon);
-              })
-              .catch(() => {
-                // Ignore non-fatal sync
-              });
-            refreshNotifications();
-            refreshDeployStatus();
-            setTrendsRefreshKey((k) => k + 1);
-          }}
-          onInspectEndpoint={setInspectorTarget}
-          onLaunchRealCheckout={(planId) => {
-            const targetPlan =
-              monetization?.plans.find((p) => p.id === planId) ??
-              monetization?.plans.find((p) => p.id === 'commercials-slot') ??
-              monetization?.plans[0];
-            if (targetPlan) {
-              setCheckoutTarget({ plan: targetPlan, cycle: 'monthly' });
-            }
-          }}
-        />
-
-        {/* SECTION 3F: GOOGLE WORKSPACE (GMAIL, SLIDES BRIEFINGS & KEEP NOTES) */}
-        <WorkspaceHubSection
-          articles={articles}
-          availableUsd={ownerPayouts?.balances.availableUsd ?? monetization?.summary.pendingCreatorPayoutUsd ?? 0}
-          totalWatchHours={rewardsData?.totals.totalWatchHoursTracked ?? 0}
-          totalClicks={rewardsData?.totals.totalClicksTracked ?? 0}
-        />
-
-        {/* SECTION 4: VISIBLE ANDROID APK DOWNLOAD & VERIFICATION */}
-        <section id="android-apk" className="border-t border-[#E5E2DC] dark:border-[#2C2A26] bg-white dark:bg-[#141413]">
-          <div className="max-w-7xl mx-auto px-4 sm:px-8 py-14 sm:py-20">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-stretch">
-              <div className="lg:col-span-6 flex flex-col justify-between">
-                <div>
-                  <div className="flex items-center gap-2 text-xs text-[#991B1B] dark:text-[#F87171] font-semibold mb-2">
-                    <Smartphone className="w-4 h-4" />
-                    <span>Direct Android Package Distribution</span>
-                  </div>
-                  <h2 className="font-serif text-3xl sm:text-4xl font-bold text-[#141413] dark:text-[#F5F3EE] mb-4">
-                    Download the Official News Hub 24+ APK
-                  </h2>
-                  <p className="text-sm sm:text-base text-[#44403C] dark:text-[#D6D3CD] leading-relaxed mb-6">
-                    Install the standalone Android newsreader directly from News Hub 24+ with zero third-party store tracking, instant breaking wire alerts, and offline morning edition caching.
-                  </p>
-                </div>
-
-                <figure>
-                  <div className="overflow-hidden rounded-md border border-[#E5E2DC] dark:border-[#2C2A26] bg-[#EFECE6] dark:bg-[#1F1E1B]">
-                    <EditorialImage
-                      imageKey="apk_mobile_showcase"
-                      alt="News Hub 24+ Android mobile application alongside print broadsheet"
-                      className="aspect-[4/3]"
-                    />
-                  </div>
-                  <figcaption className="mt-2.5 text-xs font-serif italic text-[#57534E] dark:text-[#A8A29E]">
-                    Fig. 5 — News Hub 24+ Android Edition ({apkInfo.filename}) engineered for rapid field reading.
-                  </figcaption>
-                </figure>
-              </div>
-
-              <div className="lg:col-span-6 flex flex-col justify-between bg-[#FBF9F5] dark:bg-[#1C1B19] border border-[#DFDBD2] dark:border-[#2E2C28] rounded-lg p-6 sm:p-8">
-                <div>
-                  <div className="flex flex-wrap items-center justify-between gap-2 pb-4 mb-5 border-b border-[#E5E2DC] dark:border-[#2C2A26]">
-                    <div>
-                      <p className="text-xs text-[#57534E] dark:text-[#A8A29E]">Visible Package File</p>
-                      <p className="font-mono text-base sm:text-lg font-semibold text-[#141413] dark:text-[#F5F3EE] break-all">
-                        {apkInfo.filename}
-                      </p>
-                    </div>
-                    <span className="font-mono text-xs text-[#14532D] dark:text-[#4ADE80] font-semibold">
-                      {apkInfoLoading ? 'Verifying…' : 'Verified Binary Ready'}
-                    </span>
-                  </div>
-
-                  <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4 text-xs mb-6">
-                    <div className="pb-3 border-b border-[#E5E2DC] dark:border-[#2C2A26]">
-                      <dt className="text-[#57534E] dark:text-[#A8A29E] mb-0.5">Application Package ID</dt>
-                      <dd className="font-mono font-medium text-[#141413] dark:text-[#F5F3EE]">{apkInfo.packageId}</dd>
-                    </div>
-                    <div className="pb-3 border-b border-[#E5E2DC] dark:border-[#2C2A26]">
-                      <dt className="text-[#57534E] dark:text-[#A8A29E] mb-0.5">Release Version</dt>
-                      <dd className="font-mono font-medium text-[#141413] dark:text-[#F5F3EE] tabular-nums">
-                        v{apkInfo.version} (Build {apkInfo.versionCode})
-                      </dd>
-                    </div>
-                    <div className="pb-3 border-b border-[#E5E2DC] dark:border-[#2C2A26]">
-                      <dt className="text-[#57534E] dark:text-[#A8A29E] mb-0.5">Archive Size</dt>
-                      <dd className="font-mono font-medium text-[#141413] dark:text-[#F5F3EE] tabular-nums">
-                        {apkInfo.sizeFormatted} ({apkInfo.sizeBytes.toLocaleString()} bytes)
-                      </dd>
-                    </div>
-                    <div className="pb-3 border-b border-[#E5E2DC] dark:border-[#2C2A26]">
-                      <dt className="text-[#57534E] dark:text-[#A8A29E] mb-0.5">Minimum OS &amp; Downloads</dt>
-                      <dd className="font-mono font-medium text-[#141413] dark:text-[#F5F3EE] tabular-nums">
-                        {apkInfo.minAndroid} · {apkInfo.downloadsCount.toLocaleString()} installs
-                      </dd>
-                    </div>
-                  </dl>
-
-                  <div className="mb-6">
-                    <div className="flex items-center justify-between gap-2 mb-1.5">
-                      <span className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E]">SHA-256 Package Checksum</span>
-                      <button
-                        type="button"
-                        onClick={handleCopyChecksum}
-                        className="inline-flex items-center gap-1 text-xs font-medium text-[#141413] dark:text-[#F5F3EE] hover:text-[#991B1B] dark:hover:text-[#F87171]"
-                      >
-                        {hashCopied ? <Check className="w-3.5 h-3.5 text-[#14532D] dark:text-[#4ADE80]" /> : <Copy className="w-3.5 h-3.5" />}
-                        <span>{hashCopied ? 'Copied' : 'Copy Hash'}</span>
-                      </button>
-                    </div>
-                    <div className="p-3 bg-white dark:bg-[#141413] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md font-mono text-[11px] text-[#292524] dark:text-[#D6D3CD] break-all select-all">
-                      {apkInfo.sha256}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="space-y-3">
-                  <div className="flex flex-col sm:flex-row gap-3">
-                    <a
-                      href={apkInfo.downloadUrl}
-                      download={apkInfo.filename}
-                      onClick={handleApkDownloadClick}
-                      className="flex-1 inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C] rounded-md transition-colors whitespace-nowrap"
-                    >
-                      <Download className="w-4 h-4" />
-                      <span>Download {apkInfo.filename}</span>
-                    </a>
-                    <button
-                      type="button"
-                      onClick={() => setApkInspectionModalOpen(true)}
-                      className="inline-flex items-center justify-center gap-2 px-4 py-3 text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:bg-[#F5F2EB] dark:hover:bg-[#2E2C28] transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <FileCode2 className="w-4 h-4" />
-                      <span>Inspect Package &amp; Changelog</span>
-                    </button>
-                  </div>
-
-                  <p className="text-xs text-[#57534E] dark:text-[#A8A29E] leading-relaxed">
-                    Direct URL: <span className="font-mono text-[#141413] dark:text-[#F5F3EE]">{apkInfo.downloadUrl}</span> · View full{' '}
-                    <button
-                      type="button"
-                      onClick={() => setApkInspectionModalOpen(true)}
-                      className="underline text-[#141413] dark:text-[#F5F3EE] hover:text-[#991B1B] dark:hover:text-[#F87171]"
-                    >
-                      release history &amp; archive entries
-                    </button>
-                    {' · '}
-                    <a
-                      href="#security-defense"
-                      className="underline text-[#14532D] dark:text-[#4ADE80] hover:text-[#166534]"
-                    >
-                      Verify Virus &amp; APK Integrity Audit
-                    </a>
-                    .
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* SECTION 4b: CYBERATTACK, WAF & VIRUS PROTECTION CONSOLE */}
-        <SecurityShieldSection />
-
-        {/* SECTION 5: MEDIA AGENCY CAPABILITIES, SEARCH ENGINE HOSTING & PRESS DESK */}
-        <section id="agency" className="border-t border-[#E5E2DC] dark:border-[#2C2A26] bg-[#FBF9F5] dark:bg-[#0D0D0C]">
-          <div className="max-w-7xl mx-auto px-4 sm:px-8 py-14 sm:py-20 space-y-16">
-            {/* Agency Capabilities */}
-            <div>
-              <div className="max-w-2xl mb-10">
-                <p className="text-xs font-semibold text-[#991B1B] dark:text-[#F87171] mb-2">News Hub 24+ Media Agency</p>
-                <h2 className="font-serif text-3xl sm:text-4xl font-bold text-[#141413] dark:text-[#F5F3EE] mb-3">
-                  Editorial Services &amp; Search-Indexed Distribution
-                </h2>
-                <p className="text-sm sm:text-base text-[#44403C] dark:text-[#D6D3CD] leading-relaxed">
-                  We combine independent field reporting with structured search-engine architecture so every dispatch, bureau dossier, and mobile release is discoverable across global search platforms.
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                {AGENCY_CAPABILITIES.map((cap) => (
-                  <div
-                    key={cap.index}
-                    className="p-6 bg-white dark:bg-[#171715] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md flex flex-col justify-between"
-                  >
-                    <div>
-                      <p className="font-serif text-lg font-semibold text-[#141413] dark:text-[#F5F3EE] mb-2">
-                        <span className="text-[#991B1B] dark:text-[#F87171] mr-2 font-mono text-sm">{cap.index}</span>
-                        {cap.title}
-                      </p>
-                      <p className="text-sm text-[#44403C] dark:text-[#D6D3CD] leading-relaxed mb-4">
-                        {cap.description}
-                      </p>
-                    </div>
-                    <p className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E] pt-3 border-t border-[#F0EDE6] dark:border-[#2C2A26]">
-                      Deliverable: <span className="text-[#141413] dark:text-[#F5F3EE]">{cap.deliverable}</span>
-                    </p>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <OfficialDomainSection
-              data={domainConfig}
-              onUpdated={(nextConfig: DomainConfigState) => {
-                setDomainConfig((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        config: nextConfig
-                      }
-                    : null
-                );
-                fetch('/api/domain-config')
-                  .then((res) => (res.ok ? res.json() : null))
-                  .then((fresh: DomainConfigResponse | null) => {
-                    if (fresh) setDomainConfig(fresh);
-                  })
-                  .catch(() => {
-                    // Ignore refresh error
-                  });
-              }}
-              onInspectEndpoint={setInspectorTarget}
-            />
-
-            {/* Search Engine Hosting & Crawler Endpoints + Press Contact Form */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 pt-8 border-t border-[#E5E2DC] dark:border-[#2C2A26]">
-              {/* Left: Search Engine Indexing Status */}
-              <div className="lg:col-span-7">
-                <div className="flex flex-wrap items-start justify-between gap-4 mb-4">
-                  <div>
-                    <h3 className="font-serif text-2xl font-bold text-[#141413] dark:text-[#F5F3EE] mb-2">
-                      Global Search Engine Hosting &amp; Crawler Index
-                    </h3>
-                    <p className="text-sm text-[#44403C] dark:text-[#D6D3CD] leading-relaxed max-w-xl">
-                      News Hub 24+.com exposes standards-compliant crawl directives, XML Sitemap Indexes, Google News sitemaps, OpenSearch XML, Schema.org <span className="font-mono text-xs">NewsMediaOrganization</span> JSON-LD, and IndexNow verification across all major search engines.
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setSeoSettingsModalOpen(true)}
-                      className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:border-[#991B1B] dark:hover:border-[#F87171] transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Settings className="w-3.5 h-3.5" />
-                      <span>Configure Global SEO Meta Tags</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleSubmitToSearchEngines}
-                      disabled={submittingSearchEngines}
-                      className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C] rounded-md disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <span>
-                        {submittingSearchEngines ? 'Submitting to IndexNow…' : 'Broadcast to Search Engines (IndexNow)'}
-                      </span>
-                    </button>
-                  </div>
-                </div>
-
-                {searchSubmitError && (
-                  <p role="alert" className="mb-6 text-xs font-medium text-[#991B1B] dark:text-[#FCA5A5] bg-[#FEF2F2] dark:bg-[#2A1515] border border-[#FECACA] dark:border-[#7F1D1D] px-4 py-3 rounded-md">
-                    {searchSubmitError}
-                  </p>
-                )}
-
-                {searchSubmitResult && (
-                  <div className="mb-6 p-4 bg-white dark:bg-[#171715] border border-[#DFDBD2] dark:border-[#2E2C28] rounded-md space-y-3 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#E5E2DC] dark:border-[#2C2A26]">
-                      <span className="font-semibold text-[#141413] dark:text-[#F5F3EE]">
-                        IndexNow Broadcast ({searchSubmitResult.urlsSubmitted} canonical URLs)
-                      </span>
-                      <span
-                        className={`font-mono font-semibold ${
-                          searchSubmitResult.indexNow.accepted
-                            ? 'text-[#14532D] dark:text-[#4ADE80]'
-                            : 'text-[#92400E] dark:text-[#FBBF24]'
-                        }`}
-                      >
-                        {searchSubmitResult.indexNow.status
-                          ? `HTTP ${searchSubmitResult.indexNow.status}`
-                          : 'Verification Ready'}
-                      </span>
-                    </div>
-                    <p className="text-[#44403C] dark:text-[#D6D3CD] leading-relaxed">{searchSubmitResult.indexNow.detail}</p>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                      {searchSubmitResult.webmasterConsoles.map((consoleItem) => (
-                        <a
-                          key={consoleItem.name}
-                          href={consoleItem.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="flex items-center justify-between gap-2 px-3 py-2 bg-[#FBF9F5] dark:bg-[#10100F] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-sm hover:border-[#141413] dark:hover:border-[#F5F3EE] transition-colors"
-                        >
-                          <span className="font-medium text-[#141413] dark:text-[#F5F3EE] truncate">{consoleItem.name}</span>
-                          <ExternalLink className="w-3.5 h-3.5 shrink-0 text-[#57534E] dark:text-[#A8A29E]" />
-                        </a>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                <SearchVisibilityDiagnostics
-                  audit={searchVisibilityAudit}
-                  onRefreshAudit={refreshSearchVisibilityAudit}
-                  onAuditUpdated={setSearchVisibilityAudit}
-                />
-
-                <div className="bg-white dark:bg-[#171715] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md overflow-hidden mb-6">
-                  <div className="px-4 py-3 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]">
-                    Search Engine Crawler Compatibility
-                  </div>
-                  <div className="divide-y divide-[#E5E2DC] dark:divide-[#2C2A26]">
-                    {(searchStatus?.indexedEngines || [
-                      { engine: 'Google & Google News', bot: 'Googlebot / Googlebot-News', policy: 'Allow: /', sitemap: '/news-sitemap.xml' },
-                      { engine: 'Microsoft Bing', bot: 'Bingbot + IndexNow', policy: 'Allow: /', sitemap: '/sitemap_index.xml' },
-                      { engine: 'DuckDuckGo', bot: 'DuckDuckBot', policy: 'Allow: /', sitemap: '/sitemap_index.xml' },
-                      { engine: 'Yahoo Search', bot: 'Slurp', policy: 'Allow: /', sitemap: '/sitemap_index.xml' },
-                      { engine: 'Apple Spotlight / Siri', bot: 'Applebot', policy: 'Allow: /', sitemap: '/sitemap_index.xml' },
-                      { engine: 'Yandex & Baidu', bot: 'Yandex / Baiduspider', policy: 'Allow: /', sitemap: '/sitemap_index.xml' },
-                      { engine: 'Naver, Seznam & Qwant', bot: 'Yeti / SeznamBot / Qwantify', policy: 'Allow: /', sitemap: '/sitemap_index.xml' }
-                    ]).map((row) => (
-                      <div
-                        key={row.engine}
-                        className="px-4 py-3 grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs items-center"
-                      >
-                        <span className="font-semibold text-[#141413] dark:text-[#F5F3EE]">{row.engine}</span>
-                        <span className="font-mono text-[#57534E] dark:text-[#A8A29E]">{row.bot}</span>
-                        <span className="font-mono text-[#14532D] dark:text-[#4ADE80] sm:text-right">{row.policy} · Ready</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="bg-white dark:bg-[#171715] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md overflow-hidden">
-                  <div className="px-4 py-3 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]">
-                    Live Search Engine &amp; Syndication Endpoints
-                  </div>
-                  <div className="divide-y divide-[#E5E2DC] dark:divide-[#2C2A26]">
-                    {[
-                      { label: 'Crawler Rules (robots.txt)', path: '/robots.txt' },
-                      { label: 'Master Sitemap Index', path: '/sitemap_index.xml' },
-                      { label: 'Core XML Sitemap', path: '/sitemap.xml' },
-                      { label: 'Google News XML Sitemap', path: '/news-sitemap.xml' },
-                      { label: 'Google Video Search Sitemap', path: '/video-sitemap.xml' },
-                      { label: 'Phoenix Browser & PHX News MRSS', path: '/phoenix-feed.xml' },
-                      { label: 'Atom 1.0 + Google WebSub Feed', path: '/atom.xml' },
-                      { label: 'JSON Feed 1.1 Syndication', path: '/feed.json' },
-                      { label: 'IndexNow Verification Key', path: '/newshub24plusindexnowkey2026.txt' },
-                      { label: 'OpenSearch Descriptor', path: '/opensearch.xml' },
-                      { label: 'RSS 2.0 Breaking Wire Feed', path: '/rss.xml' },
-                      { label: 'Web App Manifest', path: '/manifest.webmanifest' },
-                      { label: 'Standalone .com CNAME', path: '/CNAME' },
-                      { label: 'Publisher IAB ads.txt', path: '/ads.txt' },
-                      { label: 'Bing Webmaster Auth XML', path: '/BingSiteAuth.xml' },
-                      { label: 'Android App Links (.well-known)', path: '/.well-known/assetlinks.json' }
-                    ].map((endpoint) => (
-                      <div
-                        key={endpoint.path}
-                        className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
-                      >
-                        <div>
-                          <span className="font-semibold text-[#141413] dark:text-[#F5F3EE] block">{endpoint.label}</span>
-                          <span className="font-mono text-[#57534E] dark:text-[#A8A29E]">{endpoint.path}</span>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => setInspectorTarget(endpoint)}
-                            className="px-3 py-1.5 text-xs font-medium text-[#141413] dark:text-[#F5F3EE] bg-[#F5F2EB] dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:bg-[#EAE5DC] dark:hover:bg-[#2E2C28] transition-colors whitespace-nowrap"
-                          >
-                            Inspect Live
-                          </button>
-                          <a
-                            href={endpoint.path}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#171715] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:border-[#141413] dark:hover:border-[#F5F3EE] transition-colors whitespace-nowrap"
-                          >
-                            <span>Open</span>
-                            <ExternalLink className="w-3 h-3" />
-                          </a>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              {/* Right: Confidential Whistleblower Bot + Press & Syndication Inquiry Form */}
-              <div className="lg:col-span-5 space-y-6">
-                <div className="p-6 bg-[#141413] text-[#FBF9F5] border border-[#2C2A26] rounded-lg space-y-3">
-                  <div className="flex items-center gap-2 text-xs font-mono text-[#FCA5A5]">
-                    <Lock className="w-3.5 h-3.5" />
-                    <span>CONFIDENTIAL HIGH-PROFILE CASE DESK</span>
-                  </div>
-                  <h3 className="font-serif text-xl font-bold text-white">
-                    Report Sensitive Cases Anonymously
-                  </h3>
-                  <p className="text-xs text-[#D6D3CD] leading-relaxed">
-                    Sharing high-profile corruption, corporate fraud, or whistleblower evidence? Use our zero-identity chatbot instead of public email. Reports are scrubbed of PII and sealed with AES-256-GCM encryption + a one-time passkey.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => setTipBotOpen(true)}
-                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C] rounded-md transition-colors"
-                  >
-                    <ShieldAlert className="w-4 h-4" />
-                    <span>Launch Anonymous Tip Chatbot</span>
-                  </button>
-                </div>
-
-                <div className="p-6 sm:p-8 bg-white dark:bg-[#171715] border border-[#DFDBD2] dark:border-[#2E2C28] rounded-lg">
-                  <h3 className="font-serif text-2xl font-bold text-[#141413] dark:text-[#F5F3EE] mb-2">
-                    Contact the Editorial &amp; Wire Desk
-                  </h3>
-                  <p className="text-xs sm:text-sm text-[#57534E] dark:text-[#A8A29E] leading-relaxed mb-6">
-                    Request wire syndication licensing, submit verified press tips, or reach our bureau coordinators at{' '}
-                    <span className="font-medium text-[#141413] dark:text-[#F5F3EE]">newshub24plus@gmail.com</span>.
-                  </p>
-
-                  <form onSubmit={handlePressSubmit} noValidate className="space-y-4">
-                    <div>
-                      <label htmlFor="press-name" className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD] mb-1">
-                        Full Name
-                      </label>
-                      <input
-                        id="press-name"
-                        type="text"
-                        required
-                        value={formName}
-                        onChange={(e) => setFormName(e.target.value)}
-                        placeholder="Jordan Alvarez"
-                        className="w-full px-3 py-2 text-sm bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] placeholder:text-[#78716C] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
-                      />
-                    </div>
-
-                    <div>
-                      <label htmlFor="press-email" className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD] mb-1">
-                        Email Address
-                      </label>
-                      <input
-                        id="press-email"
-                        type="email"
-                        required
-                        value={formEmail}
-                        onChange={(e) => setFormEmail(e.target.value)}
-                        placeholder="editor@publication.org"
-                        className="w-full px-3 py-2 text-sm bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] placeholder:text-[#78716C] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
-                      />
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <div>
-                        <label htmlFor="press-org" className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD] mb-1">
-                          Organization
-                        </label>
-                        <input
-                          id="press-org"
-                          type="text"
-                          value={formOrg}
-                          onChange={(e) => setFormOrg(e.target.value)}
-                          placeholder="Media Outlet / Bureau"
-                          className="w-full px-3 py-2 text-sm bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] placeholder:text-[#78716C] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
-                        />
-                      </div>
-
-                      <div>
-                        <label htmlFor="press-type" className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD] mb-1">
-                          Desk Routing
-                        </label>
-                        <select
-                          id="press-type"
-                          value={formType}
-                          onChange={(e) => setFormType(e.target.value)}
-                          className="w-full px-3 py-2 text-sm bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
-                        >
-                          <option value="Syndication & Licensing">Syndication &amp; Licensing</option>
-                          <option value="Investigative News Tip">Investigative News Tip</option>
-                          <option value="Press Accreditation">Press Accreditation</option>
-                          <option value="Android APK Enterprise Build">Android APK Enterprise Build</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div>
-                      <label htmlFor="press-message" className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD] mb-1">
-                        Inquiry or Dispatch Note
-                      </label>
-                      <textarea
-                        id="press-message"
-                        rows={4}
-                        required
-                        value={formMessage}
-                        onChange={(e) => setFormMessage(e.target.value)}
-                        placeholder="Share details of your syndication request, press inquiry, or newsroom tip..."
-                        className="w-full px-3 py-2 text-sm bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] placeholder:text-[#78716C] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
-                      />
-                    </div>
-
-                    {formError && (
-                      <p role="alert" className="text-xs font-medium text-[#991B1B] dark:text-[#FCA5A5] bg-[#FEF2F2] dark:bg-[#2A1515] border border-[#FECACA] dark:border-[#7F1D1D] px-3 py-2 rounded-md">
-                        {formError}
-                      </p>
-                    )}
-
-                    {formReceipt && (
-                      <div
-                        role="status"
-                        className="text-xs text-[#14532D] dark:text-[#86EFAC] bg-[#F0FDF4] dark:bg-[#0E2416] border border-[#BBF7D0] dark:border-[#166534] px-3 py-2.5 rounded-md space-y-1"
-                      >
-                        <p className="font-semibold">{formReceipt.message}</p>
-                        <p className="font-mono">Reference ID: {formReceipt.referenceId}</p>
-                      </div>
-                    )}
-
-                    <button
-                      type="submit"
-                      disabled={formSubmitting}
-                      className="w-full px-4 py-2.5 text-sm font-semibold text-white bg-[#141413] dark:bg-[#F5F3EE] dark:text-[#141413] rounded-md hover:bg-[#292524] dark:hover:bg-[#E5E2DC] disabled:opacity-60 transition-colors"
-                    >
-                      {formSubmitting ? 'Transmitting to Desk…' : 'Submit to Editorial Desk'}
-                    </button>
-                  </form>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
+          </>
+        )}
       </main>
 
-      {/* Quiet Editorial Footer */}
+      {/* Quiet Stories-Focused Editorial Footer */}
       <footer className="border-t border-[#E5E2DC] dark:border-[#2C2A26] bg-[#F5F2EB] dark:bg-[#141413]">
         <div className="max-w-7xl mx-auto px-4 sm:px-8 py-10">
           <div className="grid grid-cols-1 md:grid-cols-12 gap-8 pb-8 border-b border-[#DFDBD2] dark:border-[#2C2A26]">
             <div className="md:col-span-5">
               <p className="font-serif text-xl font-bold text-[#141413] dark:text-[#F5F3EE] mb-2">
-                News Hub 24+ ({domainConfig?.config.primaryDomain ?? 'newshub24plus.com'}) — Official Website
+                News Hub 24+ ({domainConfig?.config.primaryDomain ?? 'newshub24plus.com'}) — Official Stories Edition
               </p>
-              <p className="text-xs sm:text-sm text-[#57534E] dark:text-[#A8A29E] leading-relaxed max-w-md mb-3">
-                Official standalone .com website of News Hub 24+ and its Base44 application, delivering verified breaking dispatches, unlimited-size video streaming, investigative journalism, and search-indexed wire syndication.
-              </p>
-              <p className="text-xs text-[#57534E] dark:text-[#A8A29E] mb-4">
-                Editorial Desk:{' '}
-                <a href="mailto:newshub24plus@gmail.com" className="text-[#141413] dark:text-[#F5F3EE] font-medium hover:underline">
-                  newshub24plus@gmail.com
-                </a>
+              <p className="text-xs sm:text-sm text-[#57534E] dark:text-[#A8A29E] leading-relaxed max-w-md mb-4">
+                Independent front-page breaking stories, world wire dispatches, and investigative dossiers. All non-story operational updates are housed separately in the Updates Folder.
               </p>
 
               {/* Breaking Wire Email Alerts Subscription */}
               <form onSubmit={handleAlertSubscribe} noValidate className="space-y-2 max-w-md">
                 <label htmlFor="breaking-alert-email" className="block text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]">
-                  Breaking Dispatch Wire Alerts
+                  Breaking Story Wire Alerts
                 </label>
                 <div className="flex flex-col sm:flex-row gap-2">
                   <input
@@ -3289,55 +2520,76 @@ export default function App() {
             </div>
 
             <div className="md:col-span-3">
-              <p className="text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] mb-3">Sections &amp; App</p>
+              <p className="text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] mb-3">Story Sections</p>
               <ul className="space-y-2 text-xs text-[#57534E] dark:text-[#A8A29E]">
-                <li><a href="#top-stories" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Top Stories</a></li>
-                <li><a href="#world-wire" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">World Wire &amp; Catalogs</a></li>
-                <li><a href="#video-hub" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Video Hub &amp; Revenue</a></li>
-                <li><a href="#analytics" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Performance Dashboard</a></li>
-                <li><a href="#monetization" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Monetization &amp; Payments</a></li>
-                <li><a href="#global-transfers" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Global Remittance, Airtime &amp; *789#</a></li>
-                <li><a href="#community" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Community, Reactions &amp; Cross-Publish</a></li>
-                <li><a href="#owner-withdrawals" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Owner Withdrawal Methods</a></li>
-                <li><a href="#security-defense" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Security &amp; App Virus Protection</a></li>
-                <li><a href="#official-domain" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Official .com Domain ({domainConfig?.config.primaryDomain ?? 'newshub24plus.com'})</a></li>
-                <li><a href="#investigations" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Investigations</a></li>
-                <li><a href="#mother-app" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Mother App &amp; Base44 Revenue</a></li>
                 <li>
-                  <a href={base44Link.base44AppUrl} target="_blank" rel="noopener noreferrer" className="font-medium text-[#141413] dark:text-[#F5F3EE] hover:underline">
-                    Open Base44 Mother App →
+                  <a
+                    href="#top-stories"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      openStoriesFrontPage('top-stories');
+                    }}
+                    className="hover:text-[#141413] dark:hover:text-[#F5F3EE]"
+                  >
+                    Top Stories
                   </a>
+                </li>
+                <li>
+                  <a
+                    href="#world-wire"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      openStoriesFrontPage('world-wire');
+                    }}
+                    className="hover:text-[#141413] dark:hover:text-[#F5F3EE]"
+                  >
+                    World Wire &amp; Story Catalogs
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href="#investigations"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      openStoriesFrontPage('investigations');
+                    }}
+                    className="hover:text-[#141413] dark:hover:text-[#F5F3EE]"
+                  >
+                    Investigative Dossiers
+                  </a>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => openUpdatesFolder()}
+                    className="font-semibold text-[#991B1B] dark:text-[#F87171] hover:underline"
+                  >
+                    Open Separate Updates Folder →
+                  </button>
                 </li>
               </ul>
             </div>
 
             <div className="md:col-span-4">
-              <p className="text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] mb-3">Distribution &amp; Search Indexing</p>
+              <p className="text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] mb-3">Story Feeds &amp; Wire Syndication</p>
               <ul className="space-y-2 text-xs text-[#57534E] dark:text-[#A8A29E]">
-                <li>
-                  <a
-                    href={apkInfo.downloadUrl}
-                    download={apkInfo.filename}
-                    onClick={handleApkDownloadClick}
-                    className="font-mono font-medium text-[#991B1B] dark:text-[#F87171] hover:underline"
-                  >
-                    Download {apkInfo.filename}
-                  </a>
-                </li>
-                <li><a href="/robots.txt" target="_blank" rel="noopener noreferrer" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">robots.txt (All Search Engines)</a></li>
-                <li><a href="/sitemap_index.xml" target="_blank" rel="noopener noreferrer" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Master Sitemap Index (/sitemap_index.xml)</a></li>
-                <li><a href="/news-sitemap.xml" target="_blank" rel="noopener noreferrer" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Google News Sitemap (/news-sitemap.xml)</a></li>
-                <li><a href="/video-sitemap.xml" target="_blank" rel="noopener noreferrer" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Google Video Sitemap (/video-sitemap.xml)</a></li>
-                <li><a href="/phoenix-feed.xml" target="_blank" rel="noopener noreferrer" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Phoenix Browser Feed (/phoenix-feed.xml)</a></li>
+                <li><a href="/rss.xml" target="_blank" rel="noopener noreferrer" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">RSS 2.0 Story Feed (/rss.xml)</a></li>
                 <li><a href="/atom.xml" target="_blank" rel="noopener noreferrer" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Google Discover Atom (/atom.xml)</a></li>
-                <li><a href="/rss.xml" target="_blank" rel="noopener noreferrer" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">RSS 2.0 Feed (/rss.xml)</a></li>
+                <li><a href="/news-sitemap.xml" target="_blank" rel="noopener noreferrer" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Google News Sitemap (/news-sitemap.xml)</a></li>
+                <li><a href="/feed.json" target="_blank" rel="noopener noreferrer" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">JSON Feed 1.1 (/feed.json)</a></li>
               </ul>
             </div>
           </div>
 
           <div className="pt-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-[#78716C] dark:text-[#A8A29E]">
-            <span>© 2026 News Hub 24+ ({domainConfig?.config.primaryDomain ?? 'newshub24plus.com'}) Official Standalone Website &amp; Media Agency. All rights reserved.</span>
-            <span className="font-mono">Package {apkInfo.packageId} · v{apkInfo.version}</span>
+            <span>© 2026 News Hub 24+ ({domainConfig?.config.primaryDomain ?? 'newshub24plus.com'}). All rights reserved.</span>
+            <button
+              type="button"
+              onClick={() => openUpdatesFolder()}
+              className="font-mono hover:text-[#141413] dark:hover:text-[#F5F3EE]"
+            >
+              Updates Folder ({frontPageDbInfo.count} indexed stories)
+            </button>
           </div>
         </div>
       </footer>
@@ -3353,6 +2605,7 @@ export default function App() {
         reactionTally={activeArticle ? communityState?.reactionsByArticle[activeArticle.id] : undefined}
         onReact={handleReactToArticle}
         onSyndicateAcrossPlatforms={handleSyndicateArticleAcrossPlatforms}
+        onEmailAlertSubscribed={refreshEmailAlertsOverview}
       />
 
       {/* Editorial Author Profile Side-View Drawer */}
@@ -3451,8 +2704,8 @@ export default function App() {
         onSaveSettings={handleSaveNotificationSettings}
       />
 
-      {/* Live Incoming Revenue Milestone / Withdrawal Toast Alert */}
-      {liveToastNotification && (
+      {/* Live Incoming Revenue Milestone / Withdrawal Toast Alert (Updates Folder only) */}
+      {activeView === 'updates' && liveToastNotification && (
         <div
           role="status"
           aria-live="polite"
@@ -3509,17 +2762,6 @@ export default function App() {
           </div>
         </div>
       )}
-
-      {/* Persistent Bottom-Right Confidential Tip Desk Launcher */}
-      <button
-        type="button"
-        onClick={() => setTipBotOpen(true)}
-        aria-label="Open Anonymous Confidential Tip Bot"
-        className="fixed bottom-5 right-5 z-40 inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-[#141413] dark:bg-[#991B1B] hover:bg-[#991B1B] dark:hover:bg-[#7F1D1D] border border-[#2C2A26] dark:border-[#DC2626] rounded-md shadow-xl transition-colors whitespace-nowrap"
-      >
-        <ShieldAlert className="w-4 h-4 text-[#FCA5A5] dark:text-white" />
-        <span>Confidential Tip Bot</span>
-      </button>
     </div>
   );
 }
