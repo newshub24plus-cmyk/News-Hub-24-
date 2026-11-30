@@ -17,7 +17,12 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { EDITORIAL_IMAGES } from '../data/clientAssets';
-import type { ImageKey, NewsArticle, VideoReelItem } from '../data/newsData';
+import {
+  classifyReelDurationBracket,
+  type ImageKey,
+  type NewsArticle,
+  type VideoReelItem
+} from '../data/newsData';
 import type { PayoutConfig } from './MonetizationSection';
 
 export type RevenueChannel = 'website' | 'android_apk' | 'base44_app';
@@ -37,6 +42,15 @@ export interface ReelPerformance extends VideoReelItem {
   watchSeconds: number;
   clicks: number;
   earnedUsd: number;
+  activeCommercial?: {
+    campaignId: string;
+    advertiserName: string;
+    headline: string;
+    adCopy: string;
+    ctaLabel: string;
+    targetUrl: string;
+    escrowRemainingUsd: number;
+  } | null;
 }
 
 export interface RevenueEventItem {
@@ -139,6 +153,7 @@ export function VideoReelsHubSection({
 }: VideoReelsHubSectionProps) {
   const reels = data?.reels ?? [];
   const [selectedReelId, setSelectedReelId] = useState<string>('reel-001');
+  const [durationFilter, setDurationFilter] = useState<'all' | 'beneath_1m' | 'above_1m_to_2m'>('all');
   const [activePlatform, setActivePlatform] = useState<RevenueChannel>('website');
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [isMuted, setIsMuted] = useState<boolean>(true);
@@ -155,10 +170,32 @@ export function VideoReelsHubSection({
   const imageCacheRef = useRef<Partial<Record<ImageKey, HTMLImageElement>>>({});
   const audioCtxRef = useRef<AudioContext | null>(null);
 
+  const filteredReels = useMemo(() => {
+    if (durationFilter === 'all') return reels;
+    return reels.filter(
+      (r) => (r.durationBracket ?? classifyReelDurationBracket(r.durationSec)) === durationFilter
+    );
+  }, [reels, durationFilter]);
+
+  const beneath1mCount = useMemo(
+    () =>
+      reels.filter((r) => (r.durationBracket ?? classifyReelDurationBracket(r.durationSec)) === 'beneath_1m')
+        .length,
+    [reels]
+  );
+
+  const above1mTo2mCount = useMemo(
+    () =>
+      reels.filter(
+        (r) => (r.durationBracket ?? classifyReelDurationBracket(r.durationSec)) === 'above_1m_to_2m'
+      ).length,
+    [reels]
+  );
+
   const activeReel = useMemo(() => {
     if (reels.length === 0) return null;
-    return reels.find((r) => r.id === selectedReelId) ?? reels[0];
-  }, [reels, selectedReelId]);
+    return reels.find((r) => r.id === selectedReelId) ?? filteredReels[0] ?? reels[0];
+  }, [reels, filteredReels, selectedReelId]);
 
   const linkedArticle = useMemo(() => {
     if (!activeReel) return undefined;
@@ -217,12 +254,13 @@ export function VideoReelsHubSection({
   useEffect(() => {
     if (!isPlaying || !activeReel || activeReel.videoUrl) return;
 
+    const maxDur = Math.min(120, Math.max(15, activeReel.durationSec));
     const interval = window.setInterval(() => {
       setElapsedSec((prev) => {
         const next = Number((prev + 0.25).toFixed(2));
-        if (next >= activeReel.durationSec) {
+        if (next >= maxDur) {
           setIsPlaying(false);
-          return activeReel.durationSec;
+          return maxDur;
         }
         return next;
       });
@@ -488,8 +526,9 @@ export function VideoReelsHubSection({
   const channels = data?.channels ?? [];
   const events = data?.recentEvents ?? [];
 
+  const activeDurationMax = Math.min(120, activeReel?.durationSec ?? 45);
   const progressPct = activeReel
-    ? Math.min(100, Math.round((elapsedSec / activeReel.durationSec) * 100))
+    ? Math.min(100, Math.round((elapsedSec / activeDurationMax) * 100))
     : 0;
 
   return (
@@ -681,7 +720,7 @@ export function VideoReelsHubSection({
                     <input
                       type="range"
                       min={0}
-                      max={activeReel?.durationSec ?? 24}
+                      max={activeDurationMax}
                       step={0.5}
                       value={elapsedSec}
                       aria-label="Seek video timeline"
@@ -695,7 +734,7 @@ export function VideoReelsHubSection({
                       className="w-full accent-[#991B1B] cursor-pointer"
                     />
                     <span className="font-mono text-xs text-[#57534E] dark:text-[#A8A29E] tabular-nums whitespace-nowrap shrink-0">
-                      {formatClock(elapsedSec)} / {formatClock(activeReel?.durationSec ?? 24)}
+                      {formatClock(elapsedSec)} / {formatClock(activeDurationMax)}
                     </span>
                   </div>
 
@@ -787,23 +826,53 @@ export function VideoReelsHubSection({
 
           {/* Right 5 Columns: Watchable Reel Queue */}
           <div className="lg:col-span-5 bg-white dark:bg-[#171715] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-lg overflow-hidden">
-            <div className="px-5 py-3.5 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] flex items-center justify-between gap-2">
-              <h3 className="font-serif text-base font-semibold text-[#141413] dark:text-[#F5F3EE]">
-                Monetized Video Reels Queue
-              </h3>
-              <button
-                type="button"
-                onClick={onOpenUploadModal}
-                className="inline-flex items-center gap-1 font-mono text-xs font-semibold text-[#991B1B] dark:text-[#F87171] hover:underline underline-offset-4 whitespace-nowrap"
-              >
-                <UploadCloud className="w-3.5 h-3.5" />
-                <span>+ Upload ({reels.length})</span>
-              </button>
+            <div className="px-5 py-3.5 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-serif text-base font-semibold text-[#141413] dark:text-[#F5F3EE]">
+                  Monetized Video Reels Queue (≤ 2m)
+                </h3>
+                <button
+                  type="button"
+                  onClick={onOpenUploadModal}
+                  className="inline-flex items-center gap-1 font-mono text-xs font-semibold text-[#991B1B] dark:text-[#F87171] hover:underline underline-offset-4 whitespace-nowrap"
+                >
+                  <UploadCloud className="w-3.5 h-3.5" />
+                  <span>+ Upload ({reels.length})</span>
+                </button>
+              </div>
+              <div role="tablist" aria-label="Filter reel duration bracket" className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                {(
+                  [
+                    { id: 'all', label: `All (${reels.length})` },
+                    { id: 'beneath_1m', label: `< 1m (${beneath1mCount})` },
+                    { id: 'above_1m_to_2m', label: `1m–2m (${above1mTo2mCount})` }
+                  ] as const
+                ).map((tab) => {
+                  const active = durationFilter === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setDurationFilter(tab.id)}
+                      className={`px-2.5 py-1 rounded-sm border transition-colors whitespace-nowrap ${
+                        active
+                          ? 'bg-[#141413] text-white dark:bg-[#F5F3EE] dark:text-[#141413] border-[#141413] dark:border-[#F5F3EE] font-semibold'
+                          : 'bg-white dark:bg-[#141413] text-[#57534E] dark:text-[#A8A29E] border-[#D6D1C7] dark:border-[#3A3732] hover:text-[#141413] dark:hover:text-[#F5F3EE]'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             <div className="divide-y divide-[#E5E2DC] dark:divide-[#2C2A26] max-h-[34rem] overflow-y-auto">
-              {reels.map((reel) => {
+              {filteredReels.map((reel) => {
                 const isSelected = activeReel?.id === reel.id;
+                const bracket = reel.durationBracket ?? classifyReelDurationBracket(reel.durationSec);
                 return (
                   <div
                     key={reel.id}
@@ -823,7 +892,10 @@ export function VideoReelsHubSection({
                           {reel.category}
                         </span>
                         <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">{formatClock(reel.durationSec)}</span>
+                        <span className="font-mono tabular-nums">{formatClock(Math.min(120, reel.durationSec))}</span>
+                        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded-sm bg-[#F5F2EB] dark:bg-[#242320] text-[#44403C] dark:text-[#D6D3CD] border border-[#E5E2DC] dark:border-[#3A3732]">
+                          {bracket === 'beneath_1m' ? '<1m' : '1m–2m'}
+                        </span>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">{reel.views.toLocaleString()} views</span>
                         {reel.fileSizeFormatted && (
@@ -840,6 +912,7 @@ export function VideoReelsHubSection({
                       </p>
                       <p className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E] mt-1 tabular-nums">
                         {reel.clicks.toLocaleString()} clicks · {Math.round(reel.watchSeconds / 60).toLocaleString()} watch min
+                        {reel.activeCommercial ? ` · Ad: ${reel.activeCommercial.advertiserName}` : ''}
                       </p>
                     </button>
 

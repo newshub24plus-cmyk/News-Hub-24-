@@ -493,6 +493,8 @@ export function OwnerWithdrawalSection({
   const [reversalFeedback, setReversalFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [dispatchingWithdrawalId, setDispatchingWithdrawalId] = useState<string | null>(null);
   const [dispatchFeedback, setDispatchFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [verifyingWithdrawalId, setVerifyingWithdrawalId] = useState<string | null>(null);
+  const [verifyFeedback, setVerifyFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const fetchVerifiableDatabase = useCallback(async () => {
     setLoadingVerifiableDb(true);
@@ -974,6 +976,41 @@ export function OwnerWithdrawalSection({
       });
     } finally {
       setDispatchingWithdrawalId(null);
+    }
+  };
+
+  const handleVerifyGatewayStatus = async (withdrawalId: string) => {
+    if (verifyingWithdrawalId) return;
+    setVerifyFeedback(null);
+    setVerifyingWithdrawalId(withdrawalId);
+    try {
+      const res = await fetch(`/api/owner/withdrawals/${encodeURIComponent(withdrawalId)}/verify-status`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      });
+      const payload = await res.json();
+      if (!res.ok) {
+        throw new Error(payload.error || 'Could not query external gateway transfer status.');
+      }
+      if (payload.ownerPayouts) {
+        const freshPayouts = payload.ownerPayouts as OwnerPayoutsResponse;
+        onUpdated({
+          ownerPayouts: freshPayouts,
+          availableUsd: freshPayouts.balances.availableUsd
+        });
+      }
+      void fetchVerifiableDatabase();
+      setVerifyFeedback({
+        type: payload.gatewayStatus === 'FAILED' || payload.gatewayStatus === 'REVERSED' ? 'error' : 'success',
+        text: payload.message as string
+      });
+    } catch (err: unknown) {
+      setVerifyFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to verify external gateway transfer status right now.'
+      });
+    } finally {
+      setVerifyingWithdrawalId(null);
     }
   };
 
@@ -2561,6 +2598,15 @@ export function OwnerWithdrawalSection({
                 </span>
               </div>
 
+              <div className="mx-5 mt-3 p-3 bg-[#FBF9F5] dark:bg-[#10100F] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md text-[11px] text-[#44403C] dark:text-[#D6D3CD] leading-relaxed">
+                <p className="font-semibold text-[#141413] dark:text-[#F5F3EE] mb-1">
+                  Why withdrawals can revoke back to your wallet &amp; how they stay locked:
+                </p>
+                <p>
+                  Withdrawals only return to Creator Wallet when (1) gateway credentials are not yet configured and a queued payout is cancelled, or (2) an asynchronous MoMo/bank provider rejects or reverses the transfer (wallet limit, invalid number, or low merchant float). Confirmed live transfers (<span className="font-mono font-semibold text-[#14532D] dark:text-[#4ADE80]">Live Sent · Disbursed</span>) are locked against accidental manual reversal.
+                </p>
+              </div>
+
               {reversalFeedback && (
                 <p
                   role="status"
@@ -2584,6 +2630,19 @@ export function OwnerWithdrawalSection({
                   }`}
                 >
                   {dispatchFeedback.text}
+                </p>
+              )}
+
+              {verifyFeedback && (
+                <p
+                  role="status"
+                  className={`mx-5 mt-3 text-xs font-medium px-3 py-2 rounded-md border ${
+                    verifyFeedback.type === 'success'
+                      ? 'text-[#14532D] dark:text-[#86EFAC] bg-[#F0FDF4] dark:bg-[#0E2416] border-[#BBF7D0] dark:border-[#166534]'
+                      : 'text-[#991B1B] dark:text-[#FCA5A5] bg-[#FEF2F2] dark:bg-[#2A1515] border-[#FECACA] dark:border-[#7F1D1D]'
+                  }`}
+                >
+                  {verifyFeedback.text}
                 </p>
               )}
 
@@ -2680,6 +2739,19 @@ export function OwnerWithdrawalSection({
                             </button>
                           )}
 
+                          {!isReversed && (
+                            <button
+                              type="button"
+                              disabled={verifyingWithdrawalId !== null}
+                              onClick={() => void handleVerifyGatewayStatus(wd.id)}
+                              title="Verify real-time disbursement status from MTN MoMo, Paystack, or Flutterwave"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-[#141413] dark:text-[#F5F3EE] bg-[#F5F2EB] dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm hover:border-[#141413] dark:hover:border-[#F5F3EE] disabled:opacity-50"
+                            >
+                              <RefreshCw className={`w-3 h-3 ${verifyingWithdrawalId === wd.id ? 'animate-spin' : ''}`} />
+                              <span>{verifyingWithdrawalId === wd.id ? 'Checking…' : 'Verify Gateway'}</span>
+                            </button>
+                          )}
+
                           <button
                             type="button"
                             onClick={() => downloadReceiptText(wd)}
@@ -2690,7 +2762,7 @@ export function OwnerWithdrawalSection({
                             <span>Receipt</span>
                           </button>
 
-                          {!isReversed && (
+                          {!isReversed && !(isExternalSettled && wd.status === 'Disbursed') && (
                             <button
                               type="button"
                               onClick={() => {

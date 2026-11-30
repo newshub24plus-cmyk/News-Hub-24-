@@ -37,6 +37,7 @@ import {
   capturePayPalOrder,
   createFlutterwavePayment,
   createPayPalOrder,
+  createPaystackCheckoutSession,
   createStripeCheckoutSession,
   executeFlutterwaveTransfer,
   executeGhanaPayTransfer,
@@ -56,7 +57,12 @@ import {
   saveSponsoredCampaigns,
   saveTrendingBoosts,
   verifyFlutterwaveTransaction,
+  verifyFlutterwaveTransferStatus,
   verifyFlutterwaveWebhookHash,
+  verifyMtnMomoDisbursementStatus,
+  verifyPaystackTransaction,
+  verifyPaystackTransferStatus,
+  verifyPaystackWebhookSignature,
   verifySolanaTransactionOnChain,
   verifyStripeWebhookSignature,
   writeJsonAtomic,
@@ -66,6 +72,17 @@ import {
   type SponsoredCampaign,
   type TrendingAdBoost
 } from './server/realMonetization.ts';
+import {
+  COMMERCIAL_PACKAGES,
+  loadCommercialSystemState,
+  meterCommercialReelDelivery,
+  pickActiveCommercialForReel,
+  saveCommercialSystemState,
+  validateSafeHttpUrl,
+  type CommercialOrderRecord,
+  type CommercialSystemState,
+  type CommercialTargetBracket
+} from './server/commercialSystem.ts';
 import {
   REMITTANCE_CORRIDORS,
   REMITTANCE_COUNTRIES,
@@ -190,9 +207,12 @@ import {
 import { calculateEstimatedReadTime } from './src/utils/readingTime.ts';
 import {
   ARTICLE_CATALOGS,
-  formatFileSizeUnlimited,
   NEWS_ARTICLES,
   VIDEO_REELS,
+  buildArticleReel,
+  clampReelDurationSec,
+  classifyReelDurationBracket,
+  formatFileSizeUnlimited,
   type NewsArticle,
   type VideoReelItem
 } from './src/data/newsData.ts';
@@ -210,6 +230,7 @@ const communityState: CommunityAndSyndicationState = loadCommunityAndSyndication
 const airtimeBundleState: AirtimeBundleLedgerState = loadAirtimeBundleLedgerState();
 const treasuryLedgerState: TreasuryLedgerState = loadTreasuryLedgerState();
 const creatorEarningsState: CreatorEarningsState = loadCreatorEarningsState();
+const commercialSystemState: CommercialSystemState = loadCommercialSystemState();
 
 function resolvePublicationMeta(rawId?: unknown, rawTitle?: unknown, rawType?: unknown): {
   id: string;
@@ -2852,7 +2873,43 @@ function saveUploadedVideos() {
 }
 
 function getAllReelsCatalog(): VideoReelItem[] {
-  return [...uploadedVideos, ...VIDEO_REELS];
+  const normalizedUploaded = uploadedVideos.map((v, idx) => {
+    const durationSec = clampReelDurationSec(v.durationSec, idx);
+    return {
+      ...v,
+      durationSec,
+      durationBracket: classifyReelDurationBracket(durationSec),
+      commercialSlot: {
+        preRollSec: 6,
+        midRollSec: durationSec >= 60 ? 8 : 0,
+        cpmUsd: durationSec >= 60 ? 18.5 : 14.0
+      }
+    };
+  });
+
+  const articleReels = getAllArticles().map((art, idx) => buildArticleReel(art, idx));
+  const seenIds = new Set<string>();
+  const combined: VideoReelItem[] = [];
+  for (const r of [...normalizedUploaded, ...articleReels]) {
+    if (!seenIds.has(r.id)) {
+      seenIds.add(r.id);
+      combined.push(r);
+    }
+  }
+  return combined;
+}
+
+function ensureReelStatEntry(reel: VideoReelItem) {
+  if (!revenueEngineState.reelStats[reel.id]) {
+    revenueEngineState.reelStats[reel.id] = {
+      id: reel.id,
+      views: reel.initialViews,
+      watchSeconds: reel.initialWatchSeconds,
+      clicks: reel.initialClicks,
+      earnedUsd: reel.initialEarnedUsd
+    };
+  }
+  return revenueEngineState.reelStats[reel.id];
 }
 
 function buildRevenueEnginePayload() {
@@ -2864,19 +2921,25 @@ function buildRevenueEnginePayload() {
   const totalCreatorNetUsd = Number(channelList.reduce((sum, c) => sum + c.creatorNetUsd, 0).toFixed(2));
 
   const reels = getAllReelsCatalog().map((reel) => {
-    const stat = revenueEngineState.reelStats[reel.id] ?? {
-      id: reel.id,
-      views: reel.initialViews,
-      watchSeconds: reel.initialWatchSeconds,
-      clicks: reel.initialClicks,
-      earnedUsd: reel.initialEarnedUsd
-    };
+    const stat = ensureReelStatEntry(reel);
+    const activeAd = pickActiveCommercialForReel(commercialSystemState, reel.durationSec, reel.category);
     return {
       ...reel,
+      durationBracket: reel.durationBracket ?? classifyReelDurationBracket(reel.durationSec),
       views: stat.views,
       watchSeconds: stat.watchSeconds,
       clicks: stat.clicks,
-      earnedUsd: Number(stat.earnedUsd.toFixed(2))
+      earnedUsd: Number(stat.earnedUsd.toFixed(2)),
+      activeCommercial: activeAd
+        ? {
+            campaignId: activeAd.id,
+            advertiserName: activeAd.advertiserName,
+            headline: activeAd.headline,
+            ctaLabel: activeAd.ctaLabel,
+            targetUrl: activeAd.targetUrl,
+            escrowRemainingUsd: activeAd.escrowRemainingUsd
+          }
+        : null
     };
   });
 
@@ -3327,12 +3390,116 @@ async function startServer() {
     res.json({ received: true, amountGhs: Number(amountGhs) || 0 });
   });
 
-  // Real Flutterwave v3 Webhook Listener (Pan-Africa verif-hash verified)
+  // Real Paystack Webhook Listener (HMAC-SHA512 verified — inbound charges + transfer.success / transfer.failed / transfer.reversed)
+  app.post(
+    '/api/webhooks/paystack',
+    express.raw({ type: 'application/json' }),
+    async (req: Request, res: Response) => {
+      const secretKey = (process.env.PAYSTACK_SECRET_KEY || process.env.GHANAPAY_SECRET_KEY)?.trim();
+      const sigHeader = req.headers['x-paystack-signature'];
+      if (!secretKey || typeof sigHeader !== 'string' || !Buffer.isBuffer(req.body)) {
+        res.status(401).json({ error: 'Paystack webhook signature verification failed.' });
+        return;
+      }
+      if (!verifyPaystackWebhookSignature(req.body, sigHeader, secretKey)) {
+        res.status(401).json({ error: 'Invalid Paystack HMAC signature.' });
+        return;
+      }
+
+      try {
+        const payload = JSON.parse(req.body.toString('utf8')) as {
+          event?: string;
+          data?: {
+            reference?: string;
+            transfer_code?: string;
+            status?: string;
+            amount?: number;
+            currency?: string;
+            reason?: string;
+            customer?: { email?: string };
+            metadata?: Record<string, unknown>;
+          };
+        };
+
+        const eventName = (payload.event || '').toLowerCase();
+        const ref = payload.data?.reference || payload.data?.transfer_code || '';
+
+        if ((eventName === 'transfer.failed' || eventName === 'transfer.reversed') && ref) {
+          await withPayoutLock(async () => {
+            const wd = ownerPayoutsState.withdrawals.find(
+              (w) => w.settlementReference === ref || w.id === ref
+            );
+            if (wd && wd.status !== 'Reversed') {
+              const reversalId = `NH24-GWREV-${Date.now().toString(36).toUpperCase().slice(-5)}`;
+              const reasonText =
+                payload.data?.reason ||
+                `Paystack webhook reported ${eventName} (${ref}).`;
+              wd.status = 'Reversed';
+              wd.externalGatewaySettled = false;
+              wd.reversedAt = new Date().toISOString();
+              wd.reversalId = reversalId;
+              wd.reversalReason = reasonText;
+
+              const restored = restoreCreatorWalletFromReversal(creatorWalletState, {
+                reversalId,
+                originalWithdrawalId: wd.id,
+                destinationLabel: wd.destinationLabel,
+                amountUsd: wd.amountUsd,
+                note: `Gateway transfer reversed (${eventName}): +$${wd.amountUsd.toFixed(2)} restored.`
+              });
+              monetizationState.pendingPayoutUsd = restored.balanceAfterUsd;
+              saveOwnerPayoutsState();
+              saveMonetizationState();
+              reconcileVerifiableDatabaseBalance(
+                verifiableDbState,
+                monetizationState.pendingPayoutUsd,
+                `Paystack webhook transfer reversal ${wd.id}`
+              );
+            }
+          });
+        } else if (eventName === 'transfer.success' && ref) {
+          await withPayoutLock(async () => {
+            const wd = ownerPayoutsState.withdrawals.find(
+              (w) => w.settlementReference === ref || w.id === ref
+            );
+            if (wd && wd.status !== 'Reversed') {
+              wd.status = 'Disbursed';
+              wd.externalGatewaySettled = true;
+              wd.settlementMode = 'live_configured';
+              wd.gatewayFallbackNote = undefined;
+              saveOwnerPayoutsState();
+            }
+          });
+        } else if (eventName === 'charge.success' && ref) {
+          const orderIdMeta =
+            typeof payload.data?.metadata?.commercialOrderId === 'string'
+              ? payload.data.metadata.commercialOrderId
+              : '';
+          const order = commercialSystemState.orders.find(
+            (o) => (orderIdMeta && o.id === orderIdMeta) || o.paymentReference === ref
+          );
+          if (order && order.status === 'Awaiting_Payment') {
+            await withPayoutLock(async () => {
+              activateCommercialOrderAfterRealPayment(order, ref);
+            });
+          }
+        }
+
+        res.json({ received: true });
+      } catch {
+        res.status(400).json({ error: 'Malformed Paystack webhook payload.' });
+      }
+    }
+  );
+
+  // Real Flutterwave v3 Webhook Listener (Pan-Africa verif-hash verified — charges + transfer completion/reversal)
   app.post(
     '/api/webhooks/flutterwave',
     express.raw({ type: 'application/json' }),
     async (req: Request, res: Response) => {
-      const configuredHash = process.env.FLUTTERWAVE_WEBHOOK_HASH?.trim();
+      const configuredHash = (
+        process.env.FLW_WEBHOOK_HASH || process.env.FLUTTERWAVE_WEBHOOK_HASH
+      )?.trim();
       const headerHash = req.headers['verif-hash'];
       if (!configuredHash || typeof headerHash !== 'string' || !verifyFlutterwaveWebhookHash(headerHash, configuredHash)) {
         res.status(401).json({ error: 'Invalid Flutterwave verif-hash signature.' });
@@ -3344,16 +3511,54 @@ async function startServer() {
           data?: {
             id?: number;
             tx_ref?: string;
+            reference?: string;
             amount?: number;
             currency?: string;
             status?: string;
+            complete_message?: string;
             payment_type?: string;
             customer?: { email?: string; name?: string };
             meta?: Record<string, string>;
           };
         };
-        const txRef = payload.data?.tx_ref || String(payload.data?.id || '');
-        if (
+        const txRef = payload.data?.tx_ref || payload.data?.reference || String(payload.data?.id || '');
+
+        if (payload.event === 'transfer.completed' && txRef) {
+          const flwStatus = (payload.data?.status || '').toUpperCase();
+          await withPayoutLock(async () => {
+            const wd = ownerPayoutsState.withdrawals.find(
+              (w) => w.settlementReference === txRef || w.id === txRef
+            );
+            if (wd && wd.status !== 'Reversed') {
+              if (flwStatus === 'FAILED') {
+                const reversalId = `NH24-FLWREV-${Date.now().toString(36).toUpperCase().slice(-5)}`;
+                wd.status = 'Reversed';
+                wd.externalGatewaySettled = false;
+                wd.reversedAt = new Date().toISOString();
+                wd.reversalId = reversalId;
+                wd.reversalReason =
+                  payload.data?.complete_message ||
+                  `Flutterwave webhook reported FAILED disbursement (${txRef}).`;
+                const restored = restoreCreatorWalletFromReversal(creatorWalletState, {
+                  reversalId,
+                  originalWithdrawalId: wd.id,
+                  destinationLabel: wd.destinationLabel,
+                  amountUsd: wd.amountUsd,
+                  note: `Flutterwave transfer failed: +$${wd.amountUsd.toFixed(2)} restored.`
+                });
+                monetizationState.pendingPayoutUsd = restored.balanceAfterUsd;
+                saveOwnerPayoutsState();
+                saveMonetizationState();
+              } else if (flwStatus === 'SUCCESSFUL') {
+                wd.status = 'Disbursed';
+                wd.externalGatewaySettled = true;
+                wd.settlementMode = 'live_configured';
+                wd.gatewayFallbackNote = undefined;
+                saveOwnerPayoutsState();
+              }
+            }
+          });
+        } else if (
           payload.event === 'charge.completed' &&
           payload.data?.status === 'successful' &&
           txRef &&
@@ -8823,7 +9028,7 @@ async function startServer() {
   app.post('/api/owner/withdrawals/:id/reverse', async (req: Request, res: Response) => {
     await withPayoutLock(async () => {
       const { id } = req.params;
-      const { reason } = req.body ?? {};
+      const { reason, gatewayConfirmedFailed } = req.body ?? {};
       const cleanReason =
         typeof reason === 'string' && reason.trim().length >= 3
           ? reason.trim().slice(0, 140)
@@ -8837,6 +9042,12 @@ async function startServer() {
       if (record.status === 'Reversed') {
         res.status(409).json({
           error: `Withdrawal ${record.id} has already been reversed (${record.reversalId ?? 'Recorded'}).`
+        });
+        return;
+      }
+      if (record.externalGatewaySettled && record.status === 'Disbursed' && gatewayConfirmedFailed !== true) {
+        res.status(409).json({
+          error: `Withdrawal ${record.id} was already transmitted and settled externally (${record.settlementReference ?? record.id}). External bank/MoMo payouts cannot be revoked unless the payment gateway confirms a transfer failure via Verify Gateway Status.`
         });
         return;
       }
@@ -9099,6 +9310,642 @@ async function startServer() {
         message: `Live disbursement executed for ${record.id} → ${record.destinationLabel} (${record.maskedAccount}) · Ref ${record.settlementReference}.`,
         ownerPayouts: await buildOwnerPayoutsPayload()
       });
+    });
+  });
+
+  // Verify gateway transfer status on MTN MoMo / Paystack / Flutterwave — auto-restores ONLY on gateway FAILED/REVERSED
+  async function handleVerifyWithdrawalGatewayStatus(req: Request, res: Response) {
+    await withPayoutLock(async () => {
+      const { id } = req.params;
+      const record = ownerPayoutsState.withdrawals.find((w) => w.id === id);
+      if (!record) {
+        res.status(404).json({ error: 'Withdrawal record not found.' });
+        return;
+      }
+      if (record.status === 'Reversed') {
+        res.json({
+          withdrawal: record,
+          gatewayStatus: 'REVERSED',
+          message: `Withdrawal ${record.id} was already reversed (${record.reversalReason || 'Reversed'}).`,
+          ownerPayouts: await buildOwnerPayoutsPayload()
+        });
+        return;
+      }
+
+      const method = ownerPayoutsState.methods.find((m) => m.id === record.methodId);
+      const ref = record.settlementReference || record.id;
+      const rail = method?.rail;
+      const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
+
+      if (!record.externalGatewaySettled) {
+        res.json({
+          withdrawal: record,
+          gatewayStatus: 'QUEUED_AWAITING_DISPATCH',
+          message: `Withdrawal ${record.id} is still queued locally because live external gateway keys were not active when created. Click Dispatch Live once secrets are configured, or Reverse to restore $${record.amountUsd.toFixed(2)} to your Creator Wallet.`,
+          ownerPayouts: await buildOwnerPayoutsPayload()
+        });
+        return;
+      }
+
+      let resolvedState: 'SUCCESSFUL' | 'PENDING' | 'FAILED' | 'REVERSED' | 'NOT_CONFIGURED' = 'PENDING';
+      let reasonDetail: string | undefined;
+
+      if ((rail === 'ghana_momo' || rail === 'mobile_money') && caps.mtnMomoConfigured && !ref.startsWith('NH24-GHPTR')) {
+        const check = await verifyMtnMomoDisbursementStatus(ref);
+        resolvedState = check.providerStatus;
+        reasonDetail = check.reason;
+      } else if (caps.ghanaPayConfigured && (rail === 'ghana_momo' || rail === 'ghanapay_transfer' || rail === 'mobile_money')) {
+        const check = await verifyPaystackTransferStatus(ref);
+        resolvedState =
+          check.status === 'success'
+            ? 'SUCCESSFUL'
+            : check.status === 'reversed'
+              ? 'REVERSED'
+              : check.status === 'failed'
+                ? 'FAILED'
+                : check.status === 'NOT_CONFIGURED'
+                  ? 'NOT_CONFIGURED'
+                  : 'PENDING';
+        reasonDetail = check.reason;
+      } else if (caps.flutterwaveConfigured) {
+        const check = await verifyFlutterwaveTransferStatus(ref);
+        resolvedState = check.status;
+        reasonDetail = check.reason;
+      } else {
+        resolvedState = record.status === 'Disbursed' ? 'SUCCESSFUL' : 'NOT_CONFIGURED';
+      }
+
+      if (resolvedState === 'FAILED' || resolvedState === 'REVERSED') {
+        const reversalId = `NH24-GWREV-${Date.now().toString(36).toUpperCase().slice(-5)}`;
+        const why = reasonDetail || `Payment gateway confirmed transfer ${resolvedState} (${ref}).`;
+        record.status = 'Reversed';
+        record.externalGatewaySettled = false;
+        record.reversedAt = new Date().toISOString();
+        record.reversalId = reversalId;
+        record.reversalReason = why;
+
+        const restored = restoreCreatorWalletFromReversal(creatorWalletState, {
+          reversalId,
+          originalWithdrawalId: record.id,
+          destinationLabel: record.destinationLabel,
+          amountUsd: record.amountUsd,
+          note: `Gateway ${resolvedState} (${ref}): +$${record.amountUsd.toFixed(2)} restored.`
+        });
+        monetizationState.pendingPayoutUsd = restored.balanceAfterUsd;
+        saveOwnerPayoutsState();
+        saveMonetizationState();
+        reconcileVerifiableDatabaseBalance(
+          verifiableDbState,
+          monetizationState.pendingPayoutUsd,
+          `Gateway transfer reversal ${record.id}`
+        );
+
+        res.json({
+          withdrawal: record,
+          gatewayStatus: resolvedState,
+          message: `Gateway reported ${resolvedState}: ${why}. $${record.amountUsd.toFixed(2)} safely restored to Creator Wallet.`,
+          ownerPayouts: await buildOwnerPayoutsPayload()
+        });
+        return;
+      }
+
+      if (resolvedState === 'SUCCESSFUL') {
+        record.status = 'Disbursed';
+        record.externalGatewaySettled = true;
+        record.gatewayFallbackNote = undefined;
+        saveOwnerPayoutsState();
+      }
+
+      res.json({
+        withdrawal: record,
+        gatewayStatus: resolvedState,
+        message:
+          resolvedState === 'SUCCESSFUL'
+            ? `Verified: ${record.id} is confirmed SUCCESSFUL at the external gateway (${ref}) and locked against accidental revocation.`
+            : reasonDetail || `Transfer ${record.id} is currently ${resolvedState} at the external gateway.`,
+        ownerPayouts: await buildOwnerPayoutsPayload()
+      });
+    });
+  }
+
+  app.get('/api/owner/withdrawals/:id/verify-status', handleVerifyWithdrawalGatewayStatus);
+  app.post('/api/owner/withdrawals/:id/verify-status', handleVerifyWithdrawalGatewayStatus);
+
+  // ==========================================
+  // PUBLIC COMMERCIAL ADVERTISING & REAL-WORLD BUSINESS MODEL ENGINE
+  // ==========================================
+  function activateCommercialOrderAfterRealPayment(order: CommercialOrderRecord, verifiedRef: string) {
+    if (order.status === 'Active' && order.verifiedRealFunds) {
+      return { alreadyActive: true, order };
+    }
+    order.status = 'Active';
+    order.verifiedRealFunds = true;
+    order.paymentReference = verifiedRef;
+    order.activatedAt = new Date().toISOString();
+
+    recordLiveInflowToTreasury(treasuryLedgerState, {
+      referenceId: verifiedRef,
+      grossUsd: order.grossAmountUsd,
+      processorFeeUsd: order.processorFeeUsd,
+      creatorNetUsd: order.creatorAllocationUsd,
+      rail: order.gatewayProvider,
+      externalVerified: true,
+      description: `Commercial Order ${order.id}: ${order.headline} (${order.advertiserName})`
+    });
+
+    if (order.upfrontCreatorUsd > 0) {
+      creditCreatorWalletFromConnectedAccount(creatorWalletState, {
+        sourceKey: 'commercial_ads',
+        sourceLabel: `Commercial Ads · ${order.advertiserName}`,
+        amountUsd: order.upfrontCreatorUsd,
+        referenceId: `${verifiedRef}:upfront`,
+        note: `${order.packageName} upfront creator share (${order.headline})`,
+        isDirectCheckout: true
+      });
+      monetizationState.pendingPayoutUsd = getCreatorWalletBalanceUsd(creatorWalletState);
+    }
+
+    sponsoredCampaigns.unshift({
+      id: order.id,
+      advertiserName: order.advertiserName,
+      headline: order.headline,
+      summary: order.adCopy,
+      targetUrl: order.targetUrl,
+      ctaLabel: order.ctaLabel,
+      amountUsd: order.grossAmountUsd,
+      settlementMode: 'live_gateway',
+      paymentReference: verifiedRef,
+      clicks: 0,
+      impressions: 1,
+      active: true,
+      createdAt: order.activatedAt
+    });
+    saveSponsoredCampaigns(sponsoredCampaigns);
+    saveCommercialSystemState(commercialSystemState);
+    saveMonetizationState();
+    saveTreasuryLedgerState(treasuryLedgerState);
+    reconcileVerifiableDatabaseBalance(
+      verifiableDbState,
+      monetizationState.pendingPayoutUsd,
+      `Verified commercial order ${order.id}`
+    );
+
+    return { alreadyActive: false, order };
+  }
+
+  app.get('/api/commercials/public', async (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const allReels = getAllReelsCatalog();
+    const beneath1mCount = allReels.filter((r) => r.durationSec < 60).length;
+    const above1mTo2mCount = allReels.filter((r) => r.durationSec >= 60 && r.durationSec <= 120).length;
+    const activeOrders = commercialSystemState.orders.filter((o) => o.status === 'Active' && o.verifiedRealFunds);
+    const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
+    const fxRates = await fetchAfricaFxRates();
+
+    res.json({
+      generatedAt: new Date().toISOString(),
+      businessModel: {
+        brandName: 'News Hub 24+ Commercial & Broadsheet Network',
+        domain: domainConfig.primaryDomain,
+        revenueSplit: {
+          creatorSharePercent: 70,
+          platformSharePercent: 30,
+          upfrontSettlementPercentOfCreatorShare: 50,
+          performanceEscrowPercentOfCreatorShare: 50
+        },
+        pillars: [
+          {
+            id: 'story_reels',
+            title: 'Story Reels Broadcast Advertising (<= 2m)',
+            shareLabel: '70% Creator / 30% Platform',
+            description:
+              'Every editorial story automatically carries a dedicated short (<1m) or deep-dive (1m–2m) video reel with non-intrusive 6s pre-roll and 8s mid-roll commercial breaks.'
+          },
+          {
+            id: 'broadsheet_email',
+            title: 'Direct Broadsheet & Follower Email Sponsorships',
+            shareLabel: 'Fixed Package + CPM/CPC Metering',
+            description:
+              'Verified sponsors appear on the public broadsheet portal and inside real-time new story email alerts sent to subscribed followers.'
+          },
+          {
+            id: 'subscriptions_mother_app',
+            title: 'Reader Patronage & Mother App Syndication',
+            shareLabel: 'Recurring + Cross-Platform Ledger',
+            description:
+              'Reader memberships, Android APK distribution, Base44 Mother App story inflows, and YouTube/TikTok/Meta creator pools consolidate into the Creator Wallet for live payout.'
+          }
+        ]
+      },
+      packages: COMMERCIAL_PACKAGES,
+      reelInventory: {
+        totalReels: allReels.length,
+        coveredArticlesCount: getAllArticles().length,
+        beneath1mCount,
+        above1mTo2mCount,
+        maxDurationSec: 120
+      },
+      activeCampaigns: activeOrders.map((o) => ({
+        id: o.id,
+        advertiserName: o.advertiserName,
+        headline: o.headline,
+        adCopy: o.adCopy,
+        ctaLabel: o.ctaLabel,
+        targetUrl: o.targetUrl,
+        targetBracket: o.targetBracket,
+        targetCategory: o.targetCategory,
+        packageName: o.packageName,
+        impressions: o.impressions,
+        preRollCompletions: o.preRollCompletions,
+        midRollCompletions: o.midRollCompletions,
+        clicks: o.clicks,
+        escrowTotalUsd: o.escrowTotalUsd,
+        escrowRemainingUsd: o.escrowRemainingUsd,
+        escrowReleasedUsd: o.escrowReleasedUsd,
+        createdAt: o.createdAt
+      })),
+      recentDeliveries: commercialSystemState.deliveryEvents.slice(0, 15),
+      fxRates: { GHS: fxRates.GHS, NGN: fxRates.NGN, KES: fxRates.KES, EUR: fxRates.EUR, GBP: fxRates.GBP },
+      withdrawalTransparency: {
+        mtnMomoConfigured: caps.mtnMomoConfigured,
+        paystackConfigured: caps.ghanaPayConfigured,
+        flutterwaveConfigured: caps.flutterwaveConfigured,
+        paypalConfigured: caps.paypalConfigured,
+        stripeConfigured: caps.stripeConfigured,
+        solanaConfigured: Boolean(caps.solanaTreasuryAddress),
+        defaultMomoMasked: caps.ghanaMomoMerchantMasked || '•••• 1975',
+        revocationCauses: [
+          'Live external payout gateways (MTN MoMo OpenAPI, Paystack Transfers, Flutterwave, PayPal Payouts) require active API secrets and funded merchant float; queued payouts without live credentials can be reversed back to your Creator Wallet.',
+          'Telecom/bank providers automatically reverse asynchronous transfers (transfer.failed / transfer.reversed) when a recipient wallet limit is exceeded, MSISDN mismatches, or merchant OTP approval is pending.',
+          'Externally settled Disbursed payouts verified by gateway status or webhook are now permanently locked against accidental manual revocation.'
+        ]
+      }
+    });
+  });
+
+  app.post('/api/commercials/orders', async (req: Request, res: Response) => {
+    const {
+      advertiserName,
+      advertiserEmail,
+      headline,
+      adCopy,
+      ctaLabel,
+      targetUrl,
+      targetBracket,
+      targetCategory,
+      packageId,
+      paymentMethod
+    } = req.body ?? {};
+
+    if (typeof advertiserName !== 'string' || advertiserName.trim().length < 2) {
+      res.status(400).json({ error: 'Enter your company or advertiser name (at least 2 characters).' });
+      return;
+    }
+    if (typeof advertiserEmail !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(advertiserEmail.trim())) {
+      res.status(400).json({ error: 'Enter a valid business email address for receipts and settlement.' });
+      return;
+    }
+    if (typeof headline !== 'string' || headline.trim().length < 4) {
+      res.status(400).json({ error: 'Enter a clear commercial headline (at least 4 characters).' });
+      return;
+    }
+    if (typeof adCopy !== 'string' || adCopy.trim().length < 10) {
+      res.status(400).json({ error: 'Enter your commercial script/description (at least 10 characters).' });
+      return;
+    }
+    const safeUrl = typeof targetUrl === 'string' ? validateSafeHttpUrl(targetUrl) : null;
+    if (!safeUrl) {
+      res.status(400).json({ error: 'Enter a valid landing page URL starting with https:// or http://.' });
+      return;
+    }
+
+    const pkg = COMMERCIAL_PACKAGES.find((p) => p.id === packageId) ?? COMMERCIAL_PACKAGES[0];
+    const cleanBracket: CommercialTargetBracket =
+      targetBracket === 'beneath_1m' || targetBracket === 'above_1m_to_2m' ? targetBracket : 'all';
+    const cleanMethod = typeof paymentMethod === 'string' ? paymentMethod.trim().toLowerCase() : 'paystack';
+
+    const feeMethodMap: Record<string, string> = {
+      stripe: 'card',
+      paystack: 'ghana-pay',
+      flutterwave: 'flutterwave-africa',
+      paypal: 'paypal',
+      solana: 'solana',
+      ghana_momo: 'ghana-momo'
+    };
+    const fxRates = await fetchAfricaFxRates();
+    const feeQuote = calculateTransactionFeeQuote({
+      methodId: feeMethodMap[cleanMethod] ?? 'ghana-pay',
+      amountUsd: pkg.priceUsd,
+      fxRates,
+      currencyLocal: cleanMethod === 'paystack' || cleanMethod === 'flutterwave' || cleanMethod === 'ghana_momo' ? 'GHS' : 'USD'
+    });
+
+    const netUsd = feeQuote.netAmountUsd;
+    const creatorAllocationUsd = Number((netUsd * 0.7).toFixed(2));
+    const upfrontCreatorUsd = Number((creatorAllocationUsd * 0.5).toFixed(2));
+    const escrowTotalUsd = Number(Math.max(0, creatorAllocationUsd - upfrontCreatorUsd).toFixed(2));
+    const platformMarginUsd = Number(Math.max(0, netUsd - creatorAllocationUsd).toFixed(2));
+
+    const orderId = `CM-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
+    const order: CommercialOrderRecord = {
+      id: orderId,
+      advertiserName: advertiserName.trim().slice(0, 80),
+      advertiserEmail: advertiserEmail.trim().slice(0, 120),
+      headline: headline.trim().slice(0, 120),
+      adCopy: adCopy.trim().slice(0, 320),
+      ctaLabel:
+        typeof ctaLabel === 'string' && ctaLabel.trim().length >= 2
+          ? ctaLabel.trim().slice(0, 40)
+          : 'Visit Sponsor',
+      targetUrl: safeUrl,
+      targetBracket: cleanBracket,
+      targetCategory:
+        typeof targetCategory === 'string' && targetCategory.trim() ? targetCategory.trim().slice(0, 40) : 'All',
+      packageId: pkg.id,
+      packageName: pkg.name,
+      grossAmountUsd: pkg.priceUsd,
+      processorFeeUsd: feeQuote.totalFeeUsd,
+      netAmountUsd: netUsd,
+      creatorAllocationUsd,
+      upfrontCreatorUsd,
+      escrowTotalUsd,
+      escrowRemainingUsd: escrowTotalUsd,
+      escrowReleasedUsd: 0,
+      platformMarginUsd,
+      paymentMethodId: feeMethodMap[cleanMethod] ?? 'ghana-pay',
+      gatewayProvider:
+        cleanMethod === 'stripe'
+          ? 'stripe'
+          : cleanMethod === 'flutterwave'
+            ? 'flutterwave'
+            : cleanMethod === 'paypal'
+              ? 'paypal'
+              : cleanMethod === 'solana'
+                ? 'solana'
+                : cleanMethod === 'ghana_momo'
+                  ? 'ghana_momo'
+                  : 'paystack',
+      paymentReference: orderId,
+      status: 'Awaiting_Payment',
+      verifiedRealFunds: false,
+      impressions: 0,
+      preRollCompletions: 0,
+      midRollCompletions: 0,
+      clicks: 0,
+      createdAt: new Date().toISOString()
+    };
+
+    const originUrl = resolveBaseUrl(req);
+
+    try {
+      if (cleanMethod === 'stripe') {
+        const session = await createStripeCheckoutSession({
+          planId: pkg.id,
+          planName: `Commercial Ad: ${pkg.name}`,
+          billingCycle: 'one-time',
+          amountUsd: pkg.priceUsd,
+          customerName: order.advertiserName,
+          customerEmail: order.advertiserEmail,
+          originUrl,
+          successPath: `/?gateway=stripe&commercial_order=${encodeURIComponent(order.id)}&session_id={CHECKOUT_SESSION_ID}#business-model`,
+          cancelPath: '/#business-model',
+          extraMeta: { commercialOrderId: order.id }
+        });
+        order.paymentReference = session.sessionId;
+        commercialSystemState.orders.unshift(order);
+        saveCommercialSystemState(commercialSystemState);
+        res.status(201).json({ requiresRedirect: true, checkoutUrl: session.checkoutUrl, order });
+        return;
+      }
+
+      if (cleanMethod === 'paystack') {
+        const ps = await createPaystackCheckoutSession({
+          email: order.advertiserEmail,
+          amountUsd: pkg.priceUsd,
+          currency: 'GHS',
+          fxRates,
+          callbackUrl: `${originUrl}/?gateway=paystack&commercial_order=${encodeURIComponent(order.id)}#business-model`,
+          reference: order.id,
+          metadata: { commercialOrderId: order.id, advertiserName: order.advertiserName }
+        });
+        order.paymentReference = ps.reference;
+        commercialSystemState.orders.unshift(order);
+        saveCommercialSystemState(commercialSystemState);
+        res.status(201).json({ requiresRedirect: true, checkoutUrl: ps.authorizationUrl, order });
+        return;
+      }
+
+      if (cleanMethod === 'flutterwave') {
+        const flw = await createFlutterwavePayment({
+          email: order.advertiserEmail,
+          name: order.advertiserName,
+          planId: pkg.id,
+          planName: `Commercial Ad: ${pkg.name}`,
+          billingCycle: 'one-time',
+          amountUsd: pkg.priceUsd,
+          currency: 'GHS',
+          fxRates,
+          redirectUrl: `${originUrl}/?gateway=flutterwave&commercial_order=${encodeURIComponent(order.id)}#business-model`,
+          extraMeta: { commercialOrderId: order.id }
+        });
+        order.paymentReference = flw.txRef;
+        commercialSystemState.orders.unshift(order);
+        saveCommercialSystemState(commercialSystemState);
+        res.status(201).json({ requiresRedirect: true, checkoutUrl: flw.paymentLink, order });
+        return;
+      }
+
+      if (cleanMethod === 'paypal') {
+        const pp = await createPayPalOrder({
+          planId: pkg.id,
+          planName: `Commercial Ad: ${pkg.name}`,
+          billingCycle: 'one-time',
+          amountUsd: pkg.priceUsd,
+          originUrl,
+          returnPath: `/?gateway=paypal&commercial_order=${encodeURIComponent(order.id)}#business-model`
+        });
+        order.paymentReference = pp.orderId;
+        commercialSystemState.orders.unshift(order);
+        saveCommercialSystemState(commercialSystemState);
+        res.status(201).json({ requiresRedirect: true, checkoutUrl: pp.approveUrl, order });
+        return;
+      }
+
+      if (cleanMethod === 'solana') {
+        const ownerSol = getActiveOwnerSolanaAddress();
+        if (!ownerSol) {
+          res.status(412).json({
+            error: 'Owner Solana treasury address is not set in Payout Methods yet. Choose another gateway or add your Solana address first.'
+          });
+          return;
+        }
+        const solRate = await fetchSolUsdRate();
+        const solReq = buildSolanaPayRequest({
+          recipientAddress: ownerSol,
+          amountUsd: pkg.priceUsd,
+          solUsdRate: solRate.usdPerSol,
+          planName: `Commercial: ${pkg.name}`,
+          memoRef: order.id
+        });
+        commercialSystemState.orders.unshift(order);
+        saveCommercialSystemState(commercialSystemState);
+        res.status(201).json({
+          requiresSolanaVerification: true,
+          solanaPay: solReq,
+          order
+        });
+        return;
+      }
+
+      res.status(412).json({
+        error:
+          'Direct commercial checkout requires an active live payment gateway (Stripe, Paystack/GhanaPay MoMo, Flutterwave, PayPal, or Solana Mainnet). Configure the desired gateway secrets in Settings → Secrets or pay on-chain with Solana.'
+      });
+    } catch (err: unknown) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to initialize live commercial payment gateway.'
+      });
+    }
+  });
+
+  app.post('/api/commercials/orders/verify', async (req: Request, res: Response) => {
+    const { orderId, provider, sessionId, reference, transactionId, paypalOrderId, solanaSignature } = req.body ?? {};
+    const order = commercialSystemState.orders.find((o) => o.id === orderId);
+    if (!order) {
+      res.status(404).json({ error: 'Commercial order not found.' });
+      return;
+    }
+
+    try {
+      const fxRates = await fetchAfricaFxRates();
+      const targetProvider = (typeof provider === 'string' ? provider : order.gatewayProvider).toLowerCase();
+
+      if (targetProvider === 'stripe') {
+        const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : order.paymentReference;
+        const verified = await retrieveStripeCheckoutSession(sid);
+        if (!verified.paid) {
+          res.status(402).json({ error: 'Stripe commercial payment is not settled yet.' });
+          return;
+        }
+        await withPayoutLock(async () => activateCommercialOrderAfterRealPayment(order, verified.paymentReference));
+      } else if (targetProvider === 'paystack') {
+        const ref = typeof reference === 'string' && reference.trim() ? reference.trim() : order.paymentReference;
+        const verified = await verifyPaystackTransaction(ref, fxRates);
+        if (!verified.paid) {
+          res.status(402).json({ error: 'Paystack transaction has not been completed yet.' });
+          return;
+        }
+        await withPayoutLock(async () => activateCommercialOrderAfterRealPayment(order, verified.reference));
+      } else if (targetProvider === 'flutterwave') {
+        const tid = transactionId ? String(transactionId) : order.paymentReference;
+        const verified = await verifyFlutterwaveTransaction(tid, fxRates);
+        if (!verified.paid) {
+          res.status(402).json({ error: 'Flutterwave payment was not marked successful.' });
+          return;
+        }
+        await withPayoutLock(async () => activateCommercialOrderAfterRealPayment(order, verified.txRef));
+      } else if (targetProvider === 'paypal') {
+        const pid = typeof paypalOrderId === 'string' && paypalOrderId.trim() ? paypalOrderId.trim() : order.paymentReference;
+        const captured = await capturePayPalOrder(pid);
+        await withPayoutLock(async () => activateCommercialOrderAfterRealPayment(order, captured.captureId));
+      } else if (targetProvider === 'solana') {
+        const ownerSol = getActiveOwnerSolanaAddress();
+        if (!ownerSol || typeof solanaSignature !== 'string' || !solanaSignature.trim()) {
+          res.status(400).json({ error: 'Provide the confirmed Solana Mainnet transaction signature.' });
+          return;
+        }
+        const solRate = await fetchSolUsdRate();
+        const caps = getGatewayCapabilities(ownerSol);
+        const onChain = await verifySolanaTransactionOnChain({
+          signature: solanaSignature.trim(),
+          expectedRecipient: ownerSol,
+          minUsdAmount: order.grossAmountUsd,
+          solUsdRate: solRate.usdPerSol,
+          rpcUrl: caps.solanaRpcUrl
+        });
+        await withPayoutLock(async () => activateCommercialOrderAfterRealPayment(order, onChain.signature));
+      } else {
+        res.status(400).json({ error: 'Unsupported gateway verification provider.' });
+        return;
+      }
+
+      res.json({
+        order,
+        ownerPayouts: await buildOwnerPayoutsPayload(),
+        message: `Commercial campaign "${order.headline}" is now LIVE across eligible Story Reels (<=2m)! $${order.upfrontCreatorUsd.toFixed(2)} credited upfront and $${order.escrowTotalUsd.toFixed(2)} placed in real reel delivery escrow.`
+      });
+    } catch (err: unknown) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Commercial payment verification failed.'
+      });
+    }
+  });
+
+  app.post('/api/reels/:id/monetize-commercial', async (req: Request, res: Response) => {
+    const { id } = req.params;
+    const { eventKind, campaignId, watchSecondsDelta } = req.body ?? {};
+    const reel = getAllReelsCatalog().find((r) => r.id === id);
+    if (!reel) {
+      res.status(404).json({ error: 'Story reel not found.' });
+      return;
+    }
+
+    const validKinds = ['impression', 'preroll_complete', 'midroll_complete', 'commercial_click'] as const;
+    const kind: (typeof validKinds)[number] = validKinds.includes(eventKind) ? eventKind : 'impression';
+
+    const metered = await withPayoutLock(async () => {
+      const result = meterCommercialReelDelivery(commercialSystemState, {
+        campaignId: typeof campaignId === 'string' ? campaignId : undefined,
+        reelId: reel.id,
+        reelDurationSec: reel.durationSec,
+        reelCategory: reel.category,
+        eventKind: kind
+      });
+
+      const stat = ensureReelStatEntry(reel);
+      if (kind === 'impression' || kind === 'preroll_complete') stat.views += 1;
+      if (kind === 'commercial_click') stat.clicks += 1;
+      const safeDelta =
+        typeof watchSecondsDelta === 'number' && Number.isFinite(watchSecondsDelta) && watchSecondsDelta > 0
+          ? Math.min(30, Math.round(watchSecondsDelta))
+          : kind === 'preroll_complete'
+            ? 6
+            : kind === 'midroll_complete'
+              ? 8
+              : 0;
+      stat.watchSeconds += safeDelta;
+
+      if (result.releasedCreatorUsd > 0 && result.campaign && result.deliveryEvent) {
+        stat.earnedUsd = Number((stat.earnedUsd + result.releasedCreatorUsd).toFixed(2));
+        creditCreatorWalletFromConnectedAccount(creatorWalletState, {
+          sourceKey: 'commercial_ads',
+          sourceLabel: `Reel Ad · ${result.campaign.advertiserName}`,
+          amountUsd: result.releasedCreatorUsd,
+          referenceId: result.deliveryEvent.id,
+          note: `${reel.category} Reel ${kind}: ${result.campaign.headline}`,
+          isDirectCheckout: true
+        });
+        monetizationState.pendingPayoutUsd = getCreatorWalletBalanceUsd(creatorWalletState);
+        saveMonetizationState();
+        reconcileVerifiableDatabaseBalance(
+          verifiableDbState,
+          monetizationState.pendingPayoutUsd,
+          `Reel commercial delivery ${result.deliveryEvent.id}`
+        );
+      }
+
+      saveRevenueEngineState();
+      return { result, stat };
+    });
+
+    res.status(201).json({
+      reelId: reel.id,
+      eventKind: kind,
+      releasedCreatorUsd: metered.result.releasedCreatorUsd,
+      isEscrowFunded: metered.result.isEscrowFunded,
+      campaignId: metered.result.campaign?.id ?? null,
+      reelStat: metered.stat,
+      walletBalanceUsd: getCreatorWalletBalanceUsd(creatorWalletState)
     });
   });
 
@@ -9840,10 +10687,9 @@ async function startServer() {
     const tmpPath = path.join(videoTmpDir, `${uploadId}.part`);
     fs.writeFileSync(tmpPath, Buffer.alloc(0));
 
-    const safeDuration =
-      typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec >= 3
-        ? Math.round(durationSec)
-        : 30;
+    const safeDuration = clampReelDurationSec(
+      typeof durationSec === 'number' ? durationSec : 45
+    );
 
     const session: VideoUploadSession = {
       uploadId,
@@ -9956,7 +10802,7 @@ async function startServer() {
 
     const durationOverride = Number(req.body?.durationSec);
     if (Number.isFinite(durationOverride) && durationOverride >= 3) {
-      session.durationSec = Math.round(durationOverride);
+      session.durationSec = clampReelDurationSec(durationOverride);
     }
 
     const extMatch = path.extname(session.fileName).toLowerCase();

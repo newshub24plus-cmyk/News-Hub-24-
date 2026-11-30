@@ -5,6 +5,7 @@ import {
   BookmarkCheck,
   Check,
   ExternalLink,
+  Film,
   FolderOpen,
   Menu,
   Moon,
@@ -20,6 +21,8 @@ import { AuthorProfileDrawer, type SelectedAuthorTarget } from './components/Aut
 import { BreakingNewsBanner } from './components/BreakingNewsBanner';
 import { EditorialImage } from './components/EditorialImage';
 import { FollowerAlertsSection } from './components/FollowerAlertsSection';
+import { PublicCommercialPortal, type PublicCommercialData } from './components/PublicCommercialPortal';
+import { ReelPlayerModal, type ActiveCommercialSlot } from './components/ReelPlayerModal';
 import { AiNewsroomModal } from './updates-folder/AiNewsroomModal';
 import { ApkInspectionModal } from './updates-folder/ApkInspectionModal';
 import type {
@@ -84,6 +87,8 @@ import {
   APK_RELEASE_HISTORY,
   ARTICLE_CATALOGS,
   NEWS_ARTICLES,
+  buildAllPostReels,
+  buildArticleReel,
   type NewsArticle,
   type NewsCategory,
   type VideoReelItem
@@ -250,6 +255,11 @@ export default function App() {
   const [rewardsData, setRewardsData] = useState<RewardsSummaryResponse | null>(null);
   const [creatorProfile, setCreatorProfile] = useState<CreatorProfileDashboardResponse | null>(null);
   const [creatorProfileLoading, setCreatorProfileLoading] = useState<boolean>(true);
+  const [commercialData, setCommercialData] = useState<PublicCommercialData | null>(null);
+  const [activeReelPlayer, setActiveReelPlayer] = useState<{
+    reel: VideoReelItem;
+    article?: NewsArticle;
+  } | null>(null);
   const [alertEmail, setAlertEmail] = useState<string>('');
   const [alertCatalog, setAlertCatalog] = useState<string>('All Dispatches');
   const [alertSubmitting, setAlertSubmitting] = useState<boolean>(false);
@@ -397,6 +407,17 @@ export default function App() {
       .catch(() => {
         setCreatorProfileLoading(false);
       });
+  }, []);
+
+  const refreshCommercialPublic = useCallback(async () => {
+    try {
+      const res = await fetch('/api/commercials/public');
+      if (!res.ok) return;
+      const data = (await res.json()) as PublicCommercialData;
+      setCommercialData(data);
+    } catch {
+      // Ignore non-fatal fetch error
+    }
   }, []);
 
   useEffect(() => {
@@ -872,6 +893,7 @@ export default function App() {
     refreshRewardsSummary();
     refreshEmailAlertsOverview();
     refreshCreatorProfile();
+    void refreshCommercialPublic();
     void refreshSearchVisibilityAudit();
     void refreshCommunityState();
     void refreshDeployStatus();
@@ -921,12 +943,49 @@ export default function App() {
       });
 
     const urlParams = new URLSearchParams(window.location.search);
+    const commercialOrderId = urlParams.get('commercial_order');
     const stripeSessionId = urlParams.get('stripe_session_id');
     const flwGateway = urlParams.get('gateway');
     const flwStatus = urlParams.get('status');
     const flwTxId = urlParams.get('transaction_id');
 
-    if (stripeSessionId) {
+    if (commercialOrderId && flwStatus !== 'cancelled') {
+      fetch('/api/commercials/orders/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          orderId: commercialOrderId,
+          provider: flwGateway || urlParams.get('provider') || undefined,
+          sessionId: urlParams.get('session_id') || undefined,
+          reference: urlParams.get('reference') || urlParams.get('trxref') || undefined,
+          transactionId: flwTxId || undefined,
+          paypalOrderId: urlParams.get('token') || undefined
+        })
+      })
+        .then(async (res) => {
+          const payload = (await res.json()) as { message?: string; error?: string };
+          if (!res.ok) {
+            throw new Error(payload.error || 'Commercial payment verification failed.');
+          }
+          return payload;
+        })
+        .then((payload) => {
+          void refreshCommercialPublic();
+          refreshOwnerPayouts();
+          refreshCreatorProfile();
+          if (payload.message) {
+            setPublishNotice(payload.message);
+            window.setTimeout(() => setPublishNotice(null), 7000);
+          }
+        })
+        .catch(() => {
+          // Non-fatal commercial redirect check
+        })
+        .finally(() => {
+          const cleanUrl = `${window.location.pathname}${window.location.hash}`;
+          window.history.replaceState({}, '', cleanUrl);
+        });
+    } else if (stripeSessionId) {
       fetch('/api/monetization/stripe/verify-session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -999,7 +1058,9 @@ export default function App() {
         });
     }
   }, [
+    refreshCommercialPublic,
     refreshCommunityState,
+    refreshCreatorProfile,
     refreshDeployStatus,
     refreshEmailAlertsOverview,
     refreshOwnerPayouts,
@@ -1532,6 +1593,61 @@ export default function App() {
     [articles]
   );
 
+  const allPostReels = useMemo(() => {
+    const serverReels = revenueEngine?.reels ?? [];
+    const byArticleId = new Map<string, VideoReelItem>();
+    for (const r of serverReels) {
+      if (r.linkedArticleId && !byArticleId.has(r.linkedArticleId)) {
+        byArticleId.set(r.linkedArticleId, r);
+      }
+    }
+    const merged: VideoReelItem[] = [...serverReels];
+    articles.forEach((article, idx) => {
+      if (!byArticleId.has(article.id)) {
+        const built = buildArticleReel(article, idx);
+        byArticleId.set(article.id, built);
+        merged.push(built);
+      }
+    });
+    return merged.length > 0 ? merged : buildAllPostReels(articles);
+  }, [revenueEngine?.reels, articles]);
+
+  const reelsByArticleId = useMemo(() => {
+    const map = new Map<string, VideoReelItem>();
+    for (const reel of allPostReels) {
+      if (reel.linkedArticleId && !map.has(reel.linkedArticleId)) {
+        map.set(reel.linkedArticleId, reel);
+      }
+    }
+    return map;
+  }, [allPostReels]);
+
+  const openReelPlayer = useCallback(
+    (reel: VideoReelItem, article?: NewsArticle) => {
+      setActiveArticle(null);
+      setActiveReelPlayer({ reel, article });
+    },
+    []
+  );
+
+  const activeReelCommercial = useMemo<ActiveCommercialSlot | null>(() => {
+    if (!activeReelPlayer) return null;
+    const embedded = (activeReelPlayer.reel as { activeCommercial?: ActiveCommercialSlot | null })
+      .activeCommercial;
+    if (embedded) return embedded;
+    const campaigns = commercialData?.activeCampaigns ?? [];
+    const bracket =
+      activeReelPlayer.reel.durationBracket ??
+      (activeReelPlayer.reel.durationSec < 60 ? 'beneath_1m' : 'above_1m_to_2m');
+    const matched = campaigns.find(
+      (c) =>
+        c.escrowRemainingUsd > 0 &&
+        (c.targetBracket === 'all' || c.targetBracket === bracket) &&
+        (c.targetCategory === 'All' || c.targetCategory === activeReelPlayer.reel.category)
+    );
+    return matched ?? null;
+  }, [activeReelPlayer, commercialData?.activeCampaigns]);
+
   const handleCopyChecksum = async () => {
     try {
       await navigator.clipboard.writeText(apkInfo.sha256);
@@ -1670,7 +1786,7 @@ export default function App() {
           {/* Zone 2: Single-line navigation links */}
           <nav
             aria-label="Primary Navigation"
-            className="hidden lg:flex items-center gap-5 text-sm font-medium text-[#44403C] dark:text-[#D6D3CD]"
+            className="hidden lg:flex items-center gap-4 text-sm font-medium text-[#44403C] dark:text-[#D6D3CD]"
           >
             <a
               href="#top-stories"
@@ -1693,6 +1809,26 @@ export default function App() {
               World Wire
             </a>
             <a
+              href="#story-reels"
+              onClick={(e) => {
+                e.preventDefault();
+                openStoriesFrontPage('story-reels');
+              }}
+              className="hover:text-[#991B1B] dark:hover:text-[#F87171] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            >
+              Reels
+            </a>
+            <a
+              href="#business-model"
+              onClick={(e) => {
+                e.preventDefault();
+                openStoriesFrontPage('business-model');
+              }}
+              className="hover:text-[#991B1B] dark:hover:text-[#F87171] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            >
+              Commercial &amp; Model
+            </a>
+            <a
               href="#investigations"
               onClick={(e) => {
                 e.preventDefault();
@@ -1710,14 +1846,14 @@ export default function App() {
               }}
               className="hover:text-[#991B1B] dark:hover:text-[#F87171] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
-              Email Alerts
+              Alerts
             </a>
             <button
               type="button"
               onClick={() => openUpdatesFolder('creator-profile')}
               className="hover:text-[#991B1B] dark:hover:text-[#F87171] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
-              Profile &amp; Wallet
+              Wallet
             </button>
             <button
               type="button"
@@ -1727,7 +1863,7 @@ export default function App() {
               }`}
             >
               <FolderOpen className="w-3.5 h-3.5" />
-              <span>Updates Folder</span>
+              <span>Updates</span>
             </button>
           </nav>
 
@@ -1804,6 +1940,26 @@ export default function App() {
               className="py-1.5"
             >
               World Wire
+            </a>
+            <a
+              href="#story-reels"
+              onClick={(e) => {
+                e.preventDefault();
+                openStoriesFrontPage('story-reels');
+              }}
+              className="py-1.5 text-[#991B1B] dark:text-[#F87171]"
+            >
+              Story Reels (&lt;1m &amp; 1m–2m)
+            </a>
+            <a
+              href="#business-model"
+              onClick={(e) => {
+                e.preventDefault();
+                openStoriesFrontPage('business-model');
+              }}
+              className="py-1.5"
+            >
+              Commercials &amp; Business Model
             </a>
             <a
               href="#investigations"
@@ -2086,6 +2242,22 @@ export default function App() {
                   </time>
                 </div>
                 <div className="flex flex-wrap items-center gap-2.5">
+                  {(() => {
+                    const leadReel = reelsByArticleId.get(leadArticle.id) ?? buildArticleReel(leadArticle, 0);
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => openReelPlayer(leadReel, leadArticle)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C] rounded-md transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Film className="w-3.5 h-3.5" />
+                        <span className="font-mono tabular-nums">
+                          Watch Reel ({Math.floor(leadReel.durationSec / 60)}:
+                          {String(Math.round(leadReel.durationSec) % 60).padStart(2, '0')})
+                        </span>
+                      </button>
+                    );
+                  })()}
                   <button
                     type="button"
                     onClick={() => toggleSaveArticle(leadArticle.id)}
@@ -2145,23 +2317,41 @@ export default function App() {
                       </p>
                       <div className="flex items-center justify-between gap-2 text-xs text-[#78716C] dark:text-[#A8A29E] font-mono tabular-nums">
                         <span>{story.displayDate} · {story.views.toLocaleString()} views</span>
-                        <button
-                          type="button"
-                          onClick={() => toggleSaveArticle(story.id)}
-                          aria-pressed={savedArticleIds.includes(story.id)}
-                          className={`inline-flex items-center gap-1 font-sans text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                            savedArticleIds.includes(story.id)
-                              ? 'text-[#991B1B] dark:text-[#F87171]'
-                              : 'text-[#44403C] dark:text-[#D6D3CD] hover:text-[#141413] dark:hover:text-[#F5F3EE]'
-                          }`}
-                        >
-                          {savedArticleIds.includes(story.id) ? (
-                            <BookmarkCheck className="w-3.5 h-3.5" />
-                          ) : (
-                            <Bookmark className="w-3.5 h-3.5" />
-                          )}
-                          <span>{savedArticleIds.includes(story.id) ? 'Saved' : 'Save for Later'}</span>
-                        </button>
+                        <div className="flex items-center gap-3">
+                          {(() => {
+                            const storyReel = reelsByArticleId.get(story.id) ?? buildArticleReel(story, 1);
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => openReelPlayer(storyReel, story)}
+                                className="inline-flex items-center gap-1 font-mono text-xs font-semibold text-[#991B1B] dark:text-[#F87171] hover:underline whitespace-nowrap shrink-0"
+                              >
+                                <Film className="w-3 h-3" />
+                                <span>
+                                  Reel {Math.floor(storyReel.durationSec / 60)}:
+                                  {String(Math.round(storyReel.durationSec) % 60).padStart(2, '0')}
+                                </span>
+                              </button>
+                            );
+                          })()}
+                          <button
+                            type="button"
+                            onClick={() => toggleSaveArticle(story.id)}
+                            aria-pressed={savedArticleIds.includes(story.id)}
+                            className={`inline-flex items-center gap-1 font-sans text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              savedArticleIds.includes(story.id)
+                                ? 'text-[#991B1B] dark:text-[#F87171]'
+                                : 'text-[#44403C] dark:text-[#D6D3CD] hover:text-[#141413] dark:hover:text-[#F5F3EE]'
+                            }`}
+                          >
+                            {savedArticleIds.includes(story.id) ? (
+                              <BookmarkCheck className="w-3.5 h-3.5" />
+                            ) : (
+                              <Bookmark className="w-3.5 h-3.5" />
+                            )}
+                            <span>{savedArticleIds.includes(story.id) ? 'Saved' : 'Save'}</span>
+                          </button>
+                        </div>
                       </div>
                     </article>
                   ))}
@@ -2320,7 +2510,24 @@ export default function App() {
                         </button>
                         {article.isUserPublished ? ' · Reader Edition' : ''}
                       </span>
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        {(() => {
+                          const cardReel = reelsByArticleId.get(article.id) ?? buildArticleReel(article, 0);
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => openReelPlayer(cardReel, article)}
+                              title="Play <= 2m Story Reel"
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold rounded-md border text-[#991B1B] dark:text-[#F87171] bg-[#FEF2F2] dark:bg-[#2A1515] border-[#FECACA] dark:border-[#7F1D1D] hover:bg-[#FEE2E2] dark:hover:bg-[#3A1B1B] transition-colors whitespace-nowrap shrink-0 font-mono tabular-nums"
+                            >
+                              <Film className="w-3 h-3" />
+                              <span>
+                                {Math.floor(cardReel.durationSec / 60)}:
+                                {String(Math.round(cardReel.durationSec) % 60).padStart(2, '0')}
+                              </span>
+                            </button>
+                          );
+                        })()}
                         <button
                           type="button"
                           onClick={() => void handleReactToArticle(article.id, 'support')}
@@ -2345,7 +2552,7 @@ export default function App() {
                           ) : (
                             <Bookmark className="w-3.5 h-3.5" />
                           )}
-                          <span>{savedArticleIds.includes(article.id) ? 'Saved' : 'Save for Later'}</span>
+                          <span>{savedArticleIds.includes(article.id) ? 'Saved' : 'Save'}</span>
                         </button>
                         <button
                           type="button"
@@ -2433,13 +2640,31 @@ export default function App() {
                       </h3>
                       <p className="text-sm text-[#44403C] dark:text-[#D6D3CD] leading-relaxed">{item.deck}</p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => openArticle(item)}
-                      className="self-start sm:self-center px-4 py-2 text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#1C1B19] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:border-[#141413] dark:hover:border-[#F5F3EE] transition-colors whitespace-nowrap shrink-0"
-                    >
-                      Open Dossier
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2 self-start sm:self-center shrink-0">
+                      {(() => {
+                        const dossierReel = reelsByArticleId.get(item.id) ?? buildArticleReel(item, idx);
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => openReelPlayer(dossierReel, item)}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C] rounded-md transition-colors whitespace-nowrap shrink-0"
+                          >
+                            <Film className="w-3.5 h-3.5" />
+                            <span className="font-mono tabular-nums">
+                              Reel ({Math.floor(dossierReel.durationSec / 60)}:
+                              {String(Math.round(dossierReel.durationSec) % 60).padStart(2, '0')})
+                            </span>
+                          </button>
+                        );
+                      })()}
+                      <button
+                        type="button"
+                        onClick={() => openArticle(item)}
+                        className="px-4 py-2 text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#1C1B19] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:border-[#141413] dark:hover:border-[#F5F3EE] transition-colors whitespace-nowrap shrink-0"
+                      >
+                        Open Dossier
+                      </button>
+                    </div>
                   </article>
                 ))}
               </div>
@@ -2452,6 +2677,15 @@ export default function App() {
           alertStatus={emailAlertsOverview}
           onSubscribed={() => refreshEmailAlertsOverview()}
           defaultCatalog={selectedCategory}
+        />
+
+        {/* SECTION 5: STORY REELS (BENEATH & ABOVE 1M UP TO 2M) + PUBLIC COMMERCIAL & BUSINESS MODEL */}
+        <PublicCommercialPortal
+          data={commercialData}
+          reels={allPostReels}
+          articles={articles}
+          onPlayReel={openReelPlayer}
+          onRefreshCommercials={refreshCommercialPublic}
         />
           </>
         )}
@@ -2606,6 +2840,39 @@ export default function App() {
         onReact={handleReactToArticle}
         onSyndicateAcrossPlatforms={handleSyndicateArticleAcrossPlatforms}
         onEmailAlertSubscribed={refreshEmailAlertsOverview}
+        articleReel={
+          activeArticle
+            ? reelsByArticleId.get(activeArticle.id) ?? buildArticleReel(activeArticle, 0)
+            : undefined
+        }
+        onWatchReel={openReelPlayer}
+      />
+
+      {/* Story Reel Player Modal (Beneath & Above 1m up to 2m Max + Pre-Roll/Mid-Roll Commercials) */}
+      <ReelPlayerModal
+        reel={activeReelPlayer?.reel ?? null}
+        article={activeReelPlayer?.article}
+        activeCommercial={activeReelCommercial}
+        onClose={() => setActiveReelPlayer(null)}
+        onReadArticle={(art) => {
+          setActiveReelPlayer(null);
+          openArticle(art);
+        }}
+        onBookCommercial={() => {
+          setActiveReelPlayer(null);
+          openStoriesFrontPage('business-model');
+        }}
+        onCommercialMetered={() => {
+          void refreshCommercialPublic();
+          refreshOwnerPayouts();
+          refreshCreatorProfile();
+          fetch('/api/revenue-engine')
+            .then((r) => (r.ok ? r.json() : null))
+            .then((d: RevenueEngineResponse | null) => {
+              if (d) setRevenueEngine(d);
+            })
+            .catch(() => {});
+        }}
       />
 
       {/* Editorial Author Profile Side-View Drawer */}

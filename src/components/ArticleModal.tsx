@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Copy,
   ExternalLink,
+  Film,
   Globe,
   HelpCircle,
   Lightbulb,
@@ -21,7 +22,7 @@ import {
   X
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import type { NewsArticle } from '../data/newsData';
+import type { NewsArticle, VideoReelItem } from '../data/newsData';
 import { calculateEstimatedReadTime } from '../utils/readingTime';
 import { EditorialImage } from './EditorialImage';
 
@@ -52,6 +53,8 @@ interface ArticleModalProps {
   onReact?: (articleId: string, reactionType: ModalReactionKind) => Promise<void> | void;
   onSyndicateAcrossPlatforms?: (article: NewsArticle) => Promise<void> | void;
   onEmailAlertSubscribed?: () => void;
+  articleReel?: VideoReelItem;
+  onWatchReel?: (reel: VideoReelItem, article: NewsArticle) => void;
 }
 
 export function ArticleModal({
@@ -64,7 +67,9 @@ export function ArticleModal({
   reactionTally,
   onReact,
   onSyndicateAcrossPlatforms,
-  onEmailAlertSubscribed
+  onEmailAlertSubscribed,
+  articleReel,
+  onWatchReel
 }: ArticleModalProps) {
   const [copied, setCopied] = useState(false);
   const [syndicating, setSyndicating] = useState(false);
@@ -429,7 +434,19 @@ export function ArticleModal({
               {displayProgress}% read
             </span>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {articleReel && onWatchReel && (
+              <button
+                type="button"
+                onClick={() => onWatchReel(articleReel, article)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#141413] hover:bg-[#292524] dark:bg-[#F5F3EE] dark:text-[#141413] dark:hover:bg-[#E5E2DC] rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#991B1B]"
+              >
+                <Film className="w-3.5 h-3.5" />
+                <span className="font-mono tabular-nums">
+                  Watch Reel ({Math.floor(articleReel.durationSec / 60)}:{String(Math.round(articleReel.durationSec) % 60).padStart(2, '0')})
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={handleToggleListen}

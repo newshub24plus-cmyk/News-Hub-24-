@@ -511,6 +511,8 @@ export function formatFileSizeUnlimited(bytes: number): string {
   return idx <= 1 ? `${Math.round(value)} ${units[idx]}` : `${value.toFixed(2)} ${units[idx]}`;
 }
 
+export type ReelDurationBracket = 'beneath_1m' | 'above_1m_to_2m';
+
 export interface VideoReelItem {
   id: string;
   title: string;
@@ -518,6 +520,12 @@ export interface VideoReelItem {
   creator: string;
   bureau: string;
   durationSec: number;
+  durationBracket?: ReelDurationBracket;
+  commercialSlot?: {
+    preRollSec: number;
+    midRollSec: number;
+    cpmUsd: number;
+  };
   imageKey: ImageKey;
   caption: string;
   sponsorCtaLabel: string;
@@ -534,110 +542,98 @@ export interface VideoReelItem {
   isUserUploaded?: boolean;
 }
 
-export const VIDEO_REELS: VideoReelItem[] = [
-  {
-    id: 'reel-001',
-    title: 'Geneva Summit Broadcast: Inside the 38-Nation Digital Trade Vote',
-    category: 'World',
-    creator: 'Elena Rostova · Video Desk',
-    bureau: 'Geneva Bureau',
-    durationSec: 24,
-    imageKey: 'hero_lead_summit',
-    caption: 'Live plenary floor highlights and tariff-free news wire ratification.',
-    sponsorCtaLabel: 'Sponsor: Open Wire Cloud Infrastructure',
-    sponsorUrlLabel: 'openwire.newshub24plus.com',
-    linkedArticleId: 'nh24-001',
-    initialViews: 0,
-    initialWatchSeconds: 0,
-    initialClicks: 0,
-    initialEarnedUsd: 0
-  },
-  {
-    id: 'reel-002',
-    title: 'Movie Snippets Reel: 70mm Harbor Lighting & Autumn Premiere Cuts',
-    category: 'Movie Snippets',
-    creator: 'Camille Laurent · Cinema Unit',
-    bureau: 'Paris Cinema Desk',
-    durationSec: 22,
-    imageKey: 'apk_mobile_showcase',
-    caption: 'Practical miniature rigging and tungsten streetlamp cinematography breakdowns.',
-    sponsorCtaLabel: 'Sponsor: Meridian 70mm Repertory Pass',
-    sponsorUrlLabel: 'cinema.newshub24plus.com',
-    linkedArticleId: 'nh24-013',
-    initialViews: 0,
-    initialWatchSeconds: 0,
-    initialClicks: 0,
-    initialEarnedUsd: 0
-  },
-  {
-    id: 'reel-003',
-    title: 'Sports Highlight: Continental Invitational Sprint Cadence Telemetry',
-    category: 'Sports',
-    creator: 'Devon Mercer · Track & Field',
-    bureau: 'Kingston & London',
-    durationSec: 20,
-    imageKey: 'feature_global_trade',
-    caption: 'Floodlit home-straight finish and real-time stride-frequency overlays.',
-    sponsorCtaLabel: 'Sponsor: Velocity Track Timing Systems',
-    sponsorUrlLabel: 'sports.newshub24plus.com',
-    linkedArticleId: 'nh24-010',
-    initialViews: 0,
-    initialWatchSeconds: 0,
-    initialClicks: 0,
-    initialEarnedUsd: 0
-  },
-  {
-    id: 'reel-004',
-    title: 'Black History Special: Restoring 1930s Harlem Broadcast Lacquer Discs',
-    category: 'Black History',
-    creator: 'Dr. Julian Brooks · Archives',
-    bureau: 'New York Archive Desk',
-    durationSec: 28,
-    imageKey: 'feature_quantum_lab',
-    caption: 'Optical non-contact audio recovery of civic town halls and big-band sessions.',
-    sponsorCtaLabel: 'Sponsor: Public Heritage Audio Grant',
-    sponsorUrlLabel: 'archives.newshub24plus.com',
-    linkedArticleId: 'nh24-012',
-    initialViews: 0,
-    initialWatchSeconds: 0,
-    initialClicks: 0,
-    initialEarnedUsd: 0
-  },
-  {
-    id: 'reel-005',
-    title: 'Commercials & Ads Showcase: Clean-Frame 15s Brand Storytelling Spot',
-    category: 'Commercials & Ads',
-    creator: 'Rachel Sterling · Brand Studio',
-    bureau: 'Chicago & London',
-    durationSec: 18,
-    imageKey: 'feature_energy_grid',
-    caption: 'Transparent sponsored segment demonstrating zero-pop-up broadcast recall.',
-    sponsorCtaLabel: 'Book Sponsored Commercial Spot ($0.45/Click)',
-    sponsorUrlLabel: 'ads.newshub24plus.com',
-    linkedArticleId: 'nh24-015',
-    initialViews: 0,
-    initialWatchSeconds: 0,
-    initialClicks: 0,
-    initialEarnedUsd: 0
-  },
-  {
-    id: 'reel-006',
-    title: 'Entertainment & Soundstage Tour: Independent Venues 2027 Slate',
-    category: 'Entertainment',
-    creator: 'Zuri Adeyemi · Culture Desk',
-    bureau: 'Lagos & London',
-    durationSec: 25,
-    imageKey: 'hero_lead_summit',
-    caption: 'Forty-eight live halls launch capped face-value fan ticketing worldwide.',
-    sponsorCtaLabel: 'Sponsor: Fair-Value Stage Pass',
-    sponsorUrlLabel: 'stage.newshub24plus.com',
-    linkedArticleId: 'nh24-011',
-    initialViews: 0,
-    initialWatchSeconds: 0,
-    initialClicks: 0,
-    initialEarnedUsd: 0
+export function classifyReelDurationBracket(durationSec: number): ReelDurationBracket {
+  return durationSec < 60 ? 'beneath_1m' : 'above_1m_to_2m';
+}
+
+export function clampReelDurationSec(rawSec: number, indexHint = 0): number {
+  if (!Number.isFinite(rawSec) || rawSec <= 0) {
+    return indexHint % 2 === 0 ? 48 : 92;
   }
+  return Math.max(15, Math.min(120, Math.round(rawSec)));
+}
+
+const IMAGE_KEYS_CYCLE: ImageKey[] = [
+  'hero_lead_summit',
+  'feature_global_trade',
+  'feature_energy_grid',
+  'feature_quantum_lab',
+  'apk_mobile_showcase'
 ];
+
+// Alternating beneath-1-min (38s–58s) and above-1-min-up-to-2-min (68s–118s) durations so every post has a crisp broadcast reel <= 2 minutes
+const STORY_REEL_DURATIONS = [48, 94, 54, 112, 42, 86, 56, 78, 46, 104, 52, 116, 44, 68, 38];
+
+export const VIDEO_REELS: VideoReelItem[] = NEWS_ARTICLES.map((article, idx) => {
+  const durationSec = clampReelDurationSec(STORY_REEL_DURATIONS[idx % STORY_REEL_DURATIONS.length], idx);
+  const bracket = classifyReelDurationBracket(durationSec);
+  const imageKey = article.imageKey ?? IMAGE_KEYS_CYCLE[idx % IMAGE_KEYS_CYCLE.length];
+  return {
+    id: `reel-${String(idx + 1).padStart(3, '0')}`,
+    title: `${article.category} Reel: ${article.title}`,
+    category: article.category,
+    creator: `${article.author} · Video Desk`,
+    bureau: article.bureau,
+    durationSec,
+    durationBracket: bracket,
+    commercialSlot: {
+      preRollSec: 6,
+      midRollSec: bracket === 'above_1m_to_2m' ? 8 : 0,
+      cpmUsd: bracket === 'above_1m_to_2m' ? 18.5 : 14.0
+    },
+    imageKey,
+    caption: article.deck,
+    sponsorCtaLabel: `Sponsor ${article.category} Commercial ($${bracket === 'above_1m_to_2m' ? '18.50' : '14.00'} CPM)`,
+    sponsorUrlLabel: 'ads.newshub24plus.com',
+    linkedArticleId: article.id,
+    initialViews: 0,
+    initialWatchSeconds: 0,
+    initialClicks: 0,
+    initialEarnedUsd: 0
+  };
+});
+
+export function buildArticleReel(article: NewsArticle, indexHint = 0): VideoReelItem {
+  const staticMatch = VIDEO_REELS.find((r) => r.linkedArticleId === article.id);
+  if (staticMatch) return staticMatch;
+
+  const wordCount = article.paragraphs.join(' ').trim().split(/\s+/).filter(Boolean).length;
+  const derivedDuration =
+    wordCount > 110
+      ? Math.min(118, Math.max(66, Math.round(wordCount * 0.45)))
+      : Math.min(58, Math.max(36, Math.round(wordCount * 0.42)));
+  const durationSec = clampReelDurationSec(derivedDuration, indexHint);
+  const bracket = classifyReelDurationBracket(durationSec);
+  const imageKey = article.imageKey ?? IMAGE_KEYS_CYCLE[indexHint % IMAGE_KEYS_CYCLE.length];
+
+  return {
+    id: `reel-${article.id}`,
+    title: `${article.category} Reel: ${article.title}`,
+    category: article.category,
+    creator: `${article.author} · Video Desk`,
+    bureau: article.bureau,
+    durationSec,
+    durationBracket: bracket,
+    commercialSlot: {
+      preRollSec: 6,
+      midRollSec: bracket === 'above_1m_to_2m' ? 8 : 0,
+      cpmUsd: bracket === 'above_1m_to_2m' ? 18.5 : 14.0
+    },
+    imageKey,
+    caption: article.deck,
+    sponsorCtaLabel: `Sponsor ${article.category} Commercial ($${bracket === 'above_1m_to_2m' ? '18.50' : '14.00'} CPM)`,
+    sponsorUrlLabel: 'ads.newshub24plus.com',
+    linkedArticleId: article.id,
+    initialViews: 0,
+    initialWatchSeconds: 0,
+    initialClicks: 0,
+    initialEarnedUsd: 0
+  };
+}
+
+export function buildAllPostReels(articlesList: NewsArticle[] = NEWS_ARTICLES): VideoReelItem[] {
+  return articlesList.map((article, idx) => buildArticleReel(article, idx));
+}
 
 export interface AuthorProfile {
   name: string;
