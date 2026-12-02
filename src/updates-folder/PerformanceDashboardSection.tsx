@@ -1,7 +1,9 @@
 import { ArrowUpRight, BarChart3, Download } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { NewsArticle } from '../data/newsData';
+import type { CreatorProfileDashboardResponse } from './CreatorProfileDashboardSection';
 import { D3RevenueWatchTrendChart } from './D3RevenueWatchTrendChart';
+import { RechartsRevenueAudienceSection } from './RechartsRevenueAudienceSection';
 
 export type AnalyticsTimeframe = 'day' | 'week' | 'month' | 'annual';
 
@@ -54,6 +56,7 @@ interface PerformanceDashboardSectionProps {
   articles: NewsArticle[];
   onSelectArticle: (article: NewsArticle) => void;
   trendsRefreshKey?: number;
+  creatorProfile?: CreatorProfileDashboardResponse | null;
 }
 
 const TIMEFRAME_LABELS: Record<AnalyticsTimeframe, { title: string; subtitle: string; tab: string }> = {
@@ -68,7 +71,8 @@ export function PerformanceDashboardSection({
   loading,
   articles,
   onSelectArticle,
-  trendsRefreshKey = 0
+  trendsRefreshKey = 0,
+  creatorProfile = null
 }: PerformanceDashboardSectionProps) {
   const [timeframe, setTimeframe] = useState<AnalyticsTimeframe>('week');
   const [selectedBarIdx, setSelectedBarIdx] = useState<number | null>(null);
@@ -242,7 +246,7 @@ export function PerformanceDashboardSection({
               Content Performance Dashboard
             </h2>
             <p className="text-sm sm:text-base text-[#44403C] dark:text-[#D6D3CD] leading-relaxed">
-              Verified reader views tracked across daily, weekly, monthly, and annual horizons across every News Hub 24+.com catalog and Base44 dispatch.
+              Verified reader views tracked across daily, weekly, monthly, and annual horizons across every News Hub 24+ (newshub24plus.com) catalog, reel channel, and standalone web edition.
             </p>
           </div>
 
@@ -436,6 +440,12 @@ export function PerformanceDashboardSection({
             </div>
           )}
         </div>
+
+        {/* Recharts 30-Day Revenue Growth Trends alongside Audience Reached */}
+        <RechartsRevenueAudienceSection
+          creatorProfile={creatorProfile}
+          externalRefreshKey={trendsRefreshKey}
+        />
 
         {/* D3.js 30-Day Daily Verified Revenue USD vs. Watch Time Trends */}
         <D3RevenueWatchTrendChart externalRefreshKey={trendsRefreshKey} />

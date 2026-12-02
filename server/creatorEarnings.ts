@@ -2,13 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { writeJsonAtomic } from './realMonetization.ts';
 
-export type CreatorPlatformModel = 'youtube' | 'tiktok';
+export type CreatorPlatformModel = 'youtube' | 'tiktok' | 'facebook';
 
 export type CreatorSupportProductType =
   | 'youtube_super_thanks'
   | 'youtube_membership'
   | 'tiktok_live_gift'
-  | 'tiktok_series_unlock';
+  | 'tiktok_series_unlock'
+  | 'facebook_stars'
+  | 'facebook_reels_bonus';
 
 export interface CreatorEarningsTransaction {
   id: string;
@@ -35,6 +37,7 @@ export interface CreatorEarningsClaimRecord {
   id: string;
   youtubeUsd: number;
   tiktokUsd: number;
+  facebookUsd?: number;
   totalClaimedUsd: number;
   equivalentSol: number;
   claimedAt: string;
@@ -69,6 +72,16 @@ export interface CreatorEarningsState {
     liveGiftsDiamondsUsd: number;
     seriesPaywallNetUsd: number;
     sparkAdBoostNetUsd: number;
+    claimedUsd: number;
+  };
+  facebook: {
+    followers: number;
+    reelsViews: number;
+    watchSeconds: number;
+    starsReceived: number;
+    seriesSalesCount: number;
+    starsNetUsd: number;
+    inStreamBonusNetUsd: number;
     claimedUsd: number;
   };
   transactions: CreatorEarningsTransaction[];
@@ -117,6 +130,16 @@ export function loadCreatorEarningsState(): CreatorEarningsState {
       sparkAdBoostNetUsd: 0,
       claimedUsd: 0
     },
+    facebook: {
+      followers: 0,
+      reelsViews: 0,
+      watchSeconds: 0,
+      starsReceived: 0,
+      seriesSalesCount: 0,
+      starsNetUsd: 0,
+      inStreamBonusNetUsd: 0,
+      claimedUsd: 0
+    },
     transactions: [],
     claims: []
   };
@@ -128,6 +151,7 @@ export function loadCreatorEarningsState(): CreatorEarningsState {
         return {
           youtube: { ...defaults.youtube, ...parsed.youtube },
           tiktok: { ...defaults.tiktok, ...parsed.tiktok },
+          facebook: { ...defaults.facebook, ...(parsed.facebook ?? {}) },
           transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
           claims: Array.isArray(parsed.claims) ? parsed.claims : []
         };
@@ -198,7 +222,7 @@ export function computeYouTubeRpmMetrics(state: CreatorEarningsState): {
 export function recordCreatorVideoEngagement(
   state: CreatorEarningsState,
   params: {
-    format: 'youtube_long' | 'youtube_shorts' | 'tiktok_60s_plus';
+    format: 'youtube_long' | 'youtube_shorts' | 'tiktok_60s_plus' | 'facebook_reels';
     viewsDelta: number;
     watchSecondsDelta: number;
     completed?: boolean;
@@ -207,11 +231,13 @@ export function recordCreatorVideoEngagement(
 ): {
   youtubeEarnedUsd: number;
   tiktokEarnedUsd: number;
+  facebookEarnedUsd: number;
 } {
   const safeViews = Math.max(0, Math.min(10000, Math.round(params.viewsDelta)));
   const safeSeconds = Math.max(0, Math.min(36000, Math.round(params.watchSecondsDelta)));
   let youtubeEarnedUsd = 0;
   let tiktokEarnedUsd = 0;
+  let facebookEarnedUsd = 0;
 
   if (params.format === 'youtube_long') {
     state.youtube.longFormViews += safeViews;
@@ -239,6 +265,13 @@ export function recordCreatorVideoEngagement(
     const shortsUsd = (safeViews / 1000) * 0.11 + (safeSeconds / 3600) * 0.35;
     state.youtube.shortsPoolNetUsd = Number((state.youtube.shortsPoolNetUsd + shortsUsd).toFixed(4));
     youtubeEarnedUsd = Number(shortsUsd.toFixed(4));
+  } else if (params.format === 'facebook_reels') {
+    state.facebook.reelsViews += safeViews;
+    state.facebook.watchSeconds += safeSeconds;
+    // Facebook In-Stream & Reels Monetization: $0.65 per 1k qualified views + $1.10/hr watch yield
+    const fbUsd = (safeViews / 1000) * 0.65 + (safeSeconds / 3600) * 1.1;
+    state.facebook.inStreamBonusNetUsd = Number((state.facebook.inStreamBonusNetUsd + fbUsd).toFixed(4));
+    facebookEarnedUsd = Number(fbUsd.toFixed(4));
   } else {
     state.tiktok.qualifiedViews60sPlus += safeViews;
     state.tiktok.totalWatchSeconds60sPlus += safeSeconds;
@@ -252,7 +285,7 @@ export function recordCreatorVideoEngagement(
     tiktokEarnedUsd = Number(rewardUsd.toFixed(4));
   }
 
-  return { youtubeEarnedUsd, tiktokEarnedUsd };
+  return { youtubeEarnedUsd, tiktokEarnedUsd, facebookEarnedUsd };
 }
 
 export function recordCreatorSupportInEarnings(
@@ -276,18 +309,22 @@ export function recordCreatorSupportInEarnings(
   const grossCents = Math.max(1, toCents(params.grossUsd));
   const feeCents = Math.min(grossCents - 1, Math.max(0, toCents(params.processorFeeUsd)));
   const netBasisCents = grossCents - feeCents;
-  // Creator share: 70% for YouTube Super Thanks / Memberships / TikTok Series & Diamonds
+  // Creator share: 70% for YouTube, TikTok & Facebook Stars/Reels support
   const creatorNetCents = Math.round(netBasisCents * 0.7);
   const creatorNetUsd = fromCents(creatorNetCents);
 
   const isTikTok =
     params.productType === 'tiktok_live_gift' || params.productType === 'tiktok_series_unlock';
-  const platform: CreatorPlatformModel = isTikTok ? 'tiktok' : 'youtube';
+  const isFacebook =
+    params.productType === 'facebook_stars' || params.productType === 'facebook_reels_bonus';
+  const platform: CreatorPlatformModel = isFacebook ? 'facebook' : isTikTok ? 'tiktok' : 'youtube';
 
-  // TikTok Coin / Diamond valuation: 100 Coins ≈ $1.29 gross -> creator receives Diamonds ($0.005 each)
-  const coinsOrStarsCount = isTikTok
-    ? Math.max(10, Math.round((fromCents(grossCents) / 1.29) * 100))
-    : Math.round(fromCents(grossCents) * 100);
+  // TikTok Coin / Facebook Stars valuation: 100 Facebook Stars = $1.00 creator payout base; TikTok Coins ≈ 100 / $1.29
+  const coinsOrStarsCount = isFacebook
+    ? Math.max(50, Math.round(creatorNetUsd * 100))
+    : isTikTok
+      ? Math.max(10, Math.round((fromCents(grossCents) / 1.29) * 100))
+      : Math.round(fromCents(grossCents) * 100);
   const diamondsCredited =
     params.productType === 'tiktok_live_gift' ? Math.round(creatorNetUsd / 0.005) : 0;
 
@@ -304,6 +341,12 @@ export function recordCreatorSupportInEarnings(
   } else if (params.productType === 'tiktok_series_unlock') {
     state.tiktok.seriesSalesCount += 1;
     state.tiktok.seriesPaywallNetUsd = Number((state.tiktok.seriesPaywallNetUsd + creatorNetUsd).toFixed(2));
+  } else if (params.productType === 'facebook_stars') {
+    state.facebook.starsReceived += coinsOrStarsCount;
+    state.facebook.starsNetUsd = Number((state.facebook.starsNetUsd + creatorNetUsd).toFixed(2));
+  } else if (params.productType === 'facebook_reels_bonus') {
+    state.facebook.seriesSalesCount += 1;
+    state.facebook.inStreamBonusNetUsd = Number((state.facebook.inStreamBonusNetUsd + creatorNetUsd).toFixed(2));
   }
 
   const record: CreatorEarningsTransaction = {
@@ -337,8 +380,10 @@ export function recordCreatorSupportInEarnings(
 export function getUnclaimedCreatorEarnings(state: CreatorEarningsState): {
   youtubeTotalEarnedUsd: number;
   tiktokTotalEarnedUsd: number;
+  facebookTotalEarnedUsd: number;
   youtubeClaimableUsd: number;
   tiktokClaimableUsd: number;
+  facebookClaimableUsd: number;
   totalClaimableUsd: number;
 } {
   const youtubeTotalEarnedUsd = Number(
@@ -358,16 +403,24 @@ export function getUnclaimedCreatorEarnings(state: CreatorEarningsState): {
       state.tiktok.sparkAdBoostNetUsd
     ).toFixed(2)
   );
+  const facebookTotalEarnedUsd = Number(
+    (state.facebook.starsNetUsd + state.facebook.inStreamBonusNetUsd).toFixed(2)
+  );
 
   const youtubeClaimableUsd = Number(Math.max(0, youtubeTotalEarnedUsd - state.youtube.claimedUsd).toFixed(2));
   const tiktokClaimableUsd = Number(Math.max(0, tiktokTotalEarnedUsd - state.tiktok.claimedUsd).toFixed(2));
-  const totalClaimableUsd = Number((youtubeClaimableUsd + tiktokClaimableUsd).toFixed(2));
+  const facebookClaimableUsd = Number(Math.max(0, facebookTotalEarnedUsd - state.facebook.claimedUsd).toFixed(2));
+  const totalClaimableUsd = Number(
+    (youtubeClaimableUsd + tiktokClaimableUsd + facebookClaimableUsd).toFixed(2)
+  );
 
   return {
     youtubeTotalEarnedUsd,
     tiktokTotalEarnedUsd,
+    facebookTotalEarnedUsd,
     youtubeClaimableUsd,
     tiktokClaimableUsd,
+    facebookClaimableUsd,
     totalClaimableUsd
   };
 }
@@ -378,20 +431,22 @@ export function claimCreatorEarningsToTreasury(
 ): CreatorEarningsClaimRecord {
   const unclaimed = getUnclaimedCreatorEarnings(state);
   if (unclaimed.totalClaimableUsd < 0.01) {
-    throw new Error('No unclaimed YouTube or TikTok earnings available yet. Record watch time, views, or fan support first.');
+    throw new Error('No unclaimed YouTube, TikTok, or Facebook creator earnings available yet. Record watch time, views, or fan support first.');
   }
 
   state.youtube.claimedUsd = Number((state.youtube.claimedUsd + unclaimed.youtubeClaimableUsd).toFixed(2));
   state.tiktok.claimedUsd = Number((state.tiktok.claimedUsd + unclaimed.tiktokClaimableUsd).toFixed(2));
+  state.facebook.claimedUsd = Number((state.facebook.claimedUsd + unclaimed.facebookClaimableUsd).toFixed(2));
 
   const claimRecord: CreatorEarningsClaimRecord = {
     id: `CE-CLM-${Date.now().toString(36).toUpperCase().slice(-5)}`,
     youtubeUsd: unclaimed.youtubeClaimableUsd,
     tiktokUsd: unclaimed.tiktokClaimableUsd,
+    facebookUsd: unclaimed.facebookClaimableUsd,
     totalClaimedUsd: unclaimed.totalClaimableUsd,
     equivalentSol: Number((unclaimed.totalClaimableUsd / Math.max(1, solUsdRate)).toFixed(4)),
     claimedAt: new Date().toISOString(),
-    note: `Swept YouTube Partner ($${unclaimed.youtubeClaimableUsd.toFixed(2)}) & TikTok Creator Rewards/Diamonds ($${unclaimed.tiktokClaimableUsd.toFixed(2)}) into Live Treasury.`
+    note: `Swept YouTube ($${unclaimed.youtubeClaimableUsd.toFixed(2)}), TikTok ($${unclaimed.tiktokClaimableUsd.toFixed(2)}) & Facebook ($${unclaimed.facebookClaimableUsd.toFixed(2)}) Creator Earnings into Creator Wallet.`
   };
 
   state.claims.unshift(claimRecord);
@@ -458,8 +513,20 @@ export function buildCreatorEarningsOverviewPayload(
       totalEarnedUsd: unclaimed.tiktokTotalEarnedUsd,
       claimableUsd: unclaimed.tiktokClaimableUsd
     },
+    facebook: {
+      ...state.facebook,
+      watchHours: Number((state.facebook.watchSeconds / 3600).toFixed(2)),
+      reelsRpmUsd:
+        state.facebook.reelsViews > 0
+          ? Number(((state.facebook.inStreamBonusNetUsd / state.facebook.reelsViews) * 1000).toFixed(2))
+          : 0.65,
+      totalEarnedUsd: unclaimed.facebookTotalEarnedUsd,
+      claimableUsd: unclaimed.facebookClaimableUsd
+    },
     combined: {
-      totalLifetimeCreatorUsd: Number((unclaimed.youtubeTotalEarnedUsd + unclaimed.tiktokTotalEarnedUsd).toFixed(2)),
+      totalLifetimeCreatorUsd: Number(
+        (unclaimed.youtubeTotalEarnedUsd + unclaimed.tiktokTotalEarnedUsd + unclaimed.facebookTotalEarnedUsd).toFixed(2)
+      ),
       totalClaimableUsd: unclaimed.totalClaimableUsd,
       totalClaimableSol: Number((unclaimed.totalClaimableUsd / Math.max(1, extras.solUsdRate)).toFixed(4)),
       verifiedRealExternalUsd: extras.verifiedRealUsd,

@@ -37,6 +37,9 @@
    - **Terminal State Locking**: Only verified admins may update `status` from non-reversed to `'Reversed'` (`affectedKeys().hasOnly(['status', 'updatedAt'])`); deletions are permanently denied (`allow delete: if false;`).
 13. **Creator Profile Snapshots (`creator_profile_snapshots/{profileId}`)**:
    - Strictly admin/owner-isolated (`existing().ownerUid == request.auth.uid || isAdmin()`); `allow create` and `allow update` require `isAdmin()`, bounded follower/view/audience/wallet numbers, `createdAt == request.time` on creation, `updatedAt == request.time` on write, immutable `id`/`ownerUid`/`createdAt`, and `allow delete: if false`.
+14. **System Annual Updates (`system_annual_updates/{releaseId}`)**:
+   - Non-PII public system release manifest (`allow get: if isValidId(releaseId); allow list: if true;`).
+   - Creation strictly restricted to verified admins (`isAdmin()`), validating `isValidSystemAnnualUpdate(incoming())` (valid `sha256Digest`, bounded `tasksCompleted` 1..12, `releaseYear` 2024..2100, `createdAt == request.time`). Updates and deletions are permanently denied (`allow update: if false; allow delete: if false;`).
 
 ---
 

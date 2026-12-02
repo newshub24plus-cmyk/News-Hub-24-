@@ -689,6 +689,38 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidSystemAnnualUpdate(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'osVersion', 'buildNumber', 'releaseYear',
+          'codename', 'aiEngineModel', 'triggerSource', 'sha256Digest',
+          'swCacheVersion', 'tasksCompleted', 'summaryNote', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'osVersion', 'buildNumber', 'releaseYear',
+          'codename', 'aiEngineModel', 'triggerSource', 'sha256Digest',
+          'swCacheVersion', 'tasksCompleted', 'summaryNote', 'createdAt'
+        ])
+        && isValidId(data.id) && data.id.size() >= 4
+        && isValidId(data.ownerUid)
+        && data.osVersion is string && data.osVersion.size() >= 3 && data.osVersion.size() <= 48
+        && data.buildNumber is string && data.buildNumber.size() >= 3 && data.buildNumber.size() <= 32
+        && data.releaseYear is number && data.releaseYear >= 2024 && data.releaseYear <= 2100
+        && data.codename is string && data.codename.size() >= 2 && data.codename.size() <= 80
+        && data.aiEngineModel is string && data.aiEngineModel.size() >= 4 && data.aiEngineModel.size() <= 64
+        && (
+          data.triggerSource == 'scheduled_annual_cron' ||
+          data.triggerSource == 'manual_ota_install' ||
+          data.triggerSource == 'rapid_security_response' ||
+          data.triggerSource == 'boot_year_rollover'
+        )
+        && isValidSha256Hex(data.sha256Digest)
+        && data.swCacheVersion is string && data.swCacheVersion.size() >= 4 && data.swCacheVersion.size() <= 64
+        && data.tasksCompleted is list && data.tasksCompleted.size() >= 1 && data.tasksCompleted.size() <= 12
+        && data.tasksCompleted[0] is string && data.tasksCompleted[0].size() >= 2 && data.tasksCompleted[0].size() <= 100
+        && data.summaryNote is string && data.summaryNote.size() >= 4 && data.summaryNote.size() <= 400
+        && data.createdAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection: /admins/{userId}
     // -------------------------------------------------------------------------
@@ -1257,6 +1289,23 @@ service cloud.firestore {
           'totalTransferredFromConnectedUsd', 'totalExternalWithdrawnUsd',
           'readyForExternalPayment', 'preferredDestinationLabel', 'updatedAt'
         ]);
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /system_annual_updates/{releaseId}
+    // Non-PII immutable annual OS & Hydrogen AI 4 release manifest ledger.
+    // -------------------------------------------------------------------------
+    match /system_annual_updates/{releaseId} {
+      allow get: if isValidId(releaseId);
+      allow list: if true;
+      allow create: if isAdmin()
+        && isValidId(releaseId)
+        && isValidSystemAnnualUpdate(incoming())
+        && incoming().id == releaseId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
       allow delete: if false;
     }
   }

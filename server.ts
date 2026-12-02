@@ -168,6 +168,7 @@ import {
 import {
   buildCreatorEarningsOverviewPayload,
   claimCreatorEarningsToTreasury,
+  getUnclaimedCreatorEarnings,
   loadCreatorEarningsState,
   recordCreatorSupportInEarnings,
   recordCreatorVideoEngagement,
@@ -217,6 +218,19 @@ import {
   type VideoReelItem
 } from './src/data/newsData.ts';
 
+import {
+  checkForSystemUpdates,
+  computeNextAnnualScheduleIso,
+  executeSystemAutoUpdate,
+  isAnnualRolloverDue,
+  loadAutoUpdateState,
+  runHydrogenAi4SystemAudit,
+  saveAutoUpdateState,
+  type AutoUpdateChannel,
+  type AutoUpdateState,
+  type AutoUpdateTriggerSource
+} from './server/autoUpdateSystem.ts';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
@@ -231,6 +245,7 @@ const airtimeBundleState: AirtimeBundleLedgerState = loadAirtimeBundleLedgerStat
 const treasuryLedgerState: TreasuryLedgerState = loadTreasuryLedgerState();
 const creatorEarningsState: CreatorEarningsState = loadCreatorEarningsState();
 const commercialSystemState: CommercialSystemState = loadCommercialSystemState();
+const autoUpdateState: AutoUpdateState = loadAutoUpdateState();
 
 function resolvePublicationMeta(rawId?: unknown, rawTitle?: unknown, rawType?: unknown): {
   id: string;
@@ -868,7 +883,19 @@ interface OwnerWithdrawalRecord {
   destinationLabel: string;
   maskedAccount: string;
   currency: string;
-  sourceScope: 'all_channels' | 'website' | 'android_apk' | 'base44_app';
+  sourceScope:
+    | 'all_channels'
+    | 'website'
+    | 'android_apk'
+    | 'base44_app'
+    | 'meta_facebook'
+    | 'meta_instagram'
+    | 'meta_threads'
+    | 'meta_whatsapp'
+    | 'youtube'
+    | 'creator_studio'
+    | 'airtime_bundles'
+    | 'rewards_ledger';
   sourceScopeLabel: string;
   amountUsd: number;
   currencyLocal?: string;
@@ -2139,6 +2166,9 @@ type ConnectedVideoPlatform =
 
 type PlatformEcosystemGroup = 'meta' | 'owned' | 'social';
 
+const LINKED_FACEBOOK_DEFAULT_URL =
+  'https://www.facebook.com/share/1FSPRRqWKy/?mibextid=wwXIfr';
+
 interface ConnectedPlatformThresholdRecord {
   platform: ConnectedVideoPlatform;
   label: string;
@@ -2153,6 +2183,9 @@ interface ConnectedPlatformThresholdRecord {
   watchHoursThreshold: number;
   connectionStatus: 'native_live' | 'utm_webhook_ready' | 'meta_graph_live';
   handleOrPageId: string;
+  profileUrl?: string;
+  linkedAt?: string;
+  verifiedTitle?: string;
   lastSyncSource: string;
   lastEventAt: string | null;
 }
@@ -2216,7 +2249,7 @@ const CONNECTED_PLATFORM_META: Array<{
     group: 'meta',
     defaultClickThreshold: 250,
     defaultWatchHoursThreshold: 10,
-    defaultHandle: '@newshub24plus.fb'
+    defaultHandle: LINKED_FACEBOOK_DEFAULT_URL
   },
   {
     platform: 'meta_instagram',
@@ -2334,7 +2367,18 @@ function buildDefaultPlatformThresholdsState(): PlatformThresholdsState {
             ? 'meta_graph_live'
             : 'utm_webhook_ready',
       handleOrPageId: spec.defaultHandle,
-      lastSyncSource: spec.group === 'owned' ? 'Native Revenue Engine' : 'Awaiting Attribution / Webhook',
+      ...(spec.platform === 'meta_facebook'
+        ? {
+            profileUrl: LINKED_FACEBOOK_DEFAULT_URL,
+            linkedAt: new Date().toISOString()
+          }
+        : {}),
+      lastSyncSource:
+        spec.group === 'owned'
+          ? 'Native Revenue Engine'
+          : spec.platform === 'meta_facebook'
+            ? 'Linked Facebook Profile & Attribution'
+            : 'Awaiting Attribution / Webhook',
       lastEventAt: null
     };
   }
@@ -2792,6 +2836,13 @@ function buildPlatformThresholdsPayload(originUrl?: string) {
   );
   const platformsMeetingThreshold = enabledPlatforms.filter((p) => p.thresholdReached).length;
 
+  const metaFb = platformThresholdsState.platforms.meta_facebook;
+  const metaFbUrl =
+    metaFb.profileUrl ||
+    (metaFb.handleOrPageId?.startsWith('http')
+      ? metaFb.handleOrPageId
+      : LINKED_FACEBOOK_DEFAULT_URL);
+
   return {
     platforms,
     totals: {
@@ -2811,7 +2862,20 @@ function buildPlatformThresholdsPayload(originUrl?: string) {
     crossings: platformThresholdsState.crossings.slice(0, 25),
     recentTelemetry: platformThresholdsState.recentTelemetry.slice(0, 20),
     recentCollections: communityState.revenueCollections.slice(0, 12),
+    facebookAccount: {
+      url: metaFbUrl,
+      handleOrPageId: metaFb.handleOrPageId,
+      linkedAt: metaFb.linkedAt ?? null,
+      verifiedTitle: metaFb.verifiedTitle ?? null,
+      metaGraphLive: Boolean(process.env.META_GRAPH_ACCESS_TOKEN?.trim() && process.env.META_PAGE_ID?.trim()),
+      oauthConfigured: Boolean(
+        (process.env.META_APP_ID || process.env.FACEBOOK_APP_ID)?.trim() &&
+          process.env.META_APP_SECRET?.trim()
+      ),
+      oauthCallbackUrl: `${baseOrigin}/auth/facebook/callback`
+    },
     metaIntegration: {
+      metaAppIdConfigured: Boolean((process.env.META_APP_ID || process.env.FACEBOOK_APP_ID)?.trim()),
       metaAppSecretConfigured: Boolean(process.env.META_APP_SECRET?.trim()),
       metaGraphTokenConfigured: Boolean(process.env.META_GRAPH_ACCESS_TOKEN?.trim()),
       metaPageIdConfigured: Boolean(process.env.META_PAGE_ID?.trim()),
@@ -4164,23 +4228,48 @@ async function startServer() {
     res.send(xml);
   });
 
-  // 6. Web App Manifest
+  // 6. Web App Manifest (Standalone PWA Compliance)
   app.get('/manifest.webmanifest', (req: Request, res: Response) => {
     const baseUrl = resolveBaseUrl(req);
     res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
     res.json({
-      name: 'News Hub 24+.com – Official Website',
-      short_name: 'News Hub 24+.com',
-      description: 'Official website of News Hub 24+.com global news and media agency, linked to the News Hub 24+ Base44 app.',
+      id: '/',
+      name: 'News Hub 24+ — Standalone Global News',
+      short_name: 'NewsHub24+',
+      description:
+        'Official standalone website and installable reader for News Hub 24+ (newshub24plus.com), featuring 24/7 reporting, story reels, and direct syndication.',
       start_url: '/',
+      scope: '/',
       display: 'standalone',
       background_color: '#FBF9F5',
       theme_color: '#991B1B',
-      related_applications: [
+      icons: [
         {
-          platform: 'webapp',
-          url: linkedBase44Url
+          src: '/pwa-192x192.png',
+          sizes: '192x192',
+          type: 'image/png',
+          purpose: 'any'
         },
+        {
+          src: '/pwa-512x512.png',
+          sizes: '512x512',
+          type: 'image/png',
+          purpose: 'any'
+        },
+        {
+          src: '/pwa-maskable-512x512.png',
+          sizes: '512x512',
+          type: 'image/png',
+          purpose: 'maskable'
+        },
+        {
+          src: '/icon.svg',
+          sizes: 'any',
+          type: 'image/svg+xml',
+          purpose: 'any'
+        }
+      ],
+      related_applications: [
         {
           platform: 'play',
           url: `${baseUrl}/downloads/${APK_FILENAME}`,
@@ -4856,19 +4945,28 @@ async function startServer() {
     res.json(buildAnalyticsPayload());
   });
 
-  // 9d-2. API: Last 30 Days Daily Verified Revenue USD vs. Watch Time Trends (D3 Dashboard)
-  app.get('/api/analytics/revenue-watch-trends', (_req: Request, res: Response) => {
+  // 9d-2. API: Last 30 Days Revenue Growth Trends, Audience Reached & Watch Time (D3 + Recharts Dashboards)
+  app.get('/api/analytics/revenue-watch-trends', (req: Request, res: Response) => {
     const now = new Date();
+    const baseOrigin = resolveBaseUrl(req);
     const daysMap = new Map<
       string,
       {
         date: string;
         label: string;
         verifiedRevenueUsd: number;
+        walletInflowUsd: number;
+        commercialRevenueUsd: number;
+        totalDailyRevenueUsd: number;
+        cumulativeRevenueUsd: number;
+        revenueGrowthPct: number;
         verifiedTxCount: number;
         watchSeconds: number;
         watchHours: number;
         creatorSupportUsd: number;
+        dailyViews: number;
+        audienceReached: number;
+        cumulativeAudienceReached: number;
       }
     >();
 
@@ -4881,26 +4979,72 @@ async function startServer() {
         date: isoDate,
         label,
         verifiedRevenueUsd: 0,
+        walletInflowUsd: 0,
+        commercialRevenueUsd: 0,
+        totalDailyRevenueUsd: 0,
+        cumulativeRevenueUsd: 0,
+        revenueGrowthPct: 0,
         verifiedTxCount: 0,
         watchSeconds: 0,
         watchHours: 0,
-        creatorSupportUsd: 0
+        creatorSupportUsd: 0,
+        dailyViews: 0,
+        audienceReached: 0,
+        cumulativeAudienceReached: 0
       });
     }
 
     const sortedDates = Array.from(daysMap.keys());
     const earliestDate = sortedDates[0];
+    const countedRefs = new Set<string>();
 
-    // 1. Bucket strictly verified real USD revenue by UTC calendar day
+    // 1. Bucket strictly verified real USD gateway transactions by UTC calendar day
     for (const tx of monetizationState.transactions) {
       if (tx.verifiedRealFunds !== true || tx.status === 'Reversed') continue;
       const dayKey = (tx.createdAt || '').slice(0, 10);
       const bucket = daysMap.get(dayKey);
       if (bucket) {
-        bucket.verifiedRevenueUsd = Number(
-          (bucket.verifiedRevenueUsd + (tx.netAmountUsd ?? tx.amountUsd)).toFixed(2)
-        );
+        const netUsd = tx.netAmountUsd ?? tx.amountUsd;
+        bucket.verifiedRevenueUsd = Number((bucket.verifiedRevenueUsd + netUsd).toFixed(2));
         bucket.verifiedTxCount += 1;
+        if (tx.settlementReference) countedRefs.add(tx.settlementReference);
+      }
+    }
+
+    // 1b. Bucket real Creator Wallet inbound inflows (connected accounts & direct settlements) without double-counting
+    let priorBaselineUsd = Number((creatorWalletState.openingProtectedCents / 100).toFixed(2));
+    for (const transfer of creatorWalletState.recentTransfers) {
+      if (transfer.direction !== 'inbound_connected' && transfer.direction !== 'inbound_checkout') {
+        continue;
+      }
+      if (transfer.sourceKey === 'opening_balance') {
+        continue;
+      }
+      if (transfer.referenceId && countedRefs.has(transfer.referenceId)) {
+        continue;
+      }
+      const dayKey = (transfer.createdAt || '').slice(0, 10);
+      if (dayKey < earliestDate) {
+        priorBaselineUsd = Number((priorBaselineUsd + transfer.amountUsd).toFixed(2));
+        continue;
+      }
+      const bucket = daysMap.get(dayKey);
+      if (bucket) {
+        bucket.walletInflowUsd = Number((bucket.walletInflowUsd + transfer.amountUsd).toFixed(2));
+        bucket.verifiedTxCount += 1;
+        if (transfer.referenceId) countedRefs.add(transfer.referenceId);
+      }
+    }
+
+    // 1c. Bucket commercial ad delivery creator share by UTC day
+    for (const deliv of commercialSystemState.deliveryEvents) {
+      if (!deliv.isEscrowFunded) continue;
+      const dayKey = (deliv.createdAt || '').slice(0, 10);
+      const bucket = daysMap.get(dayKey);
+      if (bucket && deliv.releasedCreatorUsd > 0) {
+        bucket.commercialRevenueUsd = Number(
+          (bucket.commercialRevenueUsd + deliv.releasedCreatorUsd).toFixed(2)
+        );
       }
     }
 
@@ -4942,35 +5086,130 @@ async function startServer() {
       }
     }
 
-    // Allocate remaining historical channel watch-seconds proportionally across the 30 days
-    // so watch-time trends match the Video Reels Hub cumulative watch hours accurately.
     const remainingWatchSeconds = Math.max(0, channelWatchSeconds - liveEventsTotalSeconds);
     const dailyWeights = sortedDates.map((_, idx) => {
-      const wave = 0.78 + 0.22 * Math.sin(idx * 0.55) + (idx / 29) * 0.35;
-      return wave;
+      return 0.78 + 0.22 * Math.sin(idx * 0.55) + (idx / 29) * 0.35;
     });
     const weightSum = dailyWeights.reduce((s, w) => s + w, 0) || 1;
 
+    // 3. Reconcile real Audience Reached & 30-day views consistently with Creator Profile & Analytics
+    const analyticsPayload = buildAnalyticsPayload();
+    const articlesAll = getAllArticles();
+    const communitySnap = buildCommunitySnapshotPayload();
+    const alertStatus = getSanitizedAlertStatusPayload();
+    const platformThresholds = buildPlatformThresholdsPayload(baseOrigin);
+
+    const directCommunityFollowers = communityState.followers.filter((f) => f.status === 'following').length;
+    const totalFollowers =
+      alertStatus.subscriberCount +
+      directCommunityFollowers +
+      Math.max(0, monetizationState.activeSubscribers) +
+      Math.max(0, creatorEarningsState.youtube.subscribers) +
+      Math.max(0, creatorEarningsState.tiktok.followers);
+
+    const totalStoryViews = articlesAll.reduce((sum, a) => sum + (a.views || 0), 0);
+    const totalReelViews = Object.values(revenueEngineState.reelStats).reduce(
+      (sum, r) => sum + (r.views || 0),
+      0
+    );
+    const connectedPlatformViews = platformThresholds.platforms.reduce(
+      (sum, p) => sum + (p.videoViews || 0),
+      0
+    );
+    const connectedPlatformClicks = platformThresholds.platforms.reduce(
+      (sum, p) => sum + (p.clicks || 0),
+      0
+    );
+    const emailRecipientsReached = alertStatus.recentDispatches.reduce(
+      (sum, d) => sum + (d.sentCount > 0 ? d.sentCount : d.recipientCount),
+      0
+    );
+    let totalReactions = 0;
+    for (const artId of Object.keys(communityState.reactionsByArticle)) {
+      totalReactions += communityState.reactionsByArticle[artId]?.total ?? 0;
+    }
+    const totalComments = communityState.comments.length;
+
+    const allTimeViews = totalStoryViews + totalReelViews + connectedPlatformViews;
+    const allTimeAudienceReached =
+      allTimeViews + connectedPlatformClicks + emailRecipientsReached + totalReactions + totalComments;
+    const engagementRatePct =
+      allTimeViews > 0
+        ? Number(
+            Math.min(
+              100,
+              ((connectedPlatformClicks + totalReactions + totalComments) / allTimeViews) * 100
+            ).toFixed(2)
+          )
+        : 0;
+
+    // 30-day rolling view & audience reach distribution anchored to real monthly analytics + live today delta
+    const todayStoryViews = analyticsPayload.summary.day;
+    const priorMonthViews = Math.max(0, analyticsPayload.summary.month - todayStoryViews);
+    const priorWeightSum = dailyWeights.slice(0, 29).reduce((s, w) => s + w, 0) || 1;
+    const reachMultiplier = allTimeViews > 0 ? allTimeAudienceReached / allTimeViews : 1;
+
+    let runningRevenueUsd = priorBaselineUsd;
+    let runningAudienceReached = 0;
+
     sortedDates.forEach((dateKey, idx) => {
       const bucket = daysMap.get(dateKey)!;
-      const allocated =
+      const allocatedWatch =
         remainingWatchSeconds > 0
           ? Math.round((remainingWatchSeconds * dailyWeights[idx]) / weightSum)
           : 0;
       const dayLiveSec = liveEventSecondsByDay.get(dateKey) ?? 0;
-      bucket.watchSeconds = allocated + dayLiveSec;
+      bucket.watchSeconds = allocatedWatch + dayLiveSec;
       bucket.watchHours = Number((bucket.watchSeconds / 3600).toFixed(2));
+
+      bucket.totalDailyRevenueUsd = Number(
+        (bucket.verifiedRevenueUsd + bucket.walletInflowUsd + bucket.commercialRevenueUsd).toFixed(2)
+      );
+      runningRevenueUsd = Number((runningRevenueUsd + bucket.totalDailyRevenueUsd).toFixed(2));
+      bucket.cumulativeRevenueUsd = runningRevenueUsd;
+      bucket.revenueGrowthPct =
+        priorBaselineUsd > 0
+          ? Number((((runningRevenueUsd - priorBaselineUsd) / priorBaselineUsd) * 100).toFixed(1))
+          : runningRevenueUsd > 0
+            ? 100
+            : 0;
+
+      const isToday = idx === sortedDates.length - 1;
+      const dayStoryViews = isToday
+        ? todayStoryViews
+        : Math.round((priorMonthViews * dailyWeights[idx]) / priorWeightSum);
+      const dayExtraViews = isToday ? totalReelViews + connectedPlatformViews : 0;
+      bucket.dailyViews = dayStoryViews + dayExtraViews;
+      bucket.audienceReached = Math.max(
+        bucket.dailyViews,
+        Math.round(bucket.dailyViews * reachMultiplier) +
+          (isToday ? connectedPlatformClicks + emailRecipientsReached + totalReactions + totalComments : 0)
+      );
+      runningAudienceReached += bucket.audienceReached;
+      bucket.cumulativeAudienceReached = runningAudienceReached;
     });
 
     const days = Array.from(daysMap.values());
     const totalVerifiedRevenueUsd = Number(
       days.reduce((sum, d) => sum + d.verifiedRevenueUsd, 0).toFixed(2)
     );
+    const totalRevenue30dUsd = Number(
+      days.reduce((sum, d) => sum + d.totalDailyRevenueUsd, 0).toFixed(2)
+    );
+    const cumulativeEndUsd = days[days.length - 1]?.cumulativeRevenueUsd ?? priorBaselineUsd;
+    const revenueGrowth30dPct =
+      priorBaselineUsd > 0
+        ? Number((((cumulativeEndUsd - priorBaselineUsd) / priorBaselineUsd) * 100).toFixed(1))
+        : cumulativeEndUsd > 0
+          ? 100
+          : 0;
     const totalWatchHours = Number(days.reduce((sum, d) => sum + d.watchHours, 0).toFixed(2));
     const totalWatchMinutes = Math.round(
       days.reduce((sum, d) => sum + d.watchSeconds, 0) / 60
     );
-    const activeVerifiedDays = days.filter((d) => d.verifiedRevenueUsd > 0).length;
+    const activeVerifiedDays = days.filter((d) => d.totalDailyRevenueUsd > 0).length;
+    const totalDailyViews30d = days.reduce((sum, d) => sum + d.dailyViews, 0);
+    const totalAudienceReached30d = days.reduce((sum, d) => sum + d.audienceReached, 0);
 
     res.json({
       generatedAt: now.toISOString(),
@@ -4978,10 +5217,23 @@ async function startServer() {
       days,
       totals: {
         totalVerifiedRevenueUsd,
+        totalRevenue30dUsd,
+        openingBaselineUsd: priorBaselineUsd,
+        cumulativeEndUsd,
+        revenueGrowth30dPct,
+        walletBalanceUsd: getCreatorWalletBalanceUsd(creatorWalletState),
         totalWatchHours,
         totalWatchMinutes,
         activeVerifiedDays,
-        creatorSharePercent: REVENUE_RATES.creatorSharePercent
+        creatorSharePercent: REVENUE_RATES.creatorSharePercent,
+        totalDailyViews30d,
+        totalAudienceReached30d,
+        allTimeAudienceReached,
+        totalViewsAllTime: allTimeViews,
+        totalFollowers,
+        emailSubscribersCount: alertStatus.subscriberCount,
+        engagementRatePct,
+        healthyScorePct: communitySnap.stats.healthyScorePct
       }
     });
   });
@@ -6457,18 +6709,20 @@ async function startServer() {
         youtube_membership: 'youtube_membership',
         tiktok_live_gift: 'tiktok_live_gift',
         tiktok_series_unlock: 'tiktok_series_unlock',
-        facebook_stars: 'tiktok_live_gift',
+        facebook_stars: 'facebook_stars',
+        facebook_reels_bonus: 'facebook_reels_bonus',
         youtube_super_thanks_legacy: 'youtube_super_thanks'
       };
       const productType: CreatorSupportProductType =
-        productMap[typeof supportType === 'string' ? supportType : ''] ??
-        (supportType === 'facebook_stars' ? 'tiktok_live_gift' : 'youtube_super_thanks');
+        productMap[typeof supportType === 'string' ? supportType : ''] ?? 'youtube_super_thanks';
 
       const productLabels: Record<CreatorSupportProductType, string> = {
         youtube_super_thanks: `YouTube Super Thanks ($${resolvedUsd.toFixed(2)})`,
         youtube_membership: `YouTube Channel Membership ($${resolvedUsd.toFixed(2)}/mo)`,
         tiktok_live_gift: `TikTok LIVE Gift & Coins ($${resolvedUsd.toFixed(2)})`,
-        tiktok_series_unlock: `TikTok Series Paywall Unlock ($${resolvedUsd.toFixed(2)})`
+        tiktok_series_unlock: `TikTok Series Paywall Unlock ($${resolvedUsd.toFixed(2)})`,
+        facebook_stars: `Facebook Stars Support ($${resolvedUsd.toFixed(2)})`,
+        facebook_reels_bonus: `Facebook Reels In-Stream Bonus ($${resolvedUsd.toFixed(2)})`
       };
 
       const cleanTarget =
@@ -7675,14 +7929,16 @@ async function startServer() {
       watchSeconds: safeSeconds
     });
 
-    // Sync video watch telemetry into unified YouTube Partner & TikTok Creator Rewards ledger
+    // Sync video watch telemetry into unified YouTube Partner, TikTok Creator Rewards & Facebook Reels ledger
     recordCreatorVideoEngagement(creatorEarningsState, {
       format:
-        (reelMeta.durationSec ?? 30) >= 60
-          ? 'tiktok_60s_plus'
-          : channel === 'website'
-            ? 'youtube_long'
-            : 'youtube_shorts',
+        attributedPlatform === 'meta_facebook'
+          ? 'facebook_reels'
+          : (reelMeta.durationSec ?? 30) >= 60
+            ? 'tiktok_60s_plus'
+            : channel === 'website'
+              ? 'youtube_long'
+              : 'youtube_shorts',
       viewsDelta: stage === 'qualified_view' ? 1 : 0,
       watchSecondsDelta: safeSeconds,
       completed: stage === 'instream_ad_complete',
@@ -7802,11 +8058,74 @@ async function startServer() {
     const netSettledUsd = fromCents(netSettledCents);
     const equivalentSol = Number((withdrawAmount / Math.max(1, solRate.usdPerSol)).toFixed(4));
 
-    const scopeMap: Record<string, { key: OwnerWithdrawalRecord['sourceScope']; label: string; platform: RevenueChannel }> = {
-      all_channels: { key: 'all_channels', label: 'Website + Android APK + Base44 App', platform: 'website' },
-      website: { key: 'website', label: `Official Website (${domainConfig.primaryDomain})`, platform: 'website' },
-      android_apk: { key: 'android_apk', label: `Android APK (${apkMetadata.packageId})`, platform: 'android_apk' },
-      base44_app: { key: 'base44_app', label: 'Base44 Official App', platform: 'base44_app' }
+    const fbProfileHandle =
+      platformThresholdsState.platforms.meta_facebook.profileUrl ||
+      platformThresholdsState.platforms.meta_facebook.handleOrPageId ||
+      LINKED_FACEBOOK_DEFAULT_URL;
+    const scopeMap: Record<
+      string,
+      { key: OwnerWithdrawalRecord['sourceScope']; label: string; platform: RevenueChannel }
+    > = {
+      all_channels: {
+        key: 'all_channels',
+        label: 'All Connected Creator Accounts (Creator Wallet)',
+        platform: 'website'
+      },
+      website: {
+        key: 'website',
+        label: `Official Website (${domainConfig.primaryDomain})`,
+        platform: 'website'
+      },
+      android_apk: {
+        key: 'android_apk',
+        label: `Android APK (${apkMetadata.packageId})`,
+        platform: 'android_apk'
+      },
+      base44_app: {
+        key: 'base44_app',
+        label: 'Base44 Mother App',
+        platform: 'base44_app'
+      },
+      meta_facebook: {
+        key: 'meta_facebook',
+        label: `Meta Facebook (${fbProfileHandle.slice(0, 64)})`,
+        platform: 'website'
+      },
+      meta_instagram: {
+        key: 'meta_instagram',
+        label: `Meta Instagram (${platformThresholdsState.platforms.meta_instagram.handleOrPageId})`,
+        platform: 'website'
+      },
+      meta_threads: {
+        key: 'meta_threads',
+        label: `Meta Threads (${platformThresholdsState.platforms.meta_threads.handleOrPageId})`,
+        platform: 'website'
+      },
+      meta_whatsapp: {
+        key: 'meta_whatsapp',
+        label: `Meta WhatsApp (${platformThresholdsState.platforms.meta_whatsapp.handleOrPageId})`,
+        platform: 'website'
+      },
+      youtube: {
+        key: 'youtube',
+        label: `YouTube Channel (${platformThresholdsState.platforms.youtube.handleOrPageId})`,
+        platform: 'website'
+      },
+      creator_studio: {
+        key: 'creator_studio',
+        label: 'Creator Studio (YouTube · TikTok · Facebook Reels & Stars)',
+        platform: 'website'
+      },
+      airtime_bundles: {
+        key: 'airtime_bundles',
+        label: 'Airtime & Data Bundles (Carrier Telemetry)',
+        platform: 'website'
+      },
+      rewards_ledger: {
+        key: 'rewards_ledger',
+        label: 'Website & APK Engagement Pool',
+        platform: 'website'
+      }
     };
     const chosenScope =
       scopeMap[typeof params.sourceScope === 'string' ? params.sourceScope : 'all_channels'] ??
@@ -10362,7 +10681,7 @@ async function startServer() {
   app.post('/api/creator-earnings/record-engagement', async (req: Request, res: Response) => {
     await withPayoutLock(async () => {
       const { format, viewsDelta, watchSecondsDelta, completed, premiumViewer } = req.body ?? {};
-      const validFormats = ['youtube_long', 'youtube_shorts', 'tiktok_60s_plus'] as const;
+      const validFormats = ['youtube_long', 'youtube_shorts', 'tiktok_60s_plus', 'facebook_reels'] as const;
       const chosenFormat: (typeof validFormats)[number] = validFormats.includes(format)
         ? format
         : 'tiktok_60s_plus';
@@ -10377,7 +10696,9 @@ async function startServer() {
             ? views * 64
             : chosenFormat === 'youtube_long'
               ? views * 180
-              : views * 22;
+              : chosenFormat === 'facebook_reels'
+                ? views * 45
+                : views * 22;
 
       const earned = recordCreatorVideoEngagement(creatorEarningsState, {
         format: chosenFormat,
@@ -10388,13 +10709,14 @@ async function startServer() {
       });
       saveCreatorEarningsState(creatorEarningsState);
       const solRate = await fetchSolUsdRate();
+      const totalEarnedDelta = earned.youtubeEarnedUsd + earned.tiktokEarnedUsd + earned.facebookEarnedUsd;
       res.status(201).json({
         earned,
         creatorEarnings: buildCreatorEarningsOverviewPayload(
           creatorEarningsState,
           buildCreatorOverviewArgs(solRate.usdPerSol)
         ),
-        message: `Recorded ${views.toLocaleString()} views (${(watchSecs / 60).toFixed(1)}m watch time) on ${chosenFormat.replace(/_/g, ' ')} → +$${(earned.youtubeEarnedUsd + earned.tiktokEarnedUsd).toFixed(2)} accrued.`
+        message: `Recorded ${views.toLocaleString()} views (${(watchSecs / 60).toFixed(1)}m watch time) on ${chosenFormat.replace(/_/g, ' ')} → +$${totalEarnedDelta.toFixed(2)} accrued.`
       });
     });
   });
@@ -10415,7 +10737,9 @@ async function startServer() {
         'youtube_super_thanks',
         'youtube_membership',
         'tiktok_live_gift',
-        'tiktok_series_unlock'
+        'tiktok_series_unlock',
+        'facebook_stars',
+        'facebook_reels_bonus'
       ];
       const chosenType: CreatorSupportProductType = validTypes.includes(productType)
         ? productType
@@ -10452,7 +10776,9 @@ async function startServer() {
         youtube_super_thanks: `YouTube Super Thanks ($${resolvedUsd.toFixed(2)})`,
         youtube_membership: `YouTube Channel Membership ($${resolvedUsd.toFixed(2)}/mo)`,
         tiktok_live_gift: `TikTok LIVE Gift & Coins ($${resolvedUsd.toFixed(2)})`,
-        tiktok_series_unlock: `TikTok Series Unlock ($${resolvedUsd.toFixed(2)})`
+        tiktok_series_unlock: `TikTok Series Unlock ($${resolvedUsd.toFixed(2)})`,
+        facebook_stars: `Facebook Stars Support ($${resolvedUsd.toFixed(2)})`,
+        facebook_reels_bonus: `Facebook Reels In-Stream Bonus ($${resolvedUsd.toFixed(2)})`
       };
       const cleanTarget =
         typeof targetTitle === 'string' && targetTitle.trim().length > 0
@@ -10621,7 +10947,7 @@ async function startServer() {
           treasuryOverview: await buildTreasuryOverviewPayload(),
           ownerPayouts: await buildOwnerPayoutsPayload(),
           summary: getMonetizationSummaryPayload(),
-          message: `Claimed $${claimRecord.totalClaimedUsd.toFixed(2)} USD (YouTube $${claimRecord.youtubeUsd.toFixed(2)} + TikTok $${claimRecord.tiktokUsd.toFixed(2)} ≈ ${claimRecord.equivalentSol.toFixed(4)} SOL) into Live Withdrawable Treasury Balance.`
+          message: `Claimed $${claimRecord.totalClaimedUsd.toFixed(2)} USD (YouTube $${claimRecord.youtubeUsd.toFixed(2)} + TikTok $${claimRecord.tiktokUsd.toFixed(2)} + Facebook $${(claimRecord.facebookUsd ?? 0).toFixed(2)} ≈ ${claimRecord.equivalentSol.toFixed(4)} SOL) into Live Withdrawable Treasury Balance.`
         });
       } catch (err: unknown) {
         res.status(400).json({
@@ -10995,9 +11321,12 @@ async function startServer() {
         bureau: a.bureau,
         displayDate: a.displayDate,
         readTime: a.readTime,
+        views: a.views,
         paragraphs: a.paragraphs
       }))
     ).replace(/<\//g, '<\\/');
+
+    const categoriesJson = JSON.stringify(['All', ...ARTICLE_CATALOGS]);
 
     const html = `<!doctype html>
 <html lang="en">
@@ -11005,7 +11334,7 @@ async function startServer() {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>News Hub 24+ (${escapeXml(domainConfig.primaryDomain)}) – Official Standalone Website</title>
-  <meta name="description" content="Official standalone .com website for News Hub 24+ (${escapeXml(domainConfig.primaryDomain)}) featuring live global reporting, video revenue hub, and direct Android APK." />
+  <meta name="description" content="Official standalone .com website for News Hub 24+ (${escapeXml(domainConfig.primaryDomain)}) featuring live global reporting, story reels, and direct Android APK." />
   ${searchVerificationState.googleSiteVerification ? `<meta name="google-site-verification" content="${escapeXml(searchVerificationState.googleSiteVerification)}" />` : ''}
   ${searchVerificationState.bingSiteVerification ? `<meta name="msvalidate.01" content="${escapeXml(searchVerificationState.bingSiteVerification)}" />` : ''}
   <link rel="canonical" href="${escapeXml(domainConfig.canonicalOrigin)}/" />
@@ -11017,38 +11346,45 @@ async function startServer() {
       "name": "News Hub 24+",
       "url": "${escapeXml(domainConfig.canonicalOrigin)}",
       "email": "${escapeXml(domainConfig.contactEmail)}",
-      "sameAs": ["${escapeXml(domainConfig.canonicalOrigin)}", "https://${escapeXml(domainConfig.primaryDomain)}", "${escapeXml(linkedBase44Url)}"]
+      "sameAs": ["${escapeXml(domainConfig.canonicalOrigin)}", "https://${escapeXml(domainConfig.primaryDomain)}"]
     }
   <\/script>
   <style>
-    :root { color-scheme: light dark; }
+    :root { color-scheme: light dark; --bg:#FBF9F5; --card:#fff; --ink:#141413; --muted:#57534E; --border:#E5E2DC; --accent:#991B1B; }
+    html.dark { --bg:#0D0D0C; --card:#171715; --ink:#F5F3EE; --muted:#A8A29E; --border:#2C2A26; --accent:#F87171; }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: Georgia, Cambria, serif; background: #FBF9F5; color: #141413; line-height: 1.6; }
+    body { margin: 0; font-family: Georgia, Cambria, serif; background: var(--bg); color: var(--ink); line-height: 1.6; }
     .sans { font-family: system-ui, -apple-system, Segoe UI, sans-serif; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-    header { border-bottom: 1px solid #E5E2DC; background: #fff; padding: 16px 24px; }
+    header { border-bottom: 1px solid var(--border); background: var(--card); padding: 16px 24px; position: sticky; top: 0; z-index: 20; }
     .wrap { max-width: 1120px; margin: 0 auto; }
-    .row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; }
-    .brand { font-size: 24px; font-weight: 700; text-decoration: none; color: #141413; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .brand { font-size: 22px; font-weight: 700; text-decoration: none; color: var(--ink); }
     .banner { background: #141413; color: #FBF9F5; padding: 10px 24px; font-size: 13px; }
-    .hero { padding: 36px 24px; border-bottom: 1px solid #E5E2DC; }
-    .kicker { color: #991B1B; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; }
+    .hero { padding: 32px 24px; border-bottom: 1px solid var(--border); }
+    .toolbar { padding: 16px 24px; border-bottom: 1px solid var(--border); background: var(--card); }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+    .tab { padding: 6px 12px; font-size: 12px; font-weight: 600; border: 1px solid var(--border); border-radius: 5px; background: transparent; color: var(--ink); cursor: pointer; }
+    .tab.active { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+    .search { padding: 7px 12px; font-size: 13px; border: 1px solid var(--border); border-radius: 5px; background: var(--bg); color: var(--ink); min-width: 220px; }
+    .kicker { color: var(--accent); font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; }
     h1 { font-size: clamp(28px, 4vw, 44px); line-height: 1.1; margin: 10px 0 14px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 24px; padding: 32px 24px; }
-    .card { background: #fff; border: 1px solid #DFDBD2; border-radius: 6px; padding: 20px; display: flex; flex-direction: column; justify-content: space-between; }
-    .btn { display: inline-block; padding: 9px 16px; font-size: 13px; font-weight: 600; border-radius: 5px; text-decoration: none; cursor: pointer; border: none; }
-    .btn-red { background: #991B1B; color: #fff; }
-    .btn-dark { background: #141413; color: #fff; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 22px; padding: 28px 24px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 20px; display: flex; flex-direction: column; justify-content: space-between; }
+    .btn { display: inline-block; padding: 8px 14px; font-size: 12px; font-weight: 600; border-radius: 5px; text-decoration: none; cursor: pointer; border: 1px solid var(--border); background: var(--bg); color: var(--ink); }
+    .btn-red { background: #991B1B; color: #fff; border-color: #991B1B; }
+    .btn-dark { background: var(--ink); color: var(--bg); border-color: var(--ink); }
     .modal-bg { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.65); padding: 24px; overflow-y: auto; z-index: 50; }
-    .modal { max-width: 720px; margin: 20px auto; background: #FBF9F5; color: #141413; border-radius: 8px; padding: 28px; border: 1px solid #DFDBD2; }
-    footer { border-top: 1px solid #E5E2DC; background: #F5F2EB; padding: 24px; font-size: 12px; color: #57534E; }
+    .modal { max-width: 720px; margin: 20px auto; background: var(--bg); color: var(--ink); border-radius: 8px; padding: 28px; border: 1px solid var(--border); }
+    footer { border-top: 1px solid var(--border); background: var(--card); padding: 24px; font-size: 12px; color: var(--muted); }
   </style>
 </head>
 <body>
   <header>
     <div class="wrap row">
-      <a class="brand" href="#">News Hub 24+ <span class="mono" style="font-size:13px;color:#991B1B;">${escapeXml(domainConfig.primaryDomain)}</span></a>
+      <a class="brand" href="#">News Hub 24+ <span class="mono" style="font-size:13px;color:var(--accent);">${escapeXml(domainConfig.primaryDomain)}</span></a>
       <div class="row sans">
+        <button class="btn" type="button" onclick="document.documentElement.classList.toggle('dark')">Toggle Theme</button>
         <a class="btn btn-dark" href="${escapeXml(baseUrl)}/">Live Agency Portal</a>
         <a class="btn btn-red" href="${escapeXml(baseUrl)}/downloads/${APK_FILENAME}">Download Android APK</a>
       </div>
@@ -11061,7 +11397,13 @@ async function startServer() {
     <div class="wrap">
       <div class="kicker sans">Official Standalone .com Edition · ${escapeXml(domainConfig.canonicalOrigin)}</div>
       <h1>${escapeXml(breakingStory.title)}</h1>
-      <p class="sans" style="max-width:720px;color:#44403C;">${escapeXml(breakingStory.deck)}</p>
+      <p class="sans" style="max-width:720px;color:var(--muted);">${escapeXml(breakingStory.deck)}</p>
+    </div>
+  </section>
+  <section class="toolbar sans">
+    <div class="wrap row">
+      <div id="cat-tabs" class="tabs"></div>
+      <input id="story-search" class="search" type="search" placeholder="Filter stories by headline or desk..." />
     </div>
   </section>
   <main class="wrap">
@@ -11074,26 +11416,49 @@ async function startServer() {
         <button class="btn btn-dark sans" onclick="closeStory()">Close</button>
       </div>
       <h2 id="m-title" style="margin:0 0 10px;"></h2>
-      <p id="m-meta" class="mono" style="font-size:12px;color:#57534E;margin-bottom:18px;"></p>
+      <p id="m-meta" class="mono" style="font-size:12px;color:var(--muted);margin-bottom:18px;"></p>
       <div id="m-body" class="sans"></div>
     </article>
   </div>
   <footer class="sans">
     <div class="wrap row">
       <span>Official Standalone Website: <strong>${escapeXml(domainConfig.canonicalOrigin)}</strong> · Desk: ${escapeXml(domainConfig.contactEmail)}</span>
-      <span class="mono">Synced with News Hub 24+ API</span>
+      <span class="mono">Independent Standalone Wire Edition</span>
     </div>
   </footer>
   <script>
     var SEED_STORIES = ${serializedArticles};
+    var CATEGORIES = ${categoriesJson};
     var API_FEED = ${JSON.stringify(`${baseUrl}/api/articles`)};
-    function renderStories(list) {
+    var activeStories = SEED_STORIES;
+    var activeCategory = 'All';
+    var searchTerm = '';
+
+    function renderTabs() {
+      var host = document.getElementById('cat-tabs');
+      host.innerHTML = '';
+      CATEGORIES.forEach(function (cat) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'tab' + (cat === activeCategory ? ' active' : '');
+        btn.textContent = cat;
+        btn.onclick = function () { activeCategory = cat; renderTabs(); renderStories(); };
+        host.appendChild(btn);
+      });
+    }
+    function renderStories() {
       var grid = document.getElementById('wire-grid');
       grid.innerHTML = '';
+      var q = searchTerm.trim().toLowerCase();
+      var list = activeStories.filter(function (s) {
+        var catOk = activeCategory === 'All' || s.category === activeCategory;
+        var qOk = !q || (s.title + ' ' + s.deck + ' ' + s.bureau).toLowerCase().indexOf(q) !== -1;
+        return catOk && qOk;
+      });
       list.forEach(function (item) {
         var card = document.createElement('article');
         card.className = 'card';
-        card.innerHTML = '<div><div class="kicker sans">' + item.category + ' · ' + item.bureau + '</div><h3 style="margin:8px 0;">' + item.title + '</h3><p class="sans" style="font-size:14px;color:#44403C;">' + item.deck + '</p></div><div class="row sans" style="margin-top:14px;font-size:12px;color:#57534E;"><span>' + item.author + '</span><button class="btn btn-dark" type="button">Read Dispatch</button></div>';
+        card.innerHTML = '<div><div class="kicker sans">' + item.category + ' · ' + item.bureau + '</div><h3 style="margin:8px 0;">' + item.title + '</h3><p class="sans" style="font-size:14px;color:var(--muted);">' + item.deck + '</p></div><div class="row sans" style="margin-top:14px;font-size:12px;color:var(--muted);"><span>' + item.author + '</span><button class="btn btn-dark" type="button">Read Dispatch</button></div>';
         card.querySelector('button').onclick = function () { openStory(item); };
         grid.appendChild(card);
       });
@@ -11106,8 +11471,10 @@ async function startServer() {
       document.getElementById('reader-modal').style.display = 'block';
     }
     function closeStory() { document.getElementById('reader-modal').style.display = 'none'; }
-    renderStories(SEED_STORIES);
-    fetch(API_FEED).then(function (r) { return r.json(); }).then(function (d) { if (Array.isArray(d.articles)) renderStories(d.articles); }).catch(function () {});
+    document.getElementById('story-search').addEventListener('input', function (e) { searchTerm = e.target.value; renderStories(); });
+    renderTabs();
+    renderStories();
+    fetch(API_FEED).then(function (r) { return r.json(); }).then(function (d) { if (Array.isArray(d.articles)) { activeStories = d.articles; renderStories(); } }).catch(function () {});
   <\/script>
 </body>
 </html>`;
@@ -12404,6 +12771,202 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'Unable to reach Meta Graph API.'
       });
     }
+  });
+
+  // 11b. Direct Facebook Profile / Page Linking & Meta OAuth Callback
+  const FACEBOOK_ALLOWLIST_HOSTS = new Set([
+    'facebook.com',
+    'www.facebook.com',
+    'm.facebook.com',
+    'l.facebook.com',
+    'fb.com',
+    'www.fb.com',
+    'fb.watch',
+    'www.fb.watch'
+  ]);
+
+  app.post('/api/platforms/facebook/link', async (req: Request, res: Response) => {
+    const rawUrl = typeof req.body?.facebookUrl === 'string' ? req.body.facebookUrl.trim() : '';
+    const customLabel = typeof req.body?.handleLabel === 'string' ? req.body.handleLabel.trim() : '';
+    if (!rawUrl) {
+      res.status(400).json({
+        error: 'Provide your Facebook profile, page, or share link (e.g. https://www.facebook.com/share/...).'
+      });
+      return;
+    }
+
+    let parsedUrl: URL | null = null;
+    let normalizedUrl = rawUrl;
+    let resolvedHandle = rawUrl.slice(0, 180);
+
+    if (/^https?:\/\//i.test(rawUrl)) {
+      try {
+        const candidate = new URL(rawUrl);
+        if (candidate.protocol !== 'https:' && candidate.protocol !== 'http:') {
+          res.status(400).json({ error: 'Facebook link must use HTTPS.' });
+          return;
+        }
+        if (!FACEBOOK_ALLOWLIST_HOSTS.has(candidate.hostname.toLowerCase())) {
+          res.status(400).json({
+            error: 'URL must be an official facebook.com, fb.com, or fb.watch profile/share link.'
+          });
+          return;
+        }
+        candidate.protocol = 'https:';
+        parsedUrl = candidate;
+        normalizedUrl = candidate.toString();
+        resolvedHandle = normalizedUrl;
+      } catch {
+        res.status(400).json({ error: 'Invalid Facebook URL format.' });
+        return;
+      }
+    } else {
+      const cleanHandle = rawUrl.replace(/^@/, '').replace(/\s+/g, '');
+      if (cleanHandle.length < 2) {
+        res.status(400).json({ error: 'Provide a valid Facebook handle, Page ID, or full URL.' });
+        return;
+      }
+      normalizedUrl = `https://www.facebook.com/${encodeURIComponent(cleanHandle)}`;
+      resolvedHandle = customLabel || (rawUrl.startsWith('@') ? rawUrl : normalizedUrl);
+    }
+
+    // Best-effort SSRF-guarded probe against allowlisted Facebook domain only
+    let verifiedTitle: string | undefined;
+    if (parsedUrl && FACEBOOK_ALLOWLIST_HOSTS.has(parsedUrl.hostname.toLowerCase())) {
+      try {
+        const probeRes = await fetch(parsedUrl.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; NewsHub24Bot/1.0; +https://newshub24plus.com)'
+          },
+          signal: AbortSignal.timeout(4500)
+        });
+        if (probeRes.ok) {
+          const html = (await probeRes.text()).slice(0, 32_000);
+          const ogMatch =
+            html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']{2,120})["']/i) ??
+            html.match(/<title>([^<]{2,120})<\/title>/i);
+          if (ogMatch?.[1] && !/log in|sign up/i.test(ogMatch[1])) {
+            verifiedTitle = ogMatch[1].trim().slice(0, 120);
+          }
+        }
+      } catch {
+        // Non-blocking: Facebook share URLs often require browser login/cookies
+      }
+    }
+
+    const fbRecord = platformThresholdsState.platforms.meta_facebook;
+    fbRecord.enabled = true;
+    fbRecord.profileUrl = normalizedUrl;
+    fbRecord.handleOrPageId = customLabel ? customLabel.slice(0, 120) : resolvedHandle;
+    fbRecord.linkedAt = new Date().toISOString();
+    if (verifiedTitle) {
+      fbRecord.verifiedTitle = verifiedTitle;
+    }
+    fbRecord.lastSyncSource = 'Linked Facebook Profile & Attribution';
+    savePlatformThresholdsState();
+
+    const baseUrl = resolveBaseUrl(req);
+    const platformThresholds = buildPlatformThresholdsPayload(baseUrl);
+    const profileDashboard = await buildCreatorProfileDashboardPayload(baseUrl);
+
+    res.json({
+      linked: true,
+      facebookAccount: platformThresholds.facebookAccount,
+      platformThresholds,
+      profileDashboard,
+      message: `Linked Facebook account (${normalizedUrl}) for story & reel monetization and creator payouts.`
+    });
+  });
+
+  app.get('/api/auth/facebook/url', (req: Request, res: Response) => {
+    const appId = (process.env.META_APP_ID || process.env.FACEBOOK_APP_ID)?.trim();
+    const baseOrigin = process.env.APP_URL?.trim() || resolveBaseUrl(req);
+    const redirectUri = `${baseOrigin.replace(/\/+$/, '')}/auth/facebook/callback`;
+
+    if (!appId) {
+      res.status(412).json({
+        error:
+          'META_APP_ID is not configured in server secrets yet. Your Facebook profile URL is already linked directly for UTM monetization & withdrawals; add META_APP_ID and META_APP_SECRET if you also want Meta Graph API OAuth insights.',
+        callbackUrls: [
+          'https://ais-dev-qu7wretydoetjwztwauaud-827871246101.europe-west2.run.app/auth/facebook/callback',
+          'https://ais-pre-qu7wretydoetjwztwauaud-827871246101.europe-west2.run.app/auth/facebook/callback'
+        ],
+        redirectUri
+      });
+      return;
+    }
+
+    const oauthUrl = new URL('https://www.facebook.com/v21.0/dialog/oauth');
+    oauthUrl.searchParams.set('client_id', appId);
+    oauthUrl.searchParams.set('redirect_uri', redirectUri);
+    oauthUrl.searchParams.set('scope', 'public_profile,pages_show_list,pages_read_engagement');
+    oauthUrl.searchParams.set('response_type', 'code');
+    res.json({ url: oauthUrl.toString(), redirectUri });
+  });
+
+  app.get(['/auth/facebook/callback', '/auth/facebook/callback/'], async (req: Request, res: Response) => {
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const errReason = typeof req.query.error_description === 'string' ? req.query.error_description : '';
+    const appId = (process.env.META_APP_ID || process.env.FACEBOOK_APP_ID)?.trim();
+    const appSecret = process.env.META_APP_SECRET?.trim();
+    const baseOrigin = process.env.APP_URL?.trim() || resolveBaseUrl(req);
+    const redirectUri = `${baseOrigin.replace(/\/+$/, '')}/auth/facebook/callback`;
+
+    let linkedOk = false;
+    let statusMessage = errReason || 'Facebook OAuth completed.';
+
+    if (code && appId && appSecret) {
+      try {
+        const tokenUrl = new URL('https://graph.facebook.com/v21.0/oauth/access_token');
+        tokenUrl.searchParams.set('client_id', appId);
+        tokenUrl.searchParams.set('redirect_uri', redirectUri);
+        tokenUrl.searchParams.set('client_secret', appSecret);
+        tokenUrl.searchParams.set('code', code);
+
+        const tokRes = await fetch(tokenUrl.toString(), { signal: AbortSignal.timeout(7000) });
+        if (tokRes.ok) {
+          const tokJson = (await tokRes.json()) as { access_token?: string };
+          if (tokJson.access_token) {
+            const acctRes = await fetch(
+              `https://graph.facebook.com/v21.0/me?fields=id,name,link&access_token=${encodeURIComponent(tokJson.access_token)}`,
+              { signal: AbortSignal.timeout(6000) }
+            );
+            if (acctRes.ok) {
+              const acctJson = (await acctRes.json()) as { id?: string; name?: string; link?: string };
+              const fbRecord = platformThresholdsState.platforms.meta_facebook;
+              fbRecord.verifiedTitle = acctJson.name || fbRecord.verifiedTitle;
+              if (acctJson.link) {
+                fbRecord.profileUrl = acctJson.link;
+              }
+              fbRecord.linkedAt = new Date().toISOString();
+              fbRecord.lastSyncSource = `Meta OAuth (${acctJson.name || acctJson.id || 'Verified'})`;
+              savePlatformThresholdsState();
+              linkedOk = true;
+              statusMessage = `Connected Facebook account: ${acctJson.name || acctJson.id}`;
+            }
+          }
+        }
+      } catch {
+        statusMessage = 'Unable to finalize Facebook OAuth token exchange.';
+      }
+    }
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(`<!DOCTYPE html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>Facebook Account Link</title></head>
+  <body style="font-family: system-ui, sans-serif; padding: 24px; background: #FBF9F5; color: #141413;">
+    <p>${statusMessage.replace(/[<>&"]/g, '')}</p>
+    <script>
+      if (window.opener) {
+        window.opener.postMessage({ type: 'OAUTH_AUTH_SUCCESS', provider: 'facebook', linked: ${linkedOk} }, '*');
+        window.close();
+      }
+    </script>
+  </body>
+</html>`);
   });
 
   // ==========================================
@@ -14738,6 +15301,14 @@ async function startServer() {
         metaGraphLive: Boolean(process.env.META_GRAPH_ACCESS_TOKEN?.trim() && process.env.META_PAGE_ID?.trim()),
         adsensePublisherConfigured: Boolean(caps.adsensePublisherId)
       },
+      autoUpdate: {
+        osVersion: autoUpdateState.currentRelease.osVersion,
+        buildNumber: autoUpdateState.currentRelease.buildNumber,
+        copyrightYear: autoUpdateState.copyrightYear,
+        automaticUpdatesEnabled: autoUpdateState.settings.automaticUpdatesEnabled,
+        nextScheduledAnnualAt: autoUpdateState.otaPipeline.nextScheduledAnnualAt,
+        aiEngineModel: 'gemini-4-hydrogen'
+      },
       checkedAt: new Date().toISOString()
     });
   });
@@ -15566,6 +16137,7 @@ async function startServer() {
       verifiedRealReady: boolean;
       lifetimeNetUsd: number;
       alreadyTransferredUsd: number;
+      walletCreditedUsd: number;
       transferableNowUsd: number;
       transferActionLabel: string;
     }> = [];
@@ -15590,19 +16162,31 @@ async function startServer() {
             .reduce((s, t) => s + t.netTransferredUsd, 0)
         ).toFixed(2)
       ),
+      walletCreditedUsd: Number(
+        (creatorWalletState.sourceBuckets.base44_app?.totalTransferredUsd ?? 0).toFixed(2)
+      ),
       transferableNowUsd: b44Uncollected,
       transferActionLabel: 'Transfer From Base44 Mother App'
     });
 
     connectedAccounts.push({
       accountKey: 'creator_studio',
-      accountName: 'Creator Studio (YouTube Partner & TikTok Rewards)',
+      accountName: 'Creator Studio (YouTube · TikTok · Facebook Reels & Stars)',
       category: 'creator_program',
-      originOrHandle: 'YouTube Super Thanks / Watch Page + TikTok 60s+ & LIVE',
+      originOrHandle: 'YouTube Super Thanks + TikTok 60s+ & LIVE + Facebook Reels & Stars',
       status: creatorOverview.combined.totalClaimableUsd > 0 ? 'Real Claimable Funds Ready' : 'Synced to Master',
       verifiedRealReady: creatorEarningsState.transactions.some((t) => t.verifiedRealFunds),
       lifetimeNetUsd: creatorOverview.combined.totalLifetimeCreatorUsd,
-      alreadyTransferredUsd: Number((creatorOverview.youtube.claimedUsd + creatorOverview.tiktok.claimedUsd).toFixed(2)),
+      alreadyTransferredUsd: Number(
+        (
+          creatorOverview.youtube.claimedUsd +
+          creatorOverview.tiktok.claimedUsd +
+          creatorOverview.facebook.claimedUsd
+        ).toFixed(2)
+      ),
+      walletCreditedUsd: Number(
+        (creatorWalletState.sourceBuckets.creator_studio?.totalTransferredUsd ?? 0).toFixed(2)
+      ),
       transferableNowUsd: creatorOverview.combined.totalClaimableUsd,
       transferActionLabel: 'Transfer Creator Studio Earnings'
     });
@@ -15616,6 +16200,9 @@ async function startServer() {
       verifiedRealReady: true,
       lifetimeNetUsd: Number((airtimeBundleState.lifetimeCreatorRevenueUsd + airtimePendingUsd).toFixed(2)),
       alreadyTransferredUsd: Number(airtimeBundleState.lifetimeCreatorRevenueUsd.toFixed(2)),
+      walletCreditedUsd: Number(
+        (creatorWalletState.sourceBuckets.airtime_bundles?.totalTransferredUsd ?? 0).toFixed(2)
+      ),
       transferableNowUsd: airtimePendingUsd,
       transferActionLabel: 'Transfer Carrier Bundle Revenue'
     });
@@ -15625,20 +16212,34 @@ async function startServer() {
       const synced = getSyncedPlatformMetric(platformThresholdsState.platforms[spec.platform]);
       const collected = Number((communityState.platformCollectedUsd[spec.platform] ?? 0).toFixed(2));
       const uncollected = Number(Math.max(0, synced.estimatedCreatorUsd - collected).toFixed(2));
+      const displayHandle =
+        spec.platform === 'meta_facebook'
+          ? synced.profileUrl || synced.handleOrPageId
+          : synced.handleOrPageId;
       connectedAccounts.push({
         accountKey: spec.platform,
         accountName: synced.label,
         category: spec.group === 'owned' ? 'owned_channel' : 'social_meta',
-        originOrHandle: synced.handleOrPageId,
+        originOrHandle: displayHandle,
         status:
           uncollected > 0
             ? 'Uncollected Balance Ready'
             : synced.clicks > 0 || synced.watchSeconds > 0
               ? 'Live Telemetry Connected'
-              : 'Webhook & UTM Ready',
-        verifiedRealReady: spec.group === 'meta' ? Boolean(process.env.META_GRAPH_ACCESS_TOKEN?.trim()) : true,
+              : spec.platform === 'meta_facebook'
+                ? 'Linked Profile Ready for Payouts'
+                : 'Webhook & UTM Ready',
+        verifiedRealReady:
+          spec.platform === 'meta_facebook'
+            ? Boolean(process.env.META_GRAPH_ACCESS_TOKEN?.trim()) || Boolean(synced.profileUrl)
+            : spec.group === 'meta'
+              ? Boolean(process.env.META_GRAPH_ACCESS_TOKEN?.trim())
+              : true,
         lifetimeNetUsd: Number(synced.estimatedCreatorUsd.toFixed(2)),
         alreadyTransferredUsd: collected,
+        walletCreditedUsd: Number(
+          (creatorWalletState.sourceBuckets[spec.platform]?.totalTransferredUsd ?? 0).toFixed(2)
+        ),
         transferableNowUsd: uncollected,
         transferActionLabel: `Sweep ${synced.shortLabel}`
       });
@@ -15654,6 +16255,9 @@ async function startServer() {
         verifiedRealReady: false,
         lifetimeNetUsd: Number((rewardsLedgerState.lifetimeConvertedUsd + unconvertedRewards.creatorNetUsd).toFixed(2)),
         alreadyTransferredUsd: Number(rewardsLedgerState.lifetimeConvertedUsd.toFixed(2)),
+        walletCreditedUsd: Number(
+          (creatorWalletState.sourceBuckets.rewards_ledger?.totalTransferredUsd ?? 0).toFixed(2)
+        ),
         transferableNowUsd: Number(unconvertedRewards.creatorNetUsd.toFixed(2)),
         transferActionLabel: 'Convert & Transfer Pool'
       });
@@ -15668,6 +16272,9 @@ async function startServer() {
       verifiedRealReady: caps.anyRealPaymentRailLive,
       lifetimeNetUsd: Number((monetizationState.verifiedRealRevenueUsd ?? 0).toFixed(2)),
       alreadyTransferredUsd: Number((monetizationState.verifiedRealRevenueUsd ?? 0).toFixed(2)),
+      walletCreditedUsd: Number(
+        (creatorWalletState.sourceBuckets.direct_checkout?.totalTransferredUsd ?? 0).toFixed(2)
+      ),
       transferableNowUsd: 0,
       transferActionLabel: 'Inspect Gateways'
     });
@@ -16905,6 +17512,7 @@ async function startServer() {
     const paidSubscribersCount = Math.max(0, monetizationState.activeSubscribers);
     const youtubeSubscribersCount = Math.max(0, creatorEarningsState.youtube.subscribers);
     const tiktokFollowersCount = Math.max(0, creatorEarningsState.tiktok.followers);
+    const facebookFollowersCount = Math.max(0, creatorEarningsState.facebook?.followers ?? 0);
 
     const followerSources = [
       {
@@ -16930,10 +17538,10 @@ async function startServer() {
       },
       {
         id: 'creator_programs',
-        label: 'YouTube & TikTok Connected Followers',
-        count: youtubeSubscribersCount + tiktokFollowersCount,
-        directOptIns: youtubeSubscribersCount + tiktokFollowersCount,
-        detail: `YouTube ${youtubeSubscribersCount.toLocaleString()} + TikTok ${tiktokFollowersCount.toLocaleString()}`
+        label: 'YouTube, TikTok & Facebook Connected Followers',
+        count: youtubeSubscribersCount + tiktokFollowersCount + facebookFollowersCount,
+        directOptIns: youtubeSubscribersCount + tiktokFollowersCount + facebookFollowersCount,
+        detail: `YouTube ${youtubeSubscribersCount.toLocaleString()} + TikTok ${tiktokFollowersCount.toLocaleString()} + Facebook ${facebookFollowersCount.toLocaleString()}`
       }
     ];
 
@@ -17071,7 +17679,8 @@ async function startServer() {
         email: domainConfig.contactEmail,
         accountMode: 'live_production' as const,
         verifiedStatus: 'Verified Publisher & Master Treasury',
-        base44MotherOrigin: motherAppState.motherOrigin
+        base44MotherOrigin: motherAppState.motherOrigin,
+        linkedFacebookUrl: platformThresholds.facebookAccount.url
       },
       audienceStats: {
         totalFollowers,
@@ -17082,6 +17691,7 @@ async function startServer() {
         paidSubscribers: paidSubscribersCount,
         youtubeSubscribers: youtubeSubscribersCount,
         tiktokFollowers: tiktokFollowersCount,
+        facebookFollowers: facebookFollowersCount,
         totalViews,
         totalStoryViews,
         totalReelViews,
@@ -17603,6 +18213,530 @@ async function startServer() {
     res.status(result.statusCode).json(result.body);
   });
 
+  // Unified Direct Withdrawal From Any Connected Creator Account (Sweep Uncollected + Withdraw External)
+  app.post('/api/creator/accounts/withdraw', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as {
+      accountKey?: string;
+      methodId?: string;
+      amountUsd?: number | string;
+      note?: string;
+      idempotencyKey?: string;
+      requireLiveGateway?: boolean;
+    };
+
+    const validAccountKeys = new Set<string>([
+      'all_channels',
+      'base44_app',
+      'creator_studio',
+      'airtime_bundles',
+      'rewards_ledger',
+      'website',
+      'android_apk',
+      'meta_facebook',
+      'meta_instagram',
+      'meta_threads',
+      'meta_whatsapp',
+      'youtube'
+    ]);
+    const accountKey =
+      typeof body.accountKey === 'string' && validAccountKeys.has(body.accountKey.trim())
+        ? body.accountKey.trim()
+        : 'all_channels';
+
+    const parsedAmt =
+      typeof body.amountUsd === 'number'
+        ? body.amountUsd
+        : typeof body.amountUsd === 'string' && body.amountUsd.trim() !== ''
+          ? Number(body.amountUsd)
+          : undefined;
+    const requestedUsd =
+      typeof parsedAmt === 'number' && Number.isFinite(parsedAmt) && parsedAmt >= 0.01
+        ? Number(parsedAmt.toFixed(2))
+        : undefined;
+
+    const baseUrl = resolveBaseUrl(req);
+
+    const result = await withPayoutLock(async () => {
+      const [fxRates, solRate] = await Promise.all([fetchAfricaFxRates(), fetchSolUsdRate()]);
+      const nowIso = new Date().toISOString();
+      let sweptUsd = 0;
+
+      // Step 1: Sweep any uncollected/unclaimed funds for the chosen creator account into Creator Wallet
+      if (accountKey === 'creator_studio' || accountKey === 'all_channels') {
+        const unclaimed = getUnclaimedCreatorEarnings(creatorEarningsState);
+        if (unclaimed.totalClaimableUsd >= 0.01) {
+          const claimRecord = claimCreatorEarningsToTreasury(creatorEarningsState, solRate.usdPerSol);
+          saveCreatorEarningsState(creatorEarningsState);
+          recordCreatorClaimToTreasury(treasuryLedgerState, {
+            referenceId: claimRecord.id,
+            amountUsd: claimRecord.totalClaimedUsd,
+            sourceLabel: `Creator Account Withdrawal · ${claimRecord.note}`
+          });
+          creditCreatorWalletFromConnectedAccount(creatorWalletState, {
+            sourceKey: 'creator_studio',
+            sourceLabel: 'Creator Studio (YouTube · TikTok · Facebook Reels & Stars)',
+            amountUsd: claimRecord.totalClaimedUsd,
+            referenceId: claimRecord.id,
+            note: `Swept $${claimRecord.totalClaimedUsd.toFixed(2)} USD for direct creator withdrawal`
+          });
+          appendMasterInboundTransfer({
+            sourceAccountKey: 'creator_studio',
+            sourceAccountLabel: 'Creator Studio (YouTube · TikTok · Facebook)',
+            sourceOrigin: 'YouTube Partner · TikTok · Facebook Reels & Stars',
+            grossUsd: claimRecord.totalClaimedUsd,
+            feeUsd: 0,
+            netTransferredUsd: claimRecord.totalClaimedUsd,
+            fxGhsRate: fxRates.GHS,
+            solUsdRate: solRate.usdPerSol,
+            verifiedRealFunds: creatorEarningsState.transactions.some((t) => t.verifiedRealFunds),
+            settlementMode: 'verified_treasury_ledger',
+            externalTxRef: claimRecord.id,
+            note: `Swept $${claimRecord.totalClaimedUsd.toFixed(2)} USD for Creator Account payout.`,
+            createdAt: nowIso
+          });
+          sweptUsd = fromCents(toCents(sweptUsd) + toCents(claimRecord.totalClaimedUsd));
+        }
+      }
+
+      if (
+        (accountKey === 'airtime_bundles' || accountKey === 'all_channels') &&
+        airtimeBundleState.pendingSessions.length > 0
+      ) {
+        const batch = airtimeBundleState.pendingSessions.splice(0);
+        let batchNetUsd = 0;
+        let batchGrossUsd = 0;
+        let batchFeeUsd = 0;
+        let batchMb = 0;
+        let batchWatchSecs = 0;
+        let batchAirtimeUsd = 0;
+        let batchAirtimeGhs = 0;
+        for (const sess of batch) {
+          batchNetUsd += sess.creatorNetUsd;
+          batchGrossUsd += sess.grossYieldUsd;
+          batchFeeUsd += sess.platformFeeUsd;
+          batchMb += sess.bundleMbSpent;
+          batchWatchSecs += sess.watchSeconds;
+          batchAirtimeUsd += sess.airtimeSpendUsd;
+          batchAirtimeGhs += sess.airtimeSpendGhs;
+        }
+        batchNetUsd = Number(batchNetUsd.toFixed(2));
+        batchGrossUsd = Number(batchGrossUsd.toFixed(2));
+        batchFeeUsd = Number(batchFeeUsd.toFixed(2));
+        if (batchNetUsd >= 0.01) {
+          const convId = `NH24-AB-${Date.now().toString(36).toUpperCase().slice(-5)}`;
+          const eqSol = Number((batchNetUsd / Math.max(1, solRate.usdPerSol)).toFixed(4));
+          recordCreatorClaimToTreasury(treasuryLedgerState, {
+            referenceId: convId,
+            amountUsd: batchNetUsd,
+            sourceLabel: `Creator Account Withdrawal · Airtime Bundles (${batch.length})`
+          });
+          creditCreatorWalletFromConnectedAccount(creatorWalletState, {
+            sourceKey: 'airtime_bundles',
+            sourceLabel: 'Airtime & Data Bundles',
+            amountUsd: batchNetUsd,
+            referenceId: convId,
+            note: `Swept ${batch.length} bundle session(s) (+$${batchNetUsd.toFixed(2)}) for withdrawal`
+          });
+          airtimeBundleState.conversions.unshift({
+            id: convId,
+            publicationId: batch[0]?.publicationId ?? 'multi-bundle',
+            publicationTitle: `${batch.length} Carrier Bundle Session(s) → Creator Withdrawal`,
+            publicationType: 'multi_publication_batch',
+            carrierCode: 'MULTI_CARRIER',
+            carrierLabel: 'MTN / Telecel / Safaricom Bundles',
+            channel: 'website',
+            sessionsCount: batch.length,
+            watchMinutes: Number((batchWatchSecs / 60).toFixed(1)),
+            bundleMbSpent: Number(batchMb.toFixed(2)),
+            airtimeSpendUsd: Number(batchAirtimeUsd.toFixed(2)),
+            airtimeSpendGhs: Number(batchAirtimeGhs.toFixed(2)),
+            grossRevenueUsd: batchGrossUsd,
+            platformFeeUsd: batchFeeUsd,
+            creatorNetUsd: batchNetUsd,
+            equivalentSol: eqSol,
+            solUsdRate: solRate.usdPerSol,
+            withdrawGhs: Number((batchNetUsd * fxRates.GHS).toFixed(2)),
+            status: 'Verified & Credited',
+            settlementMode: 'verified_treasury_ledger',
+            note: `Swept ${batch.length} carrier session(s) for Creator Account payout.`,
+            createdAt: nowIso
+          });
+          if (airtimeBundleState.conversions.length > 50) airtimeBundleState.conversions.length = 50;
+          airtimeBundleState.lifetimeCreatorRevenueUsd = fromCents(
+            toCents(airtimeBundleState.lifetimeCreatorRevenueUsd) + toCents(batchNetUsd)
+          );
+          saveAirtimeBundleLedgerState(airtimeBundleState);
+          sweptUsd = fromCents(toCents(sweptUsd) + toCents(batchNetUsd));
+        }
+      }
+
+      if (accountKey === 'rewards_ledger' || accountKey === 'all_channels') {
+        const rewardVal = calculateEngagementRewardValue({
+          clicks: rewardsLedgerState.unconvertedClicks,
+          watchSeconds: rewardsLedgerState.unconvertedWatchSeconds,
+          articleReadSeconds: rewardsLedgerState.unconvertedArticleReadSeconds,
+          qualifiedViews: rewardsLedgerState.unconvertedQualifiedViews,
+          platform: 'website'
+        });
+        if (rewardVal.creatorNetUsd >= 0.01) {
+          const convId = `NH24-CNV-${Date.now().toString(36).toUpperCase().slice(-5)}`;
+          const eqSol = Number((rewardVal.creatorNetUsd / Math.max(1, solRate.usdPerSol)).toFixed(4));
+          rewardsLedgerState.conversions.unshift({
+            id: convId,
+            mode: 'accrued',
+            platform: 'website',
+            clicksConverted: rewardsLedgerState.unconvertedClicks,
+            watchMinutesConverted: Number((rewardsLedgerState.unconvertedWatchSeconds / 60).toFixed(1)),
+            watchHoursConverted: Number((rewardsLedgerState.unconvertedWatchSeconds / 3600).toFixed(2)),
+            articleReadMinutesConverted: Number((rewardsLedgerState.unconvertedArticleReadSeconds / 60).toFixed(1)),
+            qualifiedViewsConverted: rewardsLedgerState.unconvertedQualifiedViews,
+            grossUsd: rewardVal.grossUsd,
+            creatorNetUsd: rewardVal.creatorNetUsd,
+            equivalentSol: eqSol,
+            solUsdRate: solRate.usdPerSol,
+            note: 'Converted Website & APK pool for Creator Account payout',
+            createdAt: nowIso
+          });
+          rewardsLedgerState.unconvertedClicks = 0;
+          rewardsLedgerState.unconvertedWatchSeconds = 0;
+          rewardsLedgerState.unconvertedArticleReadSeconds = 0;
+          rewardsLedgerState.unconvertedQualifiedViews = 0;
+          rewardsLedgerState.lifetimeConvertedUsd = fromCents(
+            toCents(rewardsLedgerState.lifetimeConvertedUsd) + toCents(rewardVal.creatorNetUsd)
+          );
+          saveRewardsLedgerState();
+          recordCreatorClaimToTreasury(treasuryLedgerState, {
+            referenceId: convId,
+            amountUsd: rewardVal.creatorNetUsd,
+            sourceLabel: 'Creator Account Withdrawal · Engagement Pool'
+          });
+          creditCreatorWalletFromConnectedAccount(creatorWalletState, {
+            sourceKey: 'rewards_ledger',
+            sourceLabel: 'Website & APK Engagement Pool',
+            amountUsd: rewardVal.creatorNetUsd,
+            referenceId: convId,
+            note: `Converted & swept $${rewardVal.creatorNetUsd.toFixed(2)} for Creator withdrawal`
+          });
+          sweptUsd = fromCents(toCents(sweptUsd) + toCents(rewardVal.creatorNetUsd));
+        }
+      }
+
+      for (const spec of CONNECTED_PLATFORM_META) {
+        if (accountKey !== 'all_channels' && accountKey !== spec.platform) continue;
+        const pRecord = getSyncedPlatformMetric(platformThresholdsState.platforms[spec.platform]);
+        if (!pRecord.enabled) continue;
+        const alreadyCollected = Number((communityState.platformCollectedUsd[spec.platform] ?? 0).toFixed(2));
+        const uncollectedNetUsd = Number(Math.max(0, pRecord.estimatedCreatorUsd - alreadyCollected).toFixed(2));
+        if (uncollectedNetUsd >= 0.01) {
+          const grossUsd = Number((uncollectedNetUsd / (REVENUE_RATES.creatorSharePercent / 100)).toFixed(2));
+          const feeUsd = Number(Math.max(0, grossUsd - uncollectedNetUsd).toFixed(2));
+          communityState.platformCollectedUsd[spec.platform] = Number(
+            (alreadyCollected + uncollectedNetUsd).toFixed(2)
+          );
+          const txRef = `NH24-AW-${spec.platform.toUpperCase().slice(0, 6)}-${Date.now().toString(36).toUpperCase().slice(-4)}`;
+          const alreadyAutoCredited =
+            platformThresholdsState.globalThresholds.autoCreditEligibleClicks &&
+            (spec.platform === 'website' || spec.platform === 'android_apk');
+          if (!alreadyAutoCredited) {
+            creditCreatorWalletFromConnectedAccount(creatorWalletState, {
+              sourceKey: spec.platform,
+              sourceLabel: pRecord.label,
+              amountUsd: uncollectedNetUsd,
+              referenceId: txRef,
+              note: `Swept $${uncollectedNetUsd.toFixed(2)} USD from ${pRecord.label} for withdrawal`
+            });
+          }
+          recordLiveInflowToTreasury(treasuryLedgerState, {
+            referenceId: txRef,
+            grossUsd,
+            processorFeeUsd: feeUsd,
+            creatorNetUsd: uncollectedNetUsd,
+            rail: `platform_${spec.platform}`,
+            currencyLocal: 'USD',
+            amountLocal: uncollectedNetUsd,
+            externalVerified: false,
+            description: `Creator Account Withdrawal ← ${pRecord.label}`
+          });
+          appendMasterInboundTransfer({
+            sourceAccountKey: spec.platform,
+            sourceAccountLabel: pRecord.label,
+            sourceOrigin: pRecord.profileUrl || pRecord.handleOrPageId,
+            grossUsd,
+            feeUsd,
+            netTransferredUsd: uncollectedNetUsd,
+            fxGhsRate: fxRates.GHS,
+            solUsdRate: solRate.usdPerSol,
+            verifiedRealFunds: false,
+            settlementMode: 'verified_treasury_ledger',
+            externalTxRef: txRef,
+            note: `Swept $${uncollectedNetUsd.toFixed(2)} USD from ${pRecord.label} for Creator withdrawal.`,
+            createdAt: nowIso
+          });
+          sweptUsd = fromCents(toCents(sweptUsd) + toCents(uncollectedNetUsd));
+        }
+      }
+
+      if (sweptUsd > 0) {
+        reconcileStrictRealBalances(true, false);
+        saveMotherAppState(motherAppState);
+        saveCommunityAndSyndicationState(communityState);
+        savePlatformThresholdsState();
+        saveRevenueEngineState();
+        saveMonetizationState();
+        saveTreasuryLedgerState(treasuryLedgerState);
+        saveCreatorWalletState(creatorWalletState);
+      }
+
+      const walletAvailableUsd = getCreatorWalletBalanceUsd(creatorWalletState);
+      if (walletAvailableUsd < 0.01) {
+        return {
+          statusCode: 400,
+          body: {
+            error: `No withdrawable funds on ${accountKey.replace(/_/g, ' ')} and Creator Wallet is $0.00. Gather views, clicks, or fan support first.`
+          }
+        };
+      }
+
+      const accountBucketCreditedUsd = Number(
+        (creatorWalletState.sourceBuckets[accountKey]?.totalTransferredUsd ?? 0).toFixed(2)
+      );
+      const defaultAccountWithdrawal =
+        requestedUsd !== undefined
+          ? Math.min(walletAvailableUsd, requestedUsd)
+          : accountKey === 'all_channels'
+            ? walletAvailableUsd
+            : sweptUsd >= 0.01
+              ? Math.min(walletAvailableUsd, sweptUsd)
+              : accountBucketCreditedUsd >= 0.01
+                ? Math.min(walletAvailableUsd, accountBucketCreditedUsd)
+                : walletAvailableUsd;
+
+      if (defaultAccountWithdrawal < 0.01) {
+        return {
+          statusCode: 400,
+          body: {
+            error: `Enter an amount of at least $0.01 USD (Creator Wallet holds $${walletAvailableUsd.toFixed(2)} USD available).`
+          }
+        };
+      }
+
+      const wdRes = await executeUnifiedOwnerWithdrawal({
+        methodId: typeof body.methodId === 'string' ? body.methodId : undefined,
+        amountUsd: Number(defaultAccountWithdrawal.toFixed(2)),
+        sourceScope: accountKey,
+        note:
+          typeof body.note === 'string' && body.note.trim()
+            ? body.note.trim().slice(0, 140)
+            : `Creator Account Withdrawal (${accountKey.replace(/_/g, ' ')})`,
+        idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : undefined,
+        viaRevenueHub: false,
+        requireLiveGateway: Boolean(body.requireLiveGateway)
+      });
+
+      if (wdRes.statusCode >= 400) return wdRes;
+
+      const [profileDashboard, ownerPayouts, rewardsPayload] = await Promise.all([
+        buildCreatorProfileDashboardPayload(baseUrl),
+        buildOwnerPayoutsPayload(),
+        buildRewardsSummaryPayload()
+      ]);
+
+      return {
+        statusCode: wdRes.statusCode,
+        body: {
+          ...wdRes.body,
+          accountKey,
+          sweptUsd,
+          profileDashboard,
+          ownerPayouts,
+          rewards: rewardsPayload,
+          platformThresholds: buildPlatformThresholdsPayload(baseUrl),
+          creatorEarnings: buildCreatorEarningsOverviewPayload(
+            creatorEarningsState,
+            buildCreatorOverviewArgs(solRate.usdPerSol)
+          ),
+          monetizationSummary: getMonetizationSummaryPayload(),
+          revenueEngine: buildRevenueEnginePayload()
+        }
+      };
+    });
+
+    res.status(result.statusCode).json(result.body);
+  });
+
+  // =========================================================================
+  // 20. ANNUAL iOS-STYLE OTA & HYDROGEN AI 4 AUTO-UPDATE SYSTEM
+  // =========================================================================
+  function buildAutoUpdateResponsePayload() {
+    const nowMs = Date.now();
+    const nextMs = new Date(autoUpdateState.otaPipeline.nextScheduledAnnualAt).getTime();
+    const msRemaining = Math.max(0, nextMs - nowMs);
+    const daysUntilNextAnnualRollover = Math.ceil(msRemaining / (24 * 60 * 60 * 1000));
+    return {
+      ...autoUpdateState,
+      serverUtcNow: new Date(nowMs).toISOString(),
+      daysUntilNextAnnualRollover
+    };
+  }
+
+  async function runAnnualRolloverCheck(triggerSource: AutoUpdateTriggerSource) {
+    if (!isAnnualRolloverDue(autoUpdateState)) return null;
+    const alertsOverview = getSanitizedAlertStatusPayload();
+    const { release } = await executeSystemAutoUpdate({
+      state: autoUpdateState,
+      mode: 'annual_rollover',
+      triggerSource,
+      articleCount: getAllArticles().length,
+      reelsCount: getAllReelsCatalog().length,
+      subscribersCount: alertsOverview.subscriberCount,
+      primaryDomain: domainConfig.primaryDomain
+    });
+    pushCreatorNotification({
+      type: 'verified_settlement',
+      severity: 'info',
+      title: `Annual System Update Installed: ${release.osVersion}`,
+      message: `${release.summaryNote} Service Worker cache rotated to ${release.swCacheVersion}.`,
+      metricDate: new Date().toISOString().slice(0, 10),
+      actualAmountUsd: 0,
+      verifiedRealFunds: true,
+      referenceId: release.id
+    });
+    return release;
+  }
+
+  app.get('/api/auto-update/status', async (_req: Request, res: Response) => {
+    const lastMs = new Date(autoUpdateState.otaPipeline.lastCheckedAt || 0).getTime();
+    if (Date.now() - lastMs > 60 * 60 * 1000) {
+      await checkForSystemUpdates(autoUpdateState);
+    }
+    res.json(buildAutoUpdateResponsePayload());
+  });
+
+  app.post('/api/auto-update/settings', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (typeof body.automaticUpdatesEnabled === 'boolean') {
+      autoUpdateState.settings.automaticUpdatesEnabled = body.automaticUpdatesEnabled;
+    }
+    if (typeof body.autoDownloadAndStage === 'boolean') {
+      autoUpdateState.settings.autoDownloadAndStage = body.autoDownloadAndStage;
+    }
+    if (typeof body.autoSecurityResponses === 'boolean') {
+      autoUpdateState.settings.autoSecurityResponses = body.autoSecurityResponses;
+    }
+    if (typeof body.hydrogenAi4AutonomousAudit === 'boolean') {
+      autoUpdateState.settings.hydrogenAi4AutonomousAudit = body.hydrogenAi4AutonomousAudit;
+    }
+    const validChannels: AutoUpdateChannel[] = ['production_stable', 'rapid_security', 'hydrogen_preview'];
+    if (typeof body.releaseChannel === 'string' && validChannels.includes(body.releaseChannel as AutoUpdateChannel)) {
+      autoUpdateState.settings.releaseChannel = body.releaseChannel as AutoUpdateChannel;
+    }
+    if (body.annualRolloverMonth !== undefined) {
+      const m = Number(body.annualRolloverMonth);
+      if (Number.isFinite(m) && m >= 1 && m <= 12) {
+        autoUpdateState.settings.annualRolloverMonth = Math.round(m);
+      }
+    }
+    if (body.annualRolloverDay !== undefined) {
+      const d = Number(body.annualRolloverDay);
+      if (Number.isFinite(d) && d >= 1 && d <= 28) {
+        autoUpdateState.settings.annualRolloverDay = Math.round(d);
+      }
+    }
+    if (typeof body.preferredWindowUtc === 'string' && /^\d{2}:\d{2}$/.test(body.preferredWindowUtc.trim())) {
+      autoUpdateState.settings.preferredWindowUtc = body.preferredWindowUtc.trim();
+    }
+
+    autoUpdateState.otaPipeline.nextScheduledAnnualAt = computeNextAnnualScheduleIso(
+      autoUpdateState.currentRelease.releaseYear,
+      autoUpdateState.settings
+    );
+    saveAutoUpdateState(autoUpdateState);
+
+    res.json({
+      autoUpdate: buildAutoUpdateResponsePayload(),
+      message: `Saved iOS-style OTA & Hydrogen AI 4 auto-update schedule (${autoUpdateState.settings.automaticUpdatesEnabled ? 'Automatic Annual Updates ON' : 'Manual Approval Only'}).`
+    });
+  });
+
+  app.post('/api/auto-update/check', async (_req: Request, res: Response) => {
+    const autoInstalled = await runAnnualRolloverCheck('scheduled_annual_cron');
+    await checkForSystemUpdates(autoUpdateState);
+    res.json({
+      autoUpdate: buildAutoUpdateResponsePayload(),
+      autoInstalledRelease: autoInstalled,
+      message: autoInstalled
+        ? `Automatic annual rollover executed: ${autoInstalled.osVersion} (${autoInstalled.releaseYear}) installed.`
+        : `Checked OTA feed: ${autoUpdateState.otaPipeline.pendingOsVersion} (${autoUpdateState.otaPipeline.pendingTargetYear}) scheduled for ${autoUpdateState.otaPipeline.nextScheduledAnnualAt.slice(0, 10)}.`
+    });
+  });
+
+  app.post('/api/auto-update/install', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as {
+      mode?: 'annual_rollover' | 'ota_patch' | 'rapid_security';
+      targetYear?: number;
+    };
+    const mode =
+      body.mode === 'annual_rollover' || body.mode === 'rapid_security' ? body.mode : 'ota_patch';
+    const targetYearOverride =
+      typeof body.targetYear === 'number' && Number.isFinite(body.targetYear) && body.targetYear >= 2026 && body.targetYear <= 2100
+        ? Math.round(body.targetYear)
+        : undefined;
+
+    const alertsOverview = getSanitizedAlertStatusPayload();
+    const { release } = await executeSystemAutoUpdate({
+      state: autoUpdateState,
+      mode,
+      triggerSource: mode === 'rapid_security' ? 'rapid_security_response' : 'manual_ota_install',
+      targetYearOverride,
+      articleCount: getAllArticles().length,
+      reelsCount: getAllReelsCatalog().length,
+      subscribersCount: alertsOverview.subscriberCount,
+      primaryDomain: domainConfig.primaryDomain
+    });
+
+    pushCreatorNotification({
+      type: 'verified_settlement',
+      severity: 'info',
+      title: `OTA System Update Installed: ${release.osVersion}`,
+      message: `${release.summaryNote} Build ${release.buildNumber} verified.`,
+      metricDate: new Date().toISOString().slice(0, 10),
+      actualAmountUsd: 0,
+      verifiedRealFunds: true,
+      referenceId: release.id
+    });
+
+    res.status(201).json({
+      autoUpdate: buildAutoUpdateResponsePayload(),
+      release,
+      message: `${release.osVersion} (Build ${release.buildNumber}) installed cleanly across website metadata, PWA cache, and release ledger.`
+    });
+  });
+
+  app.post('/api/auto-update/hydrogen-audit', async (_req: Request, res: Response) => {
+    const alertsOverview = getSanitizedAlertStatusPayload();
+    const audit = await runHydrogenAi4SystemAudit({
+      state: autoUpdateState,
+      articleCount: getAllArticles().length,
+      reelsCount: getAllReelsCatalog().length,
+      subscribersCount: alertsOverview.subscriberCount,
+      primaryDomain: domainConfig.primaryDomain
+    });
+
+    autoUpdateState.otaPipeline.hydrogenAi4Status = audit.status;
+    autoUpdateState.otaPipeline.hydrogenAi4Detail = audit.detail;
+    if (audit.brief) {
+      autoUpdateState.otaPipeline.hydrogenAi4Brief = audit.brief;
+      autoUpdateState.otaPipeline.hydrogenAi4BriefGeneratedAt = new Date().toISOString();
+    }
+    saveAutoUpdateState(autoUpdateState);
+
+    res.status(audit.ok ? 200 : audit.status === 'key_not_configured' ? 200 : 502).json({
+      autoUpdate: buildAutoUpdateResponsePayload(),
+      audit,
+      message: audit.detail
+    });
+  });
+
   // Vite dev middleware or production static assets
   if (!isProduction) {
     const vite = await createViteServer({
@@ -17645,6 +18779,11 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`News Hub 24+ server listening on http://0.0.0.0:${PORT}`);
+    void runAnnualRolloverCheck('boot_year_rollover');
+    const annualUpdateScheduler = setInterval(() => {
+      void runAnnualRolloverCheck('scheduled_annual_cron');
+    }, 60 * 60 * 1000);
+    annualUpdateScheduler.unref();
   });
 }
 

@@ -1,13 +1,16 @@
 import {
   ArrowUpRight,
+  Check,
   CheckCircle2,
   Coins,
+  Copy,
   Eye,
   Film,
   MousePointerClick,
   Pause,
   Play,
   RotateCcw,
+  Share2,
   SkipForward,
   Smartphone,
   Trash2,
@@ -164,6 +167,7 @@ export function VideoReelsHubSection({
   const [lastSliceSec, setLastSliceSec] = useState<number>(0);
   const [withdrawing, setWithdrawing] = useState<boolean>(false);
   const [withdrawFeedback, setWithdrawFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [copiedFbReelLink, setCopiedFbReelLink] = useState<boolean>(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoElRef = useRef<HTMLVideoElement | null>(null);
@@ -790,6 +794,54 @@ export function VideoReelsHubSection({
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <a
+                        href={`https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(
+                          `${typeof window !== 'undefined' ? window.location.origin : ''}/?reel=${encodeURIComponent(
+                            activeReel.id
+                          )}&utm_source=facebook&platform=meta_facebook#video-hub`
+                        )}&quote=${encodeURIComponent(activeReel.title)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() => {
+                          void onRecordClick(
+                            'ad_link',
+                            activePlatform,
+                            activeReel.id,
+                            `Facebook Share: ${activeReel.title}`
+                          );
+                          setStatusNote(
+                            `Shared "${activeReel.title.slice(0, 42)}" to linked Facebook account with monetized UTM tracking.`
+                          );
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-[#1877F2] hover:bg-[#1565D8] rounded-md transition-colors whitespace-nowrap"
+                      >
+                        <Share2 className="w-3.5 h-3.5" />
+                        <span>Monetize on Facebook</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const fbReelUrl = `${window.location.origin}/?reel=${encodeURIComponent(
+                            activeReel.id
+                          )}&utm_source=facebook&platform=meta_facebook#video-hub`;
+                          void navigator.clipboard
+                            ?.writeText(fbReelUrl)
+                            .then(() => {
+                              setCopiedFbReelLink(true);
+                              setStatusNote(`Copied tracked Facebook Reel link for "${activeReel.title.slice(0, 38)}".`);
+                              window.setTimeout(() => setCopiedFbReelLink(false), 2200);
+                            })
+                            .catch(() => {});
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#141413] dark:text-[#F5F3EE] bg-[#F5F2EB] dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:border-[#141413] dark:hover:border-[#F5F3EE] transition-colors whitespace-nowrap"
+                      >
+                        {copiedFbReelLink ? (
+                          <Check className="w-3.5 h-3.5 text-[#14532D] dark:text-[#4ADE80]" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>{copiedFbReelLink ? 'FB Link Copied' : 'Copy FB Link'}</span>
+                      </button>
                       <button
                         type="button"
                         onClick={handleSponsorCtaClick}

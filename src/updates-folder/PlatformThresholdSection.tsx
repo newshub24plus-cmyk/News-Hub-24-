@@ -3,16 +3,19 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  ExternalLink,
   Globe,
   Link2,
   RefreshCw,
+  Send,
   Settings2,
+  Share2,
   SlidersHorizontal,
   Target,
   TrendingUp
 } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
-import type { VideoReelItem } from '../data/newsData';
+import type { NewsArticle, VideoReelItem } from '../data/newsData';
 
 export type ConnectedVideoPlatform =
   | 'website'
@@ -42,6 +45,9 @@ export interface ConnectedPlatformThresholdItem {
   thresholdReached: boolean;
   connectionStatus: 'native_live' | 'utm_webhook_ready' | 'meta_graph_live';
   handleOrPageId: string;
+  profileUrl?: string;
+  linkedAt?: string;
+  verifiedTitle?: string;
   lastSyncSource: string;
   lastEventAt: string | null;
   trackingLink: string;
@@ -109,7 +115,17 @@ export interface PlatformThresholdsResponse {
   crossings: ThresholdCrossingItem[];
   recentTelemetry: PlatformTelemetryItem[];
   recentCollections?: RevenueCollectionBatchItem[];
+  facebookAccount?: {
+    url: string;
+    handleOrPageId: string;
+    linkedAt: string | null;
+    verifiedTitle: string | null;
+    metaGraphLive: boolean;
+    oauthConfigured: boolean;
+    oauthCallbackUrl: string;
+  };
   metaIntegration: {
+    metaAppIdConfigured?: boolean;
     metaAppSecretConfigured: boolean;
     metaGraphTokenConfigured: boolean;
     metaPageIdConfigured: boolean;
@@ -121,6 +137,7 @@ export interface PlatformThresholdsResponse {
 interface PlatformThresholdSectionProps {
   data: PlatformThresholdsResponse | null;
   reels: VideoReelItem[];
+  articles?: NewsArticle[];
   onDataUpdated: (payload: {
     platformThresholds: PlatformThresholdsResponse;
     revenueEngine?: unknown;
@@ -145,12 +162,24 @@ function formatShortTime(iso: string): string {
 export function PlatformThresholdSection({
   data,
   reels,
+  articles = [],
   onDataUpdated
 }: PlatformThresholdSectionProps) {
   const [groupFilter, setGroupFilter] = useState<GroupFilter>('all');
   const [showGlobalEditor, setShowGlobalEditor] = useState<boolean>(false);
   const [editingPlatform, setEditingPlatform] = useState<ConnectedVideoPlatform | null>(null);
   const [logTab, setLogTab] = useState<'crossings' | 'telemetry'>('crossings');
+
+  // Linked Facebook Profile & Monetization State
+  const [facebookUrlInput, setFacebookUrlInput] = useState<string>(
+    'https://www.facebook.com/share/1FSPRRqWKy/?mibextid=wwXIfr'
+  );
+  const [linkingFacebook, setLinkingFacebook] = useState<boolean>(false);
+  const [connectingFbOAuth, setConnectingFbOAuth] = useState<boolean>(false);
+  const [fbShareTargetType, setFbShareTargetType] = useState<'story' | 'reel'>('story');
+  const [fbShareStorySlug, setFbShareStorySlug] = useState<string>(articles[0]?.slug ?? '');
+  const [fbShareReelId, setFbShareReelId] = useState<string>(reels[0]?.id ?? '');
+  const [withdrawingPlatformKey, setWithdrawingPlatformKey] = useState<string | null>(null);
 
   // Global config form state
   const [globalClickInput, setGlobalClickInput] = useState<string>('15000');
@@ -179,6 +208,24 @@ export function PlatformThresholdSection({
   const [collectingRevenue, setCollectingRevenue] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (data?.facebookAccount?.url) {
+      setFacebookUrlInput(data.facebookAccount.url);
+    }
+  }, [data?.facebookAccount?.url]);
+
+  useEffect(() => {
+    if (!fbShareStorySlug && articles.length > 0) {
+      setFbShareStorySlug(articles[0].slug);
+    }
+  }, [articles, fbShareStorySlug]);
+
+  useEffect(() => {
+    if (!fbShareReelId && reels.length > 0) {
+      setFbShareReelId(reels[0].id);
+    }
+  }, [reels, fbShareReelId]);
 
   useEffect(() => {
     if (!data?.globalThresholds) return;
@@ -433,6 +480,153 @@ export function PlatformThresholdSection({
     }
   };
 
+  const handleLinkFacebookAccount = async (e: FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    const trimmed = facebookUrlInput.trim();
+    if (!trimmed) {
+      setFeedback({ type: 'error', text: 'Enter your Facebook profile or share URL to link.' });
+      return;
+    }
+    setLinkingFacebook(true);
+    try {
+      const res = await fetch('/api/platforms/facebook/link', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ facebookUrl: trimmed })
+      });
+      const payload = await res.json();
+      if (!res.ok) throw new Error(payload.error || 'Could not link Facebook account.');
+      if (payload.platformThresholds) {
+        onDataUpdated({ platformThresholds: payload.platformThresholds });
+      }
+      setFeedback({ type: 'success', text: payload.message as string });
+    } catch (err: unknown) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to link Facebook account.'
+      });
+    } finally {
+      setLinkingFacebook(false);
+    }
+  };
+
+  const handleConnectFacebookOAuth = async () => {
+    setFeedback(null);
+    setConnectingFbOAuth(true);
+    try {
+      const res = await fetch('/api/auth/facebook/url');
+      const payload = await res.json();
+      if (!res.ok) {
+        throw new Error(payload.error || 'Meta OAuth credentials are not configured yet.');
+      }
+      if (payload.url) {
+        const popup = window.open(payload.url as string, 'nh24_fb_oauth', 'width=600,height=700');
+        const onMsg = (evt: MessageEvent) => {
+          if (evt.data && evt.data.type === 'OAUTH_AUTH_SUCCESS' && evt.data.provider === 'facebook') {
+            window.removeEventListener('message', onMsg);
+            fetch('/api/platform-thresholds')
+              .then((r) => (r.ok ? r.json() : null))
+              .then((fresh) => {
+                if (fresh) onDataUpdated({ platformThresholds: fresh as PlatformThresholdsResponse });
+              })
+              .catch(() => {});
+            setFeedback({
+              type: 'success',
+              text: 'Facebook Meta OAuth connection verified and synced.'
+            });
+          }
+        };
+        window.addEventListener('message', onMsg);
+        if (!popup) {
+          setFeedback({
+            type: 'error',
+            text: 'Allow popups for this site or open the Facebook OAuth authorization URL directly.'
+          });
+        }
+      }
+    } catch (err: unknown) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to start Facebook OAuth flow.'
+      });
+    } finally {
+      setConnectingFbOAuth(false);
+    }
+  };
+
+  const handleWithdrawCreatorAccount = async (accountKey: string, label: string) => {
+    if (withdrawingPlatformKey) return;
+    setFeedback(null);
+    setWithdrawingPlatformKey(accountKey);
+    try {
+      const idempotencyKey =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `plat-wd-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const res = await fetch('/api/creator/accounts/withdraw', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountKey, idempotencyKey })
+      });
+      const payload = await res.json();
+      if (!res.ok) {
+        throw new Error(payload.error || `Unable to withdraw ${label} creator account.`);
+      }
+      if (payload.platformThresholds) {
+        onDataUpdated({
+          platformThresholds: payload.platformThresholds,
+          revenueEngine: payload.revenueEngine,
+          monetizationSummary: payload.monetizationSummary,
+          ownerPayouts: payload.ownerPayouts
+        });
+      }
+      setFeedback({
+        type: 'success',
+        text: (payload.message as string) || `Withdrew ${label} funds to your preferred external account.`
+      });
+    } catch (err: unknown) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : `Unable to withdraw ${label}.`
+      });
+    } finally {
+      setWithdrawingPlatformKey(null);
+    }
+  };
+
+  const linkedFbRecord = platforms.find((p) => p.platform === 'meta_facebook');
+  const linkedFacebookUrl =
+    data?.facebookAccount?.url ||
+    linkedFbRecord?.profileUrl ||
+    'https://www.facebook.com/share/1FSPRRqWKy/?mibextid=wwXIfr';
+  const siteOrigin =
+    typeof window !== 'undefined' ? window.location.origin : 'https://newshub24plus.com';
+  const monetizedFacebookLink =
+    fbShareTargetType === 'reel' && fbShareReelId
+      ? `${siteOrigin}/?reel=${encodeURIComponent(fbShareReelId)}&utm_source=facebook&platform=meta_facebook#video-hub`
+      : fbShareStorySlug
+        ? `${siteOrigin}/?story=${encodeURIComponent(fbShareStorySlug)}&utm_source=facebook&platform=meta_facebook`
+        : `${siteOrigin}/?utm_source=facebook&platform=meta_facebook#video-hub`;
+
+  const logFacebookShareSyndication = async () => {
+    const chosenArticle = articles.find((a) => a.slug === fbShareStorySlug) ?? articles[0];
+    if (!chosenArticle) return;
+    try {
+      await fetch('/api/community/syndicate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          articleId: chosenArticle.id,
+          platforms: ['facebook'],
+          note: `Monetized Facebook share → ${linkedFacebookUrl}`
+        })
+      });
+    } catch {
+      // Non-blocking syndication log
+    }
+  };
+
   const webhookUrl =
     platforms[0]?.webhookUrl ||
     (typeof window !== 'undefined'
@@ -603,6 +797,202 @@ export function PlatformThresholdSection({
             </div>
           </form>
         )}
+
+        {/* Linked Facebook Account & Content Monetization Panel */}
+        <div className="p-5 sm:p-6 bg-[#FBF9F5] dark:bg-[#171715] border border-[#DFDBD2] dark:border-[#2C2A26] rounded-md space-y-5">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-[#E5E2DC] dark:border-[#2C2A26]">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                <span className="px-2 py-0.5 rounded-sm bg-[#ECFDF5] dark:bg-[#064E3B]/40 text-[#065F46] dark:text-[#34D399] font-semibold">
+                  FACEBOOK ACCOUNT LINKED &amp; MONETIZING
+                </span>
+                {data?.facebookAccount?.verifiedTitle && (
+                  <span className="text-[#141413] dark:text-[#F5F3EE] font-semibold">
+                    {data.facebookAccount.verifiedTitle}
+                  </span>
+                )}
+              </div>
+              <h3 className="font-serif text-lg sm:text-xl font-bold text-[#141413] dark:text-[#F5F3EE]">
+                Linked Facebook Creator Account &amp; Share Monetizer
+              </h3>
+              <p className="text-xs text-[#57534E] dark:text-[#A8A29E]">
+                Profile:{' '}
+                <a
+                  href={linkedFacebookUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-mono underline text-[#141413] dark:text-[#F5F3EE] hover:text-[#991B1B]"
+                >
+                  {linkedFacebookUrl}
+                </a>
+                {' · '}
+                <span className="font-mono text-[#065F46] dark:text-[#34D399]">
+                  {linkedFbRecord?.clicks ?? 0} clicks · {(linkedFbRecord?.watchHours ?? 0).toFixed(2)}h watch · ${(linkedFbRecord?.estimatedCreatorUsd ?? 0).toFixed(2)} net
+                </span>
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <a
+                href={linkedFacebookUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-white dark:bg-[#141413] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] hover:border-[#141413] whitespace-nowrap"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Open Facebook</span>
+              </a>
+              <button
+                type="button"
+                disabled={connectingFbOAuth}
+                onClick={() => void handleConnectFacebookOAuth()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-white dark:bg-[#141413] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] hover:border-[#991B1B] disabled:opacity-50 whitespace-nowrap"
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                <span>{connectingFbOAuth ? 'Connecting…' : 'Connect Meta OAuth'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={withdrawingPlatformKey !== null}
+                onClick={() => void handleWithdrawCreatorAccount('meta_facebook', 'Facebook Creator Account')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C] rounded-md disabled:opacity-50 whitespace-nowrap"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>
+                  {withdrawingPlatformKey === 'meta_facebook'
+                    ? 'Withdrawing…'
+                    : 'Withdraw Facebook Account'}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            {/* Left: Update / Re-link Facebook Account URL */}
+            <form onSubmit={handleLinkFacebookAccount} className="space-y-2.5">
+              <label
+                htmlFor="fb-account-link-input"
+                className="block text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]"
+              >
+                Linked Facebook Profile / Page / Share URL
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  id="fb-account-link-input"
+                  type="text"
+                  value={facebookUrlInput}
+                  onChange={(e) => setFacebookUrlInput(e.target.value)}
+                  placeholder="https://www.facebook.com/share/..."
+                  className="flex-1 px-3 py-2 text-xs font-mono bg-white dark:bg-[#141413] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE]"
+                />
+                <button
+                  type="submit"
+                  disabled={linkingFacebook}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-[#141413] hover:bg-[#292524] dark:bg-[#F5F3EE] dark:text-[#141413] rounded-md disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  {linkingFacebook ? 'Linking…' : 'Update Facebook Link'}
+                </button>
+              </div>
+              <p className="text-[11px] text-[#57534E] dark:text-[#A8A29E]">
+                Visitors clicking stories or reels shared to this Facebook account automatically credit 70% creator revenue into Meta Facebook &amp; your Creator Wallet.
+              </p>
+            </form>
+
+            {/* Right: Monetize & Share Any Story or Reel on Facebook */}
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]">
+                  Generate Tracked Monetization Link for Facebook
+                </span>
+                <div className="inline-flex items-center gap-1 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setFbShareTargetType('story')}
+                    className={`px-2 py-0.5 rounded-sm border ${
+                      fbShareTargetType === 'story'
+                        ? 'bg-[#141413] text-white border-[#141413] dark:bg-[#F5F3EE] dark:text-[#141413]'
+                        : 'bg-white dark:bg-[#141413] text-[#57534E] border-[#D6D1C7] dark:border-[#3A3732]'
+                    }`}
+                  >
+                    Story Dispatch
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFbShareTargetType('reel')}
+                    className={`px-2 py-0.5 rounded-sm border ${
+                      fbShareTargetType === 'reel'
+                        ? 'bg-[#141413] text-white border-[#141413] dark:bg-[#F5F3EE] dark:text-[#141413]'
+                        : 'bg-white dark:bg-[#141413] text-[#57534E] border-[#D6D1C7] dark:border-[#3A3732]'
+                    }`}
+                  >
+                    Video Reel
+                  </button>
+                </div>
+              </div>
+
+              {fbShareTargetType === 'story' ? (
+                <select
+                  aria-label="Select story to monetize on Facebook"
+                  value={fbShareStorySlug}
+                  onChange={(e) => setFbShareStorySlug(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white dark:bg-[#141413] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE]"
+                >
+                  {articles.map((art) => (
+                    <option key={art.id} value={art.slug}>
+                      {art.category} · {art.title}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <select
+                  aria-label="Select video reel to monetize on Facebook"
+                  value={fbShareReelId}
+                  onChange={(e) => setFbShareReelId(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white dark:bg-[#141413] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE]"
+                >
+                  {reels.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.category} · {r.title}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <code className="flex-1 min-w-0 truncate px-2.5 py-1.5 text-[11px] font-mono bg-white dark:bg-[#141413] border border-[#E5E2DC] dark:border-[#2C2A26] rounded text-[#44403C] dark:text-[#D6D3CD]">
+                  {monetizedFacebookLink}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => void handleCopy('fb-monetized-url', monetizedFacebookLink)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-white dark:bg-[#141413] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] hover:border-[#141413] whitespace-nowrap"
+                >
+                  {copiedKey === 'fb-monetized-url' ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-[#065F46]" />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Copy Monetized Link</span>
+                    </>
+                  )}
+                </button>
+                <a
+                  href={`https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(monetizedFacebookLink)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => void logFacebookShareSyndication()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#14532D] hover:bg-[#166534] rounded-md whitespace-nowrap"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>Share &amp; Monetize on Facebook</span>
+                </a>
+              </div>
+            </div>
+          </div>
+        </div>
 
         {/* 4-Column Threshold KPI Strip */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -808,7 +1198,7 @@ export function PlatformThresholdSection({
                     </td>
 
                     <td className="py-3.5 px-4 text-right">
-                      <div className="inline-flex items-center gap-1.5">
+                      <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
                         <button
                           type="button"
                           onClick={() => void handleCopy(`utm:${item.platform}`, item.trackingLink)}
@@ -834,6 +1224,15 @@ export function PlatformThresholdSection({
                         >
                           <Settings2 className="w-3 h-3" />
                           Rule
+                        </button>
+                        <button
+                          type="button"
+                          disabled={withdrawingPlatformKey !== null}
+                          onClick={() => void handleWithdrawCreatorAccount(item.platform, item.shortLabel)}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C] text-white rounded disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <Send className="w-3 h-3" />
+                          <span>{withdrawingPlatformKey === item.platform ? 'Paying…' : 'Withdraw'}</span>
                         </button>
                       </div>
                     </td>

@@ -1723,7 +1723,93 @@ export async function loadCreatorProfileSnapshotFromFirestore(
   }
 }
 
+// =========================================================================
+// 13. SYSTEM ANNUAL UPDATES & HYDROGEN AI 4 RELEASE LEDGER
+// =========================================================================
 
+export interface SystemAnnualUpdateFirestore {
+  id: string;
+  ownerUid: string;
+  osVersion: string;
+  buildNumber: string;
+  releaseYear: number;
+  codename: string;
+  aiEngineModel: string;
+  triggerSource:
+    | 'scheduled_annual_cron'
+    | 'manual_ota_install'
+    | 'rapid_security_response'
+    | 'boot_year_rollover';
+  sha256Digest: string;
+  swCacheVersion: string;
+  tasksCompleted: string[];
+  summaryNote: string;
+  createdAt?: Timestamp | string;
+}
 
+export async function syncSystemAnnualUpdateToFirestore(
+  user: User,
+  release: Omit<SystemAnnualUpdateFirestore, 'ownerUid' | 'createdAt'>
+): Promise<boolean> {
+  if (!isAgencyAdminUser(user)) return false;
+  const rawId = sanitizeDocId(release.id, 'rel');
+  const docId = rawId.length >= 4 ? rawId : `rel-${rawId}`;
+  const path = `system_annual_updates/${docId}`;
+  const docRef = doc(db, 'system_annual_updates', docId);
+  try {
+    const existing = await getDoc(docRef);
+    if (existing.exists()) return true;
+    const validSha = /^[a-f0-9]{64}$/.test(release.sha256Digest)
+      ? release.sha256Digest
+      : '0'.repeat(64);
+    const boundedTasks = (release.tasksCompleted.length > 0 ? release.tasksCompleted : ['Annual OS rollout'])
+      .slice(0, 12)
+      .map((t) => clampBoundedStr(t, 2, 100, 'System check'));
+    await setDoc(docRef, {
+      id: docId,
+      ownerUid: user.uid,
+      osVersion: clampBoundedStr(release.osVersion, 3, 48, 'NewsHub OS 26.0'),
+      buildNumber: clampBoundedStr(release.buildNumber, 3, 32, '26L0101'),
+      releaseYear: Math.max(2024, Math.min(2100, Math.round(release.releaseYear))),
+      codename: clampBoundedStr(release.codename, 2, 80, 'Hydrogen Horizon'),
+      aiEngineModel: clampBoundedStr(release.aiEngineModel, 4, 64, 'gemini-4-hydrogen'),
+      triggerSource: release.triggerSource,
+      sha256Digest: validSha,
+      swCacheVersion: clampBoundedStr(release.swCacheVersion, 4, 64, 'nh24-standalone-v1'),
+      tasksCompleted: boundedTasks,
+      summaryNote: clampBoundedStr(
+        release.summaryNote,
+        4,
+        400,
+        'Annual iOS-style OTA & Hydrogen AI 4 update completed.'
+      ),
+      createdAt: serverTimestamp()
+    });
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
 
-
+export async function loadSystemAnnualUpdatesFromFirestore(): Promise<SystemAnnualUpdateFirestore[]> {
+  const path = 'system_annual_updates';
+  try {
+    const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(20));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const raw = d.data() as SystemAnnualUpdateFirestore;
+      const createdIso =
+        raw.createdAt && typeof raw.createdAt === 'object' && 'toDate' in raw.createdAt
+          ? raw.createdAt.toDate().toISOString()
+          : typeof raw.createdAt === 'string'
+            ? raw.createdAt
+            : new Date().toISOString();
+      return {
+        ...raw,
+        createdAt: createdIso
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}

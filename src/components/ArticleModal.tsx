@@ -9,6 +9,7 @@ import {
   ExternalLink,
   Film,
   Globe,
+  Headphones,
   HelpCircle,
   Lightbulb,
   Pause,
@@ -80,8 +81,9 @@ export function ArticleModal({
   const [quickFollowNotice, setQuickFollowNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const scrollBodyRef = useRef<HTMLDivElement | null>(null);
 
-  // Web Speech API ('Listen to Article') state
+  // Web Speech API ('Audio Summary' & 'Listen to Article') state
   const [speechSupported, setSpeechSupported] = useState(false);
+  const [speechMode, setSpeechMode] = useState<'summary' | 'full'>('full');
   const [speechStatus, setSpeechStatus] = useState<'idle' | 'playing' | 'paused'>('idle');
   const [speechVoices, setSpeechVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [selectedVoiceUri, setSelectedVoiceUri] = useState<string>('');
@@ -90,6 +92,7 @@ export function ArticleModal({
   const [speechError, setSpeechError] = useState<string | null>(null);
   const speechSessionRef = useRef<number>(0);
   const activeSegmentRef = useRef<number>(-1);
+  const speechModeRef = useRef<'summary' | 'full'>('full');
   const speechRateRef = useRef<number>(1);
   const selectedVoiceUriRef = useRef<string>('');
   const speechVoicesRef = useRef<SpeechSynthesisVoice[]>([]);
@@ -106,16 +109,93 @@ export function ArticleModal({
     speechVoicesRef.current = speechVoices;
   }, [speechVoices]);
 
-  const speechSegments = useMemo(() => {
+  const extractedKeyPoints = useMemo(() => {
     if (!article) return [];
-    const list: Array<{ label: string; text: string; paragraphIndex: number | null }> = [
+    const seen = new Set<string>();
+    const normalize = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    if (article.deck) seen.add(normalize(article.deck));
+
+    const points: string[] = [];
+    const pickFirstSentence = (para: string): string => {
+      const cleaned = para.replace(/\s+/g, ' ').trim();
+      const match = cleaned.match(/^.+?[.!?](?=\s|$)/);
+      return (match ? match[0] : cleaned).trim();
+    };
+
+    const candidateIndices = Array.from(
+      new Set(
+        article.paragraphs.length <= 3
+          ? article.paragraphs.map((_, idx) => idx)
+          : [0, Math.floor(article.paragraphs.length / 2), article.paragraphs.length - 1]
+      )
+    );
+
+    for (const idx of candidateIndices) {
+      const para = article.paragraphs[idx];
+      if (!para) continue;
+      const sentence = pickFirstSentence(para);
+      const norm = normalize(sentence);
+      if (sentence.length >= 24 && !seen.has(norm)) {
+        seen.add(norm);
+        points.push(sentence);
+      }
+      if (points.length >= 3) break;
+    }
+
+    if (points.length < 3) {
+      for (const para of article.paragraphs) {
+        const sentence = pickFirstSentence(para);
+        const norm = normalize(sentence);
+        if (sentence.length >= 24 && !seen.has(norm)) {
+          seen.add(norm);
+          points.push(sentence);
+        }
+        if (points.length >= 3) break;
+      }
+    }
+
+    return points;
+  }, [article]);
+
+  const summarySpeechSegments = useMemo(() => {
+    if (!article) return [];
+    const list: Array<{ label: string; text: string; displayText: string; paragraphIndex: number | null }> = [
+      {
+        label: 'Story Deck',
+        displayText: article.deck,
+        text: `Audio summary for ${article.category}, ${article.bureau}. ${article.title}. ${article.deck}`,
+        paragraphIndex: null
+      },
+      ...extractedKeyPoints.map((pt, idx) => ({
+        label: `Key Point ${idx + 1}`,
+        displayText: pt,
+        text: `Key point ${idx + 1}: ${pt}`,
+        paragraphIndex: null
+      }))
+    ];
+    if (article.pullQuote) {
+      list.push({
+        label: 'Key Quote',
+        displayText: `“${article.pullQuote}”`,
+        text: `Key takeaway quote: ${article.pullQuote}`,
+        paragraphIndex: null
+      });
+    }
+    return list;
+  }, [article, extractedKeyPoints]);
+
+  const fullSpeechSegments = useMemo(() => {
+    if (!article) return [];
+    const list: Array<{ label: string; text: string; displayText: string; paragraphIndex: number | null }> = [
       {
         label: 'Headline & Summary',
+        displayText: article.deck,
         text: `${article.title}. ${article.deck}. By ${article.author}.`,
         paragraphIndex: null
       },
       ...article.paragraphs.map((p, idx) => ({
         label: `Paragraph ${idx + 1} of ${article.paragraphs.length}`,
+        displayText: p,
         text: p,
         paragraphIndex: idx
       }))
@@ -123,12 +203,15 @@ export function ArticleModal({
     if (article.pullQuote) {
       list.push({
         label: 'Featured Quote',
+        displayText: `“${article.pullQuote}”`,
         text: `Featured quote: ${article.pullQuote}`,
         paragraphIndex: null
       });
     }
     return list;
   }, [article]);
+
+  const speechSegments = speechMode === 'summary' ? summarySpeechSegments : fullSpeechSegments;
 
   const stopSpeech = useCallback(() => {
     speechSessionRef.current += 1;
@@ -179,12 +262,19 @@ export function ArticleModal({
   }, []);
 
   const speakSegmentAt = useCallback(
-    (index: number) => {
+    (index: number, modeOverride?: 'summary' | 'full') => {
       if (!article || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-      if (index < 0 || index >= speechSegments.length) {
+      const targetMode = modeOverride ?? speechModeRef.current;
+      const targetSegments =
+        targetMode === 'summary' ? summarySpeechSegments : fullSpeechSegments;
+
+      if (index < 0 || index >= targetSegments.length) {
         stopSpeech();
         return;
       }
+
+      speechModeRef.current = targetMode;
+      setSpeechMode(targetMode);
 
       const sessionId = speechSessionRef.current + 1;
       speechSessionRef.current = sessionId;
@@ -194,7 +284,7 @@ export function ArticleModal({
         // Ignore cancel failures
       }
 
-      const segment = speechSegments[index];
+      const segment = targetSegments[index];
       const utterance = new SpeechSynthesisUtterance(segment.text);
       utterance.rate = speechRateRef.current;
       const chosenVoice = speechVoicesRef.current.find(
@@ -214,8 +304,8 @@ export function ArticleModal({
 
       utterance.onend = () => {
         if (speechSessionRef.current !== sessionId) return;
-        if (index + 1 < speechSegments.length) {
-          speakSegmentAt(index + 1);
+        if (index + 1 < targetSegments.length) {
+          speakSegmentAt(index + 1, targetMode);
         } else {
           speechSessionRef.current += 1;
           activeSegmentRef.current = -1;
@@ -236,40 +326,55 @@ export function ArticleModal({
 
       window.speechSynthesis.speak(utterance);
     },
-    [article, speechSegments, stopSpeech]
+    [article, fullSpeechSegments, stopSpeech, summarySpeechSegments]
+  );
+
+  const handleToggleSpeechMode = useCallback(
+    (requestedMode: 'summary' | 'full') => {
+      if (!speechSupported || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+        setSpeechError('Text-to-speech is not supported in this browser.');
+        return;
+      }
+      if (speechModeRef.current !== requestedMode) {
+        speakSegmentAt(0, requestedMode);
+        return;
+      }
+      if (speechStatus === 'playing') {
+        try {
+          window.speechSynthesis.pause();
+          setSpeechStatus('paused');
+        } catch {
+          stopSpeech();
+        }
+        return;
+      }
+      if (speechStatus === 'paused') {
+        try {
+          if (window.speechSynthesis.paused) {
+            window.speechSynthesis.resume();
+            setSpeechStatus('playing');
+          } else {
+            const resumeIdx = activeSegmentRef.current >= 0 ? activeSegmentRef.current : 0;
+            speakSegmentAt(resumeIdx, requestedMode);
+          }
+        } catch {
+          const resumeIdx = activeSegmentRef.current >= 0 ? activeSegmentRef.current : 0;
+          speakSegmentAt(resumeIdx, requestedMode);
+        }
+        return;
+      }
+      speakSegmentAt(0, requestedMode);
+    },
+    [speakSegmentAt, speechStatus, speechSupported, stopSpeech]
   );
 
   const handleToggleListen = useCallback(() => {
-    if (!speechSupported || typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      setSpeechError('Text-to-speech is not supported in this browser.');
-      return;
-    }
-    if (speechStatus === 'playing') {
-      try {
-        window.speechSynthesis.pause();
-        setSpeechStatus('paused');
-      } catch {
-        stopSpeech();
-      }
-      return;
-    }
-    if (speechStatus === 'paused') {
-      try {
-        if (window.speechSynthesis.paused) {
-          window.speechSynthesis.resume();
-          setSpeechStatus('playing');
-        } else {
-          const resumeIdx = activeSegmentRef.current >= 0 ? activeSegmentRef.current : 0;
-          speakSegmentAt(resumeIdx);
-        }
-      } catch {
-        const resumeIdx = activeSegmentRef.current >= 0 ? activeSegmentRef.current : 0;
-        speakSegmentAt(resumeIdx);
-      }
-      return;
-    }
-    speakSegmentAt(0);
-  }, [speakSegmentAt, speechStatus, speechSupported, stopSpeech]);
+    handleToggleSpeechMode(speechStatus !== 'idle' ? speechModeRef.current : 'full');
+  }, [handleToggleSpeechMode, speechStatus]);
+
+  const handleToggleAudioSummary = useCallback(() => {
+    handleToggleSpeechMode('summary');
+  }, [handleToggleSpeechMode]);
 
   useEffect(() => {
     if (!article) return;
@@ -449,27 +554,58 @@ export function ArticleModal({
             )}
             <button
               type="button"
-              onClick={handleToggleListen}
+              onClick={handleToggleAudioSummary}
               disabled={!speechSupported}
-              aria-pressed={speechStatus !== 'idle'}
-              title={speechSupported ? 'Listen to this article read aloud' : 'Web Speech API unavailable in this browser'}
+              aria-pressed={speechStatus !== 'idle' && speechMode === 'summary'}
+              title={
+                speechSupported
+                  ? 'Narrate the story deck and key points using the Web Speech API'
+                  : 'Web Speech API unavailable in this browser'
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#991B1B] disabled:opacity-50 ${
+                speechStatus !== 'idle' && speechMode === 'summary'
+                  ? 'text-white bg-[#14532D] border-[#14532D] hover:bg-[#0E3F22] dark:bg-[#15803D] dark:border-[#15803D]'
+                  : 'text-[#14532D] dark:text-[#4ADE80] bg-[#F0FDF4] dark:bg-[#0E2416] border-[#BBF7D0] dark:border-[#166534] hover:border-[#14532D] dark:hover:border-[#4ADE80]'
+              }`}
+            >
+              {speechStatus === 'playing' && speechMode === 'summary' ? (
+                <Pause className="w-3.5 h-3.5" />
+              ) : speechStatus === 'paused' && speechMode === 'summary' ? (
+                <Play className="w-3.5 h-3.5" />
+              ) : (
+                <Headphones className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {speechStatus === 'playing' && speechMode === 'summary'
+                  ? 'Pause Summary'
+                  : speechStatus === 'paused' && speechMode === 'summary'
+                    ? 'Resume Summary'
+                    : 'Audio Summary'}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleToggleSpeechMode('full')}
+              disabled={!speechSupported}
+              aria-pressed={speechStatus !== 'idle' && speechMode === 'full'}
+              title={speechSupported ? 'Listen to the full article read aloud' : 'Web Speech API unavailable in this browser'}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#991B1B] disabled:opacity-50 ${
-                speechStatus !== 'idle'
+                speechStatus !== 'idle' && speechMode === 'full'
                   ? 'text-white bg-[#991B1B] border-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:border-[#DC2626]'
                   : 'text-[#292524] dark:text-[#F5F3EE] bg-white dark:bg-[#242320] border-[#D6D1C7] dark:border-[#3A3732] hover:bg-[#F5F2EB] dark:hover:bg-[#2E2C28]'
               }`}
             >
-              {speechStatus === 'playing' ? (
+              {speechStatus === 'playing' && speechMode === 'full' ? (
                 <Pause className="w-3.5 h-3.5" />
-              ) : speechStatus === 'paused' ? (
+              ) : speechStatus === 'paused' && speechMode === 'full' ? (
                 <Play className="w-3.5 h-3.5" />
               ) : (
                 <Volume2 className="w-3.5 h-3.5" />
               )}
               <span>
-                {speechStatus === 'playing'
+                {speechStatus === 'playing' && speechMode === 'full'
                   ? 'Pause Audio'
-                  : speechStatus === 'paused'
+                  : speechStatus === 'paused' && speechMode === 'full'
                     ? 'Resume Audio'
                     : 'Listen to Article'}
               </span>
@@ -489,6 +625,33 @@ export function ArticleModal({
                 <span>{isSaved ? 'Saved' : 'Save for Later'}</span>
               </button>
             )}
+            <a
+              href={`https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(
+                `${window.location.origin}/?story=${encodeURIComponent(article.slug)}&utm_source=facebook&platform=meta_facebook`
+              )}&quote=${encodeURIComponent(article.title)}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() => {
+                fetch(`/api/articles/${encodeURIComponent(article.id)}/publish-across-platforms`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    platforms: ['facebook'],
+                    customNote: 'Shared to linked Facebook creator account for monetized referral traffic'
+                  })
+                })
+                  .then((res) => (res.ok ? res.json() : null))
+                  .then(() => {
+                    setSyndicateFeedback('Shared to linked Facebook account with monetized referral tracking.');
+                    window.setTimeout(() => setSyndicateFeedback(null), 4000);
+                  })
+                  .catch(() => {});
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#1877F2] hover:bg-[#1565D8] rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#991B1B]"
+            >
+              <Share2 className="w-3.5 h-3.5" />
+              <span>Share on Facebook</span>
+            </a>
             <button
               type="button"
               onClick={handleCopyShareUrl}
@@ -550,110 +713,150 @@ export function ArticleModal({
             </time>
           </div>
 
-          {/* Inline Listen to Article Web Speech Audio Bar */}
+          {/* Inline Audio Summary / Listen to Article Web Speech Audio Bar */}
           {(speechStatus !== 'idle' || speechError) && (
             <div
               role="region"
               aria-label="Audio article reader controls"
-              className="mb-6 p-3.5 bg-[#F5F2EB] dark:bg-[#1C1B19] border border-[#DFDBD2] dark:border-[#2E2C28] rounded-md flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              className="mb-6 p-4 bg-[#F5F2EB] dark:bg-[#1C1B19] border border-[#DFDBD2] dark:border-[#2E2C28] rounded-md space-y-3"
             >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Volume2 className="w-4 h-4 text-[#991B1B] dark:text-[#F87171] shrink-0" />
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] truncate">
-                    {speechError
-                      ? speechError
-                      : speechStatus === 'paused'
-                        ? `Paused · ${speechSegments[activeSegmentIndex]?.label ?? 'Audio Ready'}`
-                        : `Reading Aloud · ${speechSegments[activeSegmentIndex]?.label ?? 'Starting…'}`}
-                  </p>
-                  {!speechError && (
-                    <p className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E] tabular-nums">
-                      Segment {Math.max(1, activeSegmentIndex + 1)} of {speechSegments.length} · Speed {speechRate}x
-                    </p>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  {speechMode === 'summary' ? (
+                    <Headphones className="w-4 h-4 text-[#14532D] dark:text-[#4ADE80] shrink-0" />
+                  ) : (
+                    <Volume2 className="w-4 h-4 text-[#991B1B] dark:text-[#F87171] shrink-0" />
                   )}
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] truncate">
+                      {speechError
+                        ? speechError
+                        : speechStatus === 'paused'
+                          ? `Paused ${speechMode === 'summary' ? 'Audio Summary' : ''} · ${speechSegments[activeSegmentIndex]?.label ?? 'Audio Ready'}`
+                          : `${speechMode === 'summary' ? 'Narrating Audio Summary' : 'Reading Full Story'} · ${speechSegments[activeSegmentIndex]?.label ?? 'Starting…'}`}
+                    </p>
+                    {!speechError && (
+                      <p className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E] tabular-nums">
+                        {speechMode === 'summary' ? 'Deck & Key Points · ' : ''}Segment{' '}
+                        {Math.max(1, activeSegmentIndex + 1)} of {speechSegments.length} · Speed {speechRate}x
+                      </p>
+                    )}
+                  </div>
                 </div>
-              </div>
 
-              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => speakSegmentAt(Math.max(0, activeSegmentIndex - 1))}
-                  disabled={activeSegmentIndex <= 0}
-                  aria-label="Previous section"
-                  className="p-1.5 text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded disabled:opacity-40"
-                >
-                  <SkipBack className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleToggleListen}
-                  aria-label={speechStatus === 'playing' ? 'Pause audio' : 'Resume audio'}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] rounded"
-                >
-                  {speechStatus === 'playing' ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-                  <span>{speechStatus === 'playing' ? 'Pause' : 'Resume'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => speakSegmentAt(Math.min(speechSegments.length - 1, activeSegmentIndex + 1))}
-                  disabled={activeSegmentIndex >= speechSegments.length - 1}
-                  aria-label="Next section"
-                  className="p-1.5 text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded disabled:opacity-40"
-                >
-                  <SkipForward className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={stopSpeech}
-                  aria-label="Stop reading"
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#292524] dark:text-[#F5F3EE] bg-white dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded hover:border-[#991B1B]"
-                >
-                  <Square className="w-3 h-3" />
-                  <span>Stop</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => speakSegmentAt(Math.max(0, activeSegmentIndex - 1))}
+                    disabled={activeSegmentIndex <= 0}
+                    aria-label="Previous section"
+                    className="p-1.5 text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded disabled:opacity-40"
+                  >
+                    <SkipBack className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleListen}
+                    aria-label={speechStatus === 'playing' ? 'Pause audio' : 'Resume audio'}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white rounded ${
+                      speechMode === 'summary'
+                        ? 'bg-[#14532D] hover:bg-[#0E3F22] dark:bg-[#15803D]'
+                        : 'bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626]'
+                    }`}
+                  >
+                    {speechStatus === 'playing' ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                    <span>{speechStatus === 'playing' ? 'Pause' : 'Resume'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => speakSegmentAt(Math.min(speechSegments.length - 1, activeSegmentIndex + 1))}
+                    disabled={activeSegmentIndex >= speechSegments.length - 1}
+                    aria-label="Next section"
+                    className="p-1.5 text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded disabled:opacity-40"
+                  >
+                    <SkipForward className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={stopSpeech}
+                    aria-label="Stop reading"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#292524] dark:text-[#F5F3EE] bg-white dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded hover:border-[#991B1B]"
+                  >
+                    <Square className="w-3 h-3" />
+                    <span>Stop</span>
+                  </button>
 
-                <select
-                  aria-label="Reading speed"
-                  value={speechRate}
-                  onChange={(e) => {
-                    const nextRate = Number(e.target.value) || 1;
-                    setSpeechRate(nextRate);
-                    speechRateRef.current = nextRate;
-                    if (speechStatus !== 'idle' && activeSegmentRef.current >= 0) {
-                      speakSegmentAt(activeSegmentRef.current);
-                    }
-                  }}
-                  className="px-2 py-1 text-[11px] font-mono bg-white dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded text-[#141413] dark:text-[#F5F3EE]"
-                >
-                  <option value={0.9}>0.9x</option>
-                  <option value={1}>1.0x</option>
-                  <option value={1.25}>1.25x</option>
-                  <option value={1.5}>1.5x</option>
-                </select>
-
-                {speechVoices.length > 0 && (
                   <select
-                    aria-label="Narrator voice"
-                    value={selectedVoiceUri}
+                    aria-label="Reading speed"
+                    value={speechRate}
                     onChange={(e) => {
-                      const nextUri = e.target.value;
-                      setSelectedVoiceUri(nextUri);
-                      selectedVoiceUriRef.current = nextUri;
+                      const nextRate = Number(e.target.value) || 1;
+                      setSpeechRate(nextRate);
+                      speechRateRef.current = nextRate;
                       if (speechStatus !== 'idle' && activeSegmentRef.current >= 0) {
                         speakSegmentAt(activeSegmentRef.current);
                       }
                     }}
-                    className="max-w-[140px] px-2 py-1 text-[11px] bg-white dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded text-[#141413] dark:text-[#F5F3EE] truncate"
+                    className="px-2 py-1 text-[11px] font-mono bg-white dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded text-[#141413] dark:text-[#F5F3EE]"
                   >
-                    {speechVoices.slice(0, 20).map((voice) => (
-                      <option key={voice.voiceURI} value={voice.voiceURI}>
-                        {voice.name} ({voice.lang})
-                      </option>
-                    ))}
+                    <option value={0.9}>0.9x</option>
+                    <option value={1}>1.0x</option>
+                    <option value={1.25}>1.25x</option>
+                    <option value={1.5}>1.5x</option>
                   </select>
-                )}
+
+                  {speechVoices.length > 0 && (
+                    <select
+                      aria-label="Narrator voice"
+                      value={selectedVoiceUri}
+                      onChange={(e) => {
+                        const nextUri = e.target.value;
+                        setSelectedVoiceUri(nextUri);
+                        selectedVoiceUriRef.current = nextUri;
+                        if (speechStatus !== 'idle' && activeSegmentRef.current >= 0) {
+                          speakSegmentAt(activeSegmentRef.current);
+                        }
+                      }}
+                      className="max-w-[140px] px-2 py-1 text-[11px] bg-white dark:bg-[#242320] border border-[#D6D1C7] dark:border-[#3A3732] rounded text-[#141413] dark:text-[#F5F3EE] truncate"
+                    >
+                      {speechVoices.slice(0, 20).map((voice) => (
+                        <option key={voice.voiceURI} value={voice.voiceURI}>
+                          {voice.name} ({voice.lang})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
               </div>
+
+              {speechMode === 'summary' && !speechError && (
+                <div className="pt-2.5 border-t border-[#DFDBD2] dark:border-[#2E2C28] space-y-1.5">
+                  {summarySpeechSegments.map((seg, idx) => {
+                    const isCurrent = activeSegmentIndex === idx;
+                    return (
+                      <button
+                        key={seg.label}
+                        type="button"
+                        onClick={() => speakSegmentAt(idx, 'summary')}
+                        className={`w-full text-left px-2.5 py-1.5 rounded text-xs transition-colors flex items-start gap-2 ${
+                          isCurrent
+                            ? 'bg-white dark:bg-[#141413] border border-[#14532D] dark:border-[#4ADE80] text-[#141413] dark:text-[#F5F3EE]'
+                            : 'text-[#57534E] dark:text-[#A8A29E] hover:bg-white/70 dark:hover:bg-[#141413]/70'
+                        }`}
+                      >
+                        <span
+                          className={`font-mono text-[11px] font-semibold whitespace-nowrap shrink-0 ${
+                            isCurrent ? 'text-[#14532D] dark:text-[#4ADE80]' : ''
+                          }`}
+                        >
+                          {seg.label}:
+                        </span>
+                        <span className="leading-snug">{seg.displayText}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -678,6 +881,7 @@ export function ArticleModal({
             {article.paragraphs.map((paragraph, index) => {
               const isBeingSpoken =
                 speechStatus !== 'idle' &&
+                speechMode === 'full' &&
                 speechSegments[activeSegmentIndex]?.paragraphIndex === index;
               return (
                 <p

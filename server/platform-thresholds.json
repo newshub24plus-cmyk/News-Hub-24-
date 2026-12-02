@@ -13,8 +13,10 @@
       "clickThreshold": 250,
       "watchHoursThreshold": 10,
       "connectionStatus": "utm_webhook_ready",
-      "handleOrPageId": "@newshub24plus.fb",
-      "lastSyncSource": "Awaiting Attribution / Webhook",
+      "handleOrPageId": "https://www.facebook.com/share/1FSPRRqWKy/?mibextid=wwXIfr",
+      "profileUrl": "https://www.facebook.com/share/1FSPRRqWKy/?mibextid=wwXIfr",
+      "linkedAt": "2026-12-01T18:40:00.000Z",
+      "lastSyncSource": "Linked Facebook Profile & Attribution",
       "lastEventAt": null
     },
     "meta_instagram": {

@@ -85,6 +85,20 @@ interface CreatorEarningsOverviewResponse {
     totalEarnedUsd: number;
     claimableUsd: number;
   };
+  facebook?: {
+    followers: number;
+    reelsViews: number;
+    watchSeconds: number;
+    watchHours: number;
+    reelsRpmUsd: number;
+    starsReceived: number;
+    seriesSalesCount: number;
+    starsNetUsd: number;
+    inStreamBonusNetUsd: number;
+    claimedUsd: number;
+    totalEarnedUsd: number;
+    claimableUsd: number;
+  };
   combined: {
     totalLifetimeCreatorUsd: number;
     totalClaimableUsd: number;
@@ -94,7 +108,7 @@ interface CreatorEarningsOverviewResponse {
   };
   recentTransactions: Array<{
     id: string;
-    platform: 'youtube' | 'tiktok';
+    platform: 'youtube' | 'tiktok' | 'facebook';
     productType: string;
     label: string;
     targetTitle: string;
@@ -113,6 +127,7 @@ interface CreatorEarningsOverviewResponse {
     id: string;
     youtubeUsd: number;
     tiktokUsd: number;
+    facebookUsd?: number;
     totalClaimedUsd: number;
     equivalentSol: number;
     claimedAt: string;
@@ -153,13 +168,14 @@ export function CreatorStudioPaymentCard({
   const [loading, setLoading] = useState<boolean>(true);
   const [activeTab, setActiveTab] = useState<StudioTab>('overview');
 
-  // Claim State
+  // Claim & Withdraw State
   const [claiming, setClaiming] = useState<boolean>(false);
+  const [withdrawingStudio, setWithdrawingStudio] = useState<boolean>(false);
 
   // Engagement Recording State
-  const [engageFormat, setEngageFormat] = useState<'tiktok_60s_plus' | 'youtube_long' | 'youtube_shorts'>(
-    'tiktok_60s_plus'
-  );
+  const [engageFormat, setEngageFormat] = useState<
+    'tiktok_60s_plus' | 'youtube_long' | 'youtube_shorts' | 'facebook_reels'
+  >('facebook_reels');
   const [engageViews, setEngageViews] = useState<string>('2500');
   const [engageWatchMins, setEngageWatchMins] = useState<string>('2600');
   const [engageCompleted, setEngageCompleted] = useState<boolean>(true);
@@ -168,8 +184,13 @@ export function CreatorStudioPaymentCard({
 
   // Fan Support State
   const [productType, setProductType] = useState<
-    'tiktok_live_gift' | 'tiktok_series_unlock' | 'youtube_super_thanks' | 'youtube_membership'
-  >('tiktok_live_gift');
+    | 'tiktok_live_gift'
+    | 'tiktok_series_unlock'
+    | 'youtube_super_thanks'
+    | 'youtube_membership'
+    | 'facebook_stars'
+    | 'facebook_reels_bonus'
+  >('facebook_stars');
   const [selectedPackUsd, setSelectedPackUsd] = useState<number>(10);
   const [paymentOption, setPaymentOption] = useState<'ghana-pay' | 'global-rail' | 'newshub-app-wallet'>(
     'ghana-pay'
@@ -214,6 +235,7 @@ export function CreatorStudioPaymentCard({
   const fxGhs = studio?.fxRates?.GHS ?? 15.5;
   const yt = earnings?.youtube;
   const tt = earnings?.tiktok;
+  const fb = earnings?.facebook;
   const combined = earnings?.combined;
 
   const ytSubsPct = Math.min(100, Math.round(((yt?.subscribers ?? 0) / 1000) * 100));
@@ -241,7 +263,7 @@ export function CreatorStudioPaymentCard({
           transaction: {
             id: data.claim.id,
             planId: 'creator-earnings-claim',
-            planName: 'YouTube + TikTok Creator Claim',
+            planName: 'YouTube + TikTok + Facebook Creator Claim',
             billingCycle: 'one-time',
             amountUsd: data.claim.totalClaimedUsd,
             paymentMethodId: 'newshub-app-wallet',
@@ -264,6 +286,66 @@ export function CreatorStudioPaymentCard({
       });
     } finally {
       setClaiming(false);
+    }
+  };
+
+  const handleWithdrawStudioAccount = async () => {
+    if (withdrawingStudio) return;
+    setFeedback(null);
+    setWithdrawingStudio(true);
+    try {
+      const idempotencyKey =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `cs-wd-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const res = await fetch('/api/creator/accounts/withdraw', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountKey: 'creator_studio',
+          idempotencyKey
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Unable to withdraw Creator Studio account balance.');
+      if (data.creatorEarnings) {
+        setEarnings(data.creatorEarnings as CreatorEarningsOverviewResponse);
+      }
+      setFeedback({
+        type: 'success',
+        text:
+          (data.message as string) ||
+          'Creator Studio earnings swept and withdrawn to your preferred external account.'
+      });
+      if (data.monetizationSummary && data.withdrawal) {
+        onSupportSuccess?.({
+          transaction: {
+            id: data.withdrawal.id,
+            planId: 'creator-studio-withdrawal',
+            planName: 'Creator Studio Direct External Withdrawal',
+            billingCycle: 'one-time',
+            amountUsd: data.withdrawal.amountUsd,
+            paymentMethodId: data.withdrawal.methodId || 'ghana-momo',
+            paymentMethodName: data.withdrawal.destinationLabel || 'Preferred Account',
+            customerName: 'News Hub 24+ Creator',
+            customerEmail: 'newshub24plus@gmail.com',
+            accountHint: data.withdrawal.maskedAccount || 'External Payout',
+            createdAt: data.withdrawal.createdAt
+          },
+          summary: data.monetizationSummary as MonetizationSummary,
+          recentTransactions: [],
+          revenueEngine: data.revenueEngine,
+          ownerPayouts: data.ownerPayouts,
+          message: (data.message as string) || 'Creator Studio withdrawal complete.'
+        });
+      }
+    } catch (err: unknown) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to withdraw Creator Studio balance.'
+      });
+    } finally {
+      setWithdrawingStudio(false);
     }
   };
 
@@ -350,13 +432,13 @@ export function CreatorStudioPaymentCard({
         <div>
           <p className="text-xs font-semibold text-[#991B1B] dark:text-[#F87171] mb-1 flex items-center gap-1.5">
             <Tv className="w-3.5 h-3.5" />
-            <span>Unified YouTube Partner Program &amp; TikTok Creator Rewards Engine · Live Account</span>
+            <span>Unified YouTube, TikTok &amp; Facebook Reels Creator Engine · Live Account</span>
           </p>
           <h3 className="font-serif text-2xl font-bold text-[#141413] dark:text-[#F5F3EE]">
-            Real Creator Earnings: YouTube Watch/Shorts + TikTok Qualified Views &amp; LIVE Gifts
+            Real Creator Earnings: YouTube + TikTok + Facebook Reels &amp; Stars
           </h3>
           <p className="text-xs sm:text-sm text-[#57534E] dark:text-[#A8A29E] mt-1">
-            Earn across YouTube Watch Page RPM, Shorts Ad Pool, Channel Memberships, Super Thanks, TikTok 1+ Min Qualified Views (Dynamic RPM), LIVE Diamonds ($0.005/Diamond), and Series Paywalls — with 1-click sweep into your Live Withdrawable Treasury.
+            Earn across YouTube Watch Page RPM, Shorts Ad Pool, TikTok 1+ Min Qualified Views &amp; Diamonds, and Facebook Reels In-Stream Bonus &amp; Stars — with direct Creator Wallet sweep or immediate external withdrawal.
           </p>
         </div>
 
@@ -368,9 +450,9 @@ export function CreatorStudioPaymentCard({
           >
             {(
               [
-                ['overview', 'YouTube & TikTok Overview'],
+                ['overview', 'All Creator Programs'],
                 ['engagement', 'Record Watch & Views'],
-                ['support', 'Gifts, Super Thanks & Series']
+                ['support', 'Stars, Gifts & Super Thanks']
               ] as const
             ).map(([key, label]) => (
               <button
@@ -407,29 +489,39 @@ export function CreatorStudioPaymentCard({
         <div className="space-y-1">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-[#14532D] dark:text-[#4ADE80] flex items-center gap-1.5">
             <Award className="w-3.5 h-3.5" />
-            <span>Unclaimed YouTube + TikTok Creator Earnings Ready for Treasury Sweep</span>
+            <span>Unclaimed YouTube + TikTok + Facebook Creator Earnings</span>
           </span>
           <div className="flex flex-wrap items-baseline gap-4">
             <p className="font-mono text-2xl sm:text-3xl font-bold text-[#14532D] dark:text-[#4ADE80] tabular-nums">
               ${(combined?.totalClaimableUsd ?? 0).toFixed(2)} USD
             </p>
             <span className="font-mono text-xs text-[#57534E] dark:text-[#A8A29E] tabular-nums">
-              YouTube ${(yt?.claimableUsd ?? 0).toFixed(2)} + TikTok ${(tt?.claimableUsd ?? 0).toFixed(2)} · ≈{' '}
+              YouTube ${(yt?.claimableUsd ?? 0).toFixed(2)} + TikTok ${(tt?.claimableUsd ?? 0).toFixed(2)} + Facebook ${(fb?.claimableUsd ?? 0).toFixed(2)} · ≈{' '}
               {(combined?.totalClaimableSol ?? 0).toFixed(4)} SOL · GH₵ {((combined?.totalClaimableUsd ?? 0) * fxGhs).toFixed(2)}
             </span>
           </div>
         </div>
 
-        <button
-          type="button"
-          disabled={claiming || (combined?.totalClaimableUsd ?? 0) < 0.01}
-          onClick={() => void handleClaimToTreasury()}
-          className="px-5 py-2.5 text-xs font-semibold text-white bg-[#14532D] hover:bg-[#166534] rounded-md disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-        >
-          {claiming
-            ? 'Claiming to Treasury…'
-            : `Claim $${(combined?.totalClaimableUsd ?? 0).toFixed(2)} to Live Treasury`}
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={claiming || (combined?.totalClaimableUsd ?? 0) < 0.01}
+            onClick={() => void handleClaimToTreasury()}
+            className="px-4 py-2.5 text-xs font-semibold text-white bg-[#14532D] hover:bg-[#166534] rounded-md disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+          >
+            {claiming
+              ? 'Claiming…'
+              : `Claim $${(combined?.totalClaimableUsd ?? 0).toFixed(2)} to Wallet`}
+          </button>
+          <button
+            type="button"
+            disabled={withdrawingStudio}
+            onClick={() => void handleWithdrawStudioAccount()}
+            className="px-4 py-2.5 text-xs font-semibold text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C] rounded-md disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+          >
+            {withdrawingStudio ? 'Withdrawing…' : 'Withdraw Studio → External Account'}
+          </button>
+        </div>
       </div>
 
       {feedback && (
@@ -446,9 +538,9 @@ export function CreatorStudioPaymentCard({
         </div>
       )}
 
-      {/* TAB 1: Side-by-Side YouTube Partner Program & TikTok Creator Rewards */}
+      {/* TAB 1: Side-by-Side YouTube Partner Program, TikTok Creator Rewards & Facebook Reels */}
       {activeTab === 'overview' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
           {/* YouTube Partner Program Panel */}
           <div className="p-5 bg-white dark:bg-[#141413] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-4">
             <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#E5E2DC] dark:border-[#2C2A26]">
@@ -632,6 +724,69 @@ export function CreatorStudioPaymentCard({
               </span>
             </div>
           </div>
+
+          {/* Facebook Reels & Stars Monetization Panel */}
+          <div className="p-5 bg-white dark:bg-[#141413] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-4">
+            <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#E5E2DC] dark:border-[#2C2A26]">
+              <div className="flex items-center gap-2">
+                <Star className="w-4 h-4 text-[#1877F2]" />
+                <span className="font-serif text-base font-bold text-[#141413] dark:text-[#F5F3EE]">
+                  Facebook Reels &amp; Stars
+                </span>
+              </div>
+              <span className="font-mono text-[11px] font-semibold text-[#14532D] dark:text-[#4ADE80]">
+                Reels RPM ${(fb?.reelsRpmUsd ?? 0.65).toFixed(2)}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div>
+                <span className="text-[#57534E] dark:text-[#A8A29E] block">Facebook Reels Views</span>
+                <span className="font-mono text-base font-bold text-[#141413] dark:text-[#F5F3EE] tabular-nums">
+                  {(fb?.reelsViews ?? 0).toLocaleString()}
+                </span>
+              </div>
+              <div>
+                <span className="text-[#57534E] dark:text-[#A8A29E] block">Reels Watch Hours</span>
+                <span className="font-mono text-base font-bold text-[#141413] dark:text-[#F5F3EE] tabular-nums">
+                  {(fb?.watchHours ?? 0).toFixed(2)} hrs
+                </span>
+              </div>
+              <div>
+                <span className="text-[#57534E] dark:text-[#A8A29E] block">Facebook Stars Net</span>
+                <span className="font-mono text-base font-bold text-[#14532D] dark:text-[#4ADE80] tabular-nums">
+                  ${(fb?.starsNetUsd ?? 0).toFixed(2)}
+                </span>
+              </div>
+              <div>
+                <span className="text-[#57534E] dark:text-[#A8A29E] block">In-Stream Bonus Net</span>
+                <span className="font-mono text-base font-bold text-[#14532D] dark:text-[#4ADE80] tabular-nums">
+                  ${(fb?.inStreamBonusNetUsd ?? 0).toFixed(2)}
+                </span>
+              </div>
+              <div>
+                <span className="text-[#57534E] dark:text-[#A8A29E] block">Stars Received</span>
+                <span className="font-mono text-base font-bold text-[#141413] dark:text-[#F5F3EE] tabular-nums">
+                  {(fb?.starsReceived ?? 0).toLocaleString()}
+                </span>
+              </div>
+              <div>
+                <span className="text-[#57534E] dark:text-[#A8A29E] block">Claimable Now</span>
+                <span className="font-mono text-base font-bold text-[#14532D] dark:text-[#4ADE80] tabular-nums">
+                  ${(fb?.claimableUsd ?? 0).toFixed(2)}
+                </span>
+              </div>
+            </div>
+
+            <div className="pt-3 border-t border-[#E5E2DC] dark:border-[#2C2A26] flex items-center justify-between text-xs">
+              <span className="text-[#57534E] dark:text-[#A8A29E]">
+                Claimed: ${(fb?.claimedUsd ?? 0).toFixed(2)}
+              </span>
+              <span className="font-mono font-bold text-[#14532D] dark:text-[#4ADE80] tabular-nums">
+                Total Facebook Net: ${(fb?.totalEarnedUsd ?? 0).toFixed(2)}
+              </span>
+            </div>
+          </div>
         </div>
       )}
 
@@ -658,11 +813,16 @@ export function CreatorStudioPaymentCard({
                 value={engageFormat}
                 onChange={(e) =>
                   setEngageFormat(
-                    e.target.value as 'tiktok_60s_plus' | 'youtube_long' | 'youtube_shorts'
+                    e.target.value as
+                      | 'tiktok_60s_plus'
+                      | 'youtube_long'
+                      | 'youtube_shorts'
+                      | 'facebook_reels'
                   )
                 }
                 className="w-full px-3 py-2 bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
               >
+                <option value="facebook_reels">Facebook Reels &amp; In-Stream Video (Monetized)</option>
                 <option value="tiktok_60s_plus">TikTok 1+ Min Original Video (Dynamic RPM)</option>
                 <option value="youtube_long">YouTube Watch Page Long-Form (RPM + Hours)</option>
                 <option value="youtube_shorts">YouTube Shorts Feed Ad Pool (45% Split)</option>
@@ -747,6 +907,8 @@ export function CreatorStudioPaymentCard({
             <div className="flex flex-wrap gap-1.5">
               {(
                 [
+                  ['facebook_stars', 'Facebook Stars'],
+                  ['facebook_reels_bonus', 'Facebook Reels Bonus'],
                   ['tiktok_live_gift', 'TikTok LIVE Gift'],
                   ['tiktok_series_unlock', 'TikTok Series'],
                   ['youtube_super_thanks', 'YouTube Super Thanks'],
@@ -977,7 +1139,7 @@ export function CreatorStudioPaymentCard({
               >
                 <div className="min-w-0">
                   <span className="font-semibold text-[#14532D] dark:text-[#4ADE80] block truncate">
-                    Treasury Claim {clm.id} · YouTube ${clm.youtubeUsd.toFixed(2)} + TikTok ${clm.tiktokUsd.toFixed(2)}
+                    Treasury Claim {clm.id} · YouTube ${clm.youtubeUsd.toFixed(2)} + TikTok ${clm.tiktokUsd.toFixed(2)} + Facebook ${(clm.facebookUsd ?? 0).toFixed(2)}
                   </span>
                   <span className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E] block truncate">
                     {clm.note}

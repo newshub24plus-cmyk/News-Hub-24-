@@ -21,6 +21,7 @@ import { AuthorProfileDrawer, type SelectedAuthorTarget } from './components/Aut
 import { BreakingNewsBanner } from './components/BreakingNewsBanner';
 import { EditorialImage } from './components/EditorialImage';
 import { FollowerAlertsSection } from './components/FollowerAlertsSection';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { PublicCommercialPortal, type PublicCommercialData } from './components/PublicCommercialPortal';
 import { ReelPlayerModal, type ActiveCommercialSlot } from './components/ReelPlayerModal';
 import { AiNewsroomModal } from './updates-folder/AiNewsroomModal';
@@ -60,6 +61,7 @@ import type {
 } from './updates-folder/PlatformThresholdSection';
 import { PublishStoryModal } from './updates-folder/PublishStoryModal';
 import type { SearchVisibilityAuditResponse } from './updates-folder/SearchVisibilityDiagnostics';
+import type { AutoUpdateStatusResponse } from './updates-folder/AutoUpdateSystemSection';
 import { SeoInspectorModal } from './updates-folder/SeoInspectorModal';
 import { DEFAULT_GLOBAL_SEO_SETTINGS, SeoSettingsModal } from './updates-folder/SeoSettingsModal';
 import { UpdatesFolderHub } from './updates-folder/UpdatesFolderHub';
@@ -125,6 +127,7 @@ const UPDATES_HASH_TARGETS = new Set([
   'follower-email-alerts',
   'workspace-hub',
   'security-defense',
+  'auto-update',
   'android-apk',
   'official-domain',
   'agency'
@@ -175,15 +178,18 @@ export default function App() {
     if (typeof window === 'undefined') return 'stories';
     const params = new URLSearchParams(window.location.search);
     const cleanHash = window.location.hash.replace(/^#/, '');
-    if (params.get('view') === 'updates' || UPDATES_HASH_TARGETS.has(cleanHash)) {
+    if (params.get('view') === 'updates' || Boolean(params.get('reel')) || UPDATES_HASH_TARGETS.has(cleanHash)) {
       return 'updates';
     }
     return 'stories';
   });
   const [pendingUpdatesHash, setPendingUpdatesHash] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
     const cleanHash = window.location.hash.replace(/^#/, '');
-    return UPDATES_HASH_TARGETS.has(cleanHash) ? cleanHash : null;
+    if (UPDATES_HASH_TARGETS.has(cleanHash)) return cleanHash;
+    if (params.get('reel')) return 'video-hub';
+    return null;
   });
 
   const [articles, setArticles] = useState<NewsArticle[]>(NEWS_ARTICLES);
@@ -296,6 +302,7 @@ export default function App() {
   const [platformThresholds, setPlatformThresholds] = useState<PlatformThresholdsResponse | null>(null);
   const [communityState, setCommunityState] = useState<CommunitySnapshotResponse | null>(null);
   const [deployStatus, setDeployStatus] = useState<DeployStatusResponse | null>(null);
+  const [autoUpdateStatus, setAutoUpdateStatus] = useState<AutoUpdateStatusResponse | null>(null);
   const [attributedPlatform, setAttributedPlatform] = useState<ConnectedVideoPlatform | null>(() => {
     if (typeof window === 'undefined') return null;
     try {
@@ -743,6 +750,7 @@ export default function App() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const storySlug = params.get('story');
+    const reelParam = params.get('reel');
     const queryParam = params.get('q');
     const platformParam = (params.get('platform') || params.get('utm_source') || '').toLowerCase();
 
@@ -765,6 +773,46 @@ export default function App() {
       setAttributedPlatform(mappedAttribution);
       try {
         sessionStorage.setItem('nh24-video-attribution', mappedAttribution);
+        const dedupeKey = `nh24-ref-tracked:${mappedAttribution}:${storySlug || reelParam || 'home'}`;
+        if (!sessionStorage.getItem(dedupeKey)) {
+          sessionStorage.setItem(dedupeKey, '1');
+          fetch('/api/revenue-engine/click', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sourceType: reelParam ? 'ad_link' : 'article',
+              platform: 'website',
+              attributionPlatform: mappedAttribution,
+              targetId: storySlug || reelParam || undefined,
+              targetLabel:
+                mappedAttribution === 'meta_facebook'
+                  ? `Facebook Referral${storySlug ? `: ${storySlug}` : reelParam ? `: ${reelParam}` : ''}`
+                  : `${mappedAttribution} Referral${storySlug ? `: ${storySlug}` : ''}`
+            })
+          })
+            .then((res) => (res.ok ? res.json() : null))
+            .then(
+              (
+                payload: {
+                  revenueEngine?: RevenueEngineResponse;
+                  monetizationSummary?: MonetizationSummary;
+                  platformThresholds?: PlatformThresholdsResponse;
+                } | null
+              ) => {
+                if (!payload) return;
+                if (payload.revenueEngine) setRevenueEngine(payload.revenueEngine);
+                if (payload.monetizationSummary) {
+                  setMonetization((prev) =>
+                    prev ? { ...prev, summary: payload.monetizationSummary! } : prev
+                  );
+                }
+                if (payload.platformThresholds) setPlatformThresholds(payload.platformThresholds);
+                refreshOwnerPayouts();
+                refreshCreatorProfile();
+              }
+            )
+            .catch(() => {});
+        }
       } catch {
         // Ignore session storage errors
       }
@@ -772,6 +820,12 @@ export default function App() {
 
     if (queryParam) {
       setSearchQuery(queryParam);
+    }
+
+    if (reelParam) {
+      setFeaturedReelId(reelParam);
+      setActiveView('updates');
+      setPendingUpdatesHash('video-hub');
     }
 
     if (storySlug) {
@@ -897,6 +951,15 @@ export default function App() {
     void refreshSearchVisibilityAudit();
     void refreshCommunityState();
     void refreshDeployStatus();
+
+    fetch('/api/auto-update/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: AutoUpdateStatusResponse | null) => {
+        if (data?.currentRelease) setAutoUpdateStatus(data);
+      })
+      .catch(() => {
+        // Ignore non-fatal auto-update fetch error
+      });
 
     // Load Dynamic Global SEO Settings (Server + Firestore override if present)
     fetch('/api/seo-settings')
@@ -1867,8 +1930,9 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: Theme toggle + Updates Folder Switch + Mobile Menu Trigger */}
+          {/* Zone 3: Theme toggle + Standalone PWA Install + Updates Folder Switch + Mobile Menu Trigger */}
           <div className="flex items-center gap-2.5 shrink-0">
+            <PWAInstallButton />
             <button
               type="button"
               onClick={toggleTheme}
@@ -2125,6 +2189,11 @@ export default function App() {
             onRefreshEmailAlerts={refreshEmailAlertsOverview}
             deployStatus={deployStatus}
             refreshDeployStatus={refreshDeployStatus}
+            autoUpdateStatus={autoUpdateStatus}
+            onAutoUpdateUpdated={(next) => {
+              setAutoUpdateStatus(next);
+              void refreshDeployStatus();
+            }}
             onOpenPublishModal={() => setPublishModalOpen(true)}
             onOpenAiNewsroom={() => setAiNewsroomOpen(true)}
             onOpenNotificationCenter={() => setNotificationCenterOpen(true)}
@@ -2816,7 +2885,7 @@ export default function App() {
           </div>
 
           <div className="pt-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-[#78716C] dark:text-[#A8A29E]">
-            <span>© 2026 News Hub 24+ ({domainConfig?.config.primaryDomain ?? 'newshub24plus.com'}). All rights reserved.</span>
+            <span>© {autoUpdateStatus?.copyrightYear ?? new Date().getFullYear()} News Hub 24+ ({domainConfig?.config.primaryDomain ?? 'newshub24plus.com'}). All rights reserved.</span>
             <button
               type="button"
               onClick={() => openUpdatesFolder()}
@@ -3029,6 +3098,8 @@ export default function App() {
           </div>
         </div>
       )}
+      {/* Standalone Offline Mode Indicator */}
+      <OfflineIndicator />
     </div>
   );
 }

@@ -15,6 +15,10 @@ import type { NewsArticle, VideoReelItem } from '../data/newsData';
 import { VIDEO_REELS } from '../data/newsData';
 import { AirtimeBundleRevenueSection } from './AirtimeBundleRevenueSection';
 import {
+  AutoUpdateSystemSection,
+  type AutoUpdateStatusResponse
+} from './AutoUpdateSystemSection';
+import {
   CommunityEngagementSection,
   type CommunitySnapshotResponse,
   type DeployStatusResponse
@@ -92,6 +96,7 @@ const HASH_TO_TAB: Record<string, UpdatesFolderTab> = {
   'follower-email-alerts': 'community',
   'workspace-hub': 'community',
   'security-defense': 'community',
+  'auto-update': 'infrastructure',
   'android-apk': 'infrastructure',
   'official-domain': 'infrastructure',
   agency: 'infrastructure'
@@ -164,6 +169,8 @@ interface UpdatesFolderHubProps {
   onRefreshEmailAlerts: () => void;
   deployStatus: DeployStatusResponse | null;
   refreshDeployStatus: () => Promise<void>;
+  autoUpdateStatus: AutoUpdateStatusResponse | null;
+  onAutoUpdateUpdated: (next: AutoUpdateStatusResponse) => void;
   onOpenPublishModal: () => void;
   onOpenAiNewsroom: () => void;
   onOpenNotificationCenter: () => void;
@@ -259,6 +266,8 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
     onRefreshEmailAlerts,
     deployStatus,
     refreshDeployStatus,
+    autoUpdateStatus,
+    onAutoUpdateUpdated,
     onOpenPublishModal,
     onOpenAiNewsroom,
     onOpenNotificationCenter,
@@ -812,6 +821,7 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
           <PlatformThresholdSection
             data={platformThresholds}
             reels={revenueEngine?.reels ?? []}
+            articles={articles}
             onDataUpdated={(payload) => {
               setPlatformThresholds(payload.platformThresholds);
               if (payload.revenueEngine) {
@@ -847,6 +857,7 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
             articles={articles}
             onSelectArticle={onOpenArticle}
             trendsRefreshKey={trendsRefreshKey}
+            creatorProfile={creatorProfile}
           />
         </>
       )}
@@ -888,43 +899,51 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
         </>
       )}
 
-      {/* Group 5: Android APK, Official Domain, Search Visibility & Editorial Press Desk */}
+      {/* Group 5: Annual OTA Auto-Update, Android APK, Official Domain, Search Visibility & Press Desk */}
       {showSection('infrastructure') && (
-        <EditorialOpsAndApkSection
-          apkInfo={apkInfo}
-          apkInfoLoading={apkInfoLoading}
-          hashCopied={hashCopied}
-          onCopyChecksum={onCopyChecksum}
-          onApkDownloadClick={onApkDownloadClick}
-          onOpenApkInspection={onOpenApkInspection}
-          domainConfig={domainConfig}
-          onDomainUpdated={onDomainUpdated}
-          onInspectEndpoint={onInspectEndpoint}
-          onOpenSeoSettings={onOpenSeoSettings}
-          submittingSearchEngines={submittingSearchEngines}
-          onSubmitToSearchEngines={onSubmitToSearchEngines}
-          searchSubmitError={searchSubmitError}
-          searchSubmitResult={searchSubmitResult}
-          searchVisibilityAudit={searchVisibilityAudit}
-          onRefreshSearchVisibilityAudit={onRefreshSearchVisibilityAudit}
-          onSearchVisibilityAuditUpdated={onSearchVisibilityAuditUpdated}
-          searchStatus={searchStatus}
-          onOpenTipBot={onOpenTipBot}
-          formName={formName}
-          onFormNameChange={onFormNameChange}
-          formEmail={formEmail}
-          onFormEmailChange={onFormEmailChange}
-          formOrg={formOrg}
-          onFormOrgChange={onFormOrgChange}
-          formType={formType}
-          onFormTypeChange={onFormTypeChange}
-          formMessage={formMessage}
-          onFormMessageChange={onFormMessageChange}
-          formSubmitting={formSubmitting}
-          formError={formError}
-          formReceipt={formReceipt}
-          onPressSubmit={onPressSubmit}
-        />
+        <>
+          <AutoUpdateSystemSection
+            data={autoUpdateStatus}
+            onUpdated={onAutoUpdateUpdated}
+            onSyncNotifications={refreshNotifications}
+          />
+
+          <EditorialOpsAndApkSection
+            apkInfo={apkInfo}
+            apkInfoLoading={apkInfoLoading}
+            hashCopied={hashCopied}
+            onCopyChecksum={onCopyChecksum}
+            onApkDownloadClick={onApkDownloadClick}
+            onOpenApkInspection={onOpenApkInspection}
+            domainConfig={domainConfig}
+            onDomainUpdated={onDomainUpdated}
+            onInspectEndpoint={onInspectEndpoint}
+            onOpenSeoSettings={onOpenSeoSettings}
+            submittingSearchEngines={submittingSearchEngines}
+            onSubmitToSearchEngines={onSubmitToSearchEngines}
+            searchSubmitError={searchSubmitError}
+            searchSubmitResult={searchSubmitResult}
+            searchVisibilityAudit={searchVisibilityAudit}
+            onRefreshSearchVisibilityAudit={onRefreshSearchVisibilityAudit}
+            onSearchVisibilityAuditUpdated={onSearchVisibilityAuditUpdated}
+            searchStatus={searchStatus}
+            onOpenTipBot={onOpenTipBot}
+            formName={formName}
+            onFormNameChange={onFormNameChange}
+            formEmail={formEmail}
+            onFormEmailChange={onFormEmailChange}
+            formOrg={formOrg}
+            onFormOrgChange={onFormOrgChange}
+            formType={formType}
+            onFormTypeChange={onFormTypeChange}
+            formMessage={formMessage}
+            onFormMessageChange={onFormMessageChange}
+            formSubmitting={formSubmitting}
+            formError={formError}
+            formReceipt={formReceipt}
+            onPressSubmit={onPressSubmit}
+          />
+        </>
       )}
 
       {/* Bottom confidential lock reminder bar inside folder */}

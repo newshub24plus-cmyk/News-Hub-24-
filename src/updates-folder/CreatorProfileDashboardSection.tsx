@@ -116,6 +116,7 @@ export interface ConnectedSourceAccountItem {
   verifiedRealReady: boolean;
   lifetimeNetUsd: number;
   alreadyTransferredUsd: number;
+  walletCreditedUsd?: number;
   transferableNowUsd: number;
   transferActionLabel: string;
 }
@@ -129,6 +130,7 @@ export interface CreatorProfileDashboardResponse {
     accountMode: 'live_production';
     verifiedStatus: string;
     base44MotherOrigin: string;
+    linkedFacebookUrl?: string;
   };
   audienceStats: {
     totalFollowers: number;
@@ -139,6 +141,7 @@ export interface CreatorProfileDashboardResponse {
     paidSubscribers: number;
     youtubeSubscribers: number;
     tiktokFollowers: number;
+    facebookFollowers?: number;
     totalViews: number;
     totalStoryViews: number;
     totalReelViews: number;
@@ -302,6 +305,7 @@ export function CreatorProfileDashboardSection({
   const [withdrawNoteInput, setWithdrawNoteInput] = useState<string>('');
   const [requireLiveGateway, setRequireLiveGateway] = useState<boolean>(false);
   const [withdrawing, setWithdrawing] = useState<boolean>(false);
+  const [withdrawingAccountKey, setWithdrawingAccountKey] = useState<string | null>(null);
   const [withdrawFeedback, setWithdrawFeedback] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -431,15 +435,20 @@ export function CreatorProfileDashboardSection({
     );
   };
 
-  const handleTransferToCreatorWallet = async (transferAll = false) => {
+  const handleTransferToCreatorWallet = async (
+    transferAll = false,
+    specificAccountKey?: string
+  ) => {
     if (transferring) return;
     setTransferFeedback(null);
     setTransferring(true);
     try {
       const motherUsd = Number(motherAppAmountInput);
-      const sourcesPayload = transferAll
-        ? transferableSources.map((s) => s.accountKey)
-        : selectedSources;
+      const sourcesPayload = specificAccountKey
+        ? [specificAccountKey]
+        : transferAll
+          ? transferableSources.map((s) => s.accountKey)
+          : selectedSources;
 
       const res = await fetch('/api/creator/wallet/transfer-from-connected', {
         method: 'POST',
@@ -482,6 +491,89 @@ export function CreatorProfileDashboardSection({
       });
     } finally {
       setTransferring(false);
+    }
+  };
+
+  const handleWithdrawConnectedAccount = async (src: ConnectedSourceAccountItem) => {
+    if (withdrawingAccountKey || withdrawing || !data) return;
+    setTransferFeedback(null);
+    setWithdrawFeedback(null);
+    setWithdrawingAccountKey(src.accountKey);
+    try {
+      const res = await fetch('/api/creator/accounts/withdraw', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountKey: src.accountKey,
+          methodId: activeMethod?.id,
+          requireLiveGateway,
+          idempotencyKey: generateIdempotencyKey()
+        })
+      });
+      const payload = await res.json();
+      if (!res.ok) {
+        throw new Error(
+          payload.error || `Unable to withdraw ${src.accountName}. Creator Wallet was not debited.`
+        );
+      }
+
+      if (auth.currentUser?.emailVerified && payload.verifiableRecord) {
+        const wd = payload.withdrawal as OwnerWithdrawalRecord | undefined;
+        void (async () => {
+          try {
+            if (!auth.currentUser) return;
+            await syncVerifiableRecordToFirestore(auth.currentUser, payload.verifiableRecord);
+            if (wd && (wd.currencyLocal === 'GHS' || wd.railLabel.toLowerCase().includes('momo'))) {
+              await syncMomoWithdrawalOrderToFirestore(auth.currentUser, {
+                id: wd.id,
+                destinationLabel: wd.destinationLabel,
+                maskedAccount: wd.maskedAccount,
+                networkCode: payload.verifiableRecord.networkCode || 'MTN',
+                currency: wd.currencyLocal || wd.currency || 'GHS',
+                amountUsd: wd.amountUsd,
+                feeUsd: wd.processorFeeUsd ?? 0,
+                netSettledUsd: wd.netSettledUsd ?? wd.amountUsd,
+                amountGhs: wd.amountLocal ?? 0,
+                settlementMode: wd.settlementMode ?? 'live_treasury_ledger',
+                settlementReference: wd.settlementReference ?? wd.id,
+                status: wd.status,
+                verifiableRecordHash: payload.verifiableRecord.recordHash,
+                note: wd.note
+              });
+            }
+          } catch {
+            // Optional cloud backup never disrupts withdrawal state
+          }
+        })();
+      }
+
+      onStateSynced({
+        profileDashboard: payload.profileDashboard,
+        ownerPayouts: payload.ownerPayouts,
+        rewards: payload.rewards,
+        monetizationSummary: payload.monetizationSummary,
+        revenueEngine: payload.revenueEngine,
+        platformThresholds: payload.platformThresholds
+      });
+      if (payload.profileDashboard?.creatorWallet) {
+        setWithdrawAmountInput(
+          payload.profileDashboard.creatorWallet.walletBalanceUsd.toFixed(2)
+        );
+      }
+      const msg =
+        (payload.message as string) ||
+        `Withdrew ${src.accountName} funds externally to ${activeMethod?.destinationLabel ?? 'Preferred Account'}.`;
+      setTransferFeedback({ type: 'success', text: msg });
+      setWithdrawFeedback({ type: 'success', text: msg });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : `Unable to withdraw ${src.accountName}. Creator Wallet remains unchanged.`;
+      setTransferFeedback({ type: 'error', text: msg });
+      setWithdrawFeedback({ type: 'error', text: msg });
+    } finally {
+      setWithdrawingAccountKey(null);
     }
   };
 
@@ -743,12 +835,26 @@ export function CreatorProfileDashboardSection({
                 <span>{data.profile.domain}</span>
                 <span aria-hidden="true">·</span>
                 <span>{data.profile.email}</span>
+                {data.profile.linkedFacebookUrl && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <a
+                      href={data.profile.linkedFacebookUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-[#14532D] dark:text-[#4ADE80] underline hover:text-[#991B1B]"
+                    >
+                      <span>Facebook Linked</span>
+                      <ArrowUpRight className="w-3 h-3" />
+                    </a>
+                  </>
+                )}
               </div>
               <h2 className="font-serif text-2xl sm:text-3xl font-bold text-[#141413] dark:text-[#F5F3EE]">
                 {data.profile.creatorName}
               </h2>
               <p className="text-xs sm:text-sm text-[#57534E] dark:text-[#A8A29E]">
-                Followers &amp; audience reach across front-page stories, email alerts, video reels, and connected platforms · Default Payout Account:{' '}
+                Followers &amp; audience reach across front-page stories, email alerts, video reels, Facebook, and connected creator accounts · Default Payout Account:{' '}
                 <span className="font-medium text-[#141413] dark:text-[#F5F3EE]">
                   {data.creatorWallet.preferredDestination
                     ? `${data.creatorWallet.preferredDestination.destinationLabel} (${data.creatorWallet.preferredDestination.maskedAccount})`
@@ -803,7 +909,11 @@ export function CreatorProfileDashboardSection({
             <p className="text-[11px] font-mono tabular-nums text-[#57534E] dark:text-[#A8A29E]">
               {data.audienceStats.emailSubscribersCount.toLocaleString()} email ·{' '}
               {data.audienceStats.communityFollowers.toLocaleString()} community ·{' '}
-              {(data.audienceStats.youtubeSubscribers + data.audienceStats.tiktokFollowers).toLocaleString()} social
+              {(
+                data.audienceStats.youtubeSubscribers +
+                data.audienceStats.tiktokFollowers +
+                (data.audienceStats.facebookFollowers ?? 0)
+              ).toLocaleString()} social
             </p>
           </div>
 
@@ -906,12 +1016,14 @@ export function CreatorProfileDashboardSection({
                     <th className="py-2.5 px-3 font-medium">Status</th>
                     <th className="py-2.5 px-3 font-medium text-right">Already in Wallet</th>
                     <th className="py-2.5 px-3 font-medium text-right">Ready Now</th>
+                    <th className="py-2.5 px-3 font-medium text-right">Creator Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E5E2DC] dark:divide-[#2C2A26]">
                   {data.connectedSources.map((src) => {
                     const isGatewayRow = src.accountKey === 'live_gateways';
                     const checked = selectedSources.includes(src.accountKey);
+                    const isLinkedUrl = src.originOrHandle.startsWith('http');
                     return (
                       <tr
                         key={src.accountKey}
@@ -933,18 +1045,63 @@ export function CreatorProfileDashboardSection({
                           <div className="font-medium text-[#141413] dark:text-[#F5F3EE]">
                             {src.accountName}
                           </div>
-                          <div className="text-[11px] font-mono text-[#57534E] dark:text-[#A8A29E] truncate max-w-[260px]">
-                            {src.originOrHandle}
-                          </div>
+                          {isLinkedUrl ? (
+                            <a
+                              href={src.originOrHandle}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="block text-[11px] font-mono text-[#14532D] dark:text-[#4ADE80] underline truncate max-w-[240px]"
+                            >
+                              {src.originOrHandle}
+                            </a>
+                          ) : (
+                            <div className="text-[11px] font-mono text-[#57534E] dark:text-[#A8A29E] truncate max-w-[240px]">
+                              {src.originOrHandle}
+                            </div>
+                          )}
                         </td>
                         <td className="py-2.5 px-3 text-[#57534E] dark:text-[#A8A29E]">
                           {src.status}
                         </td>
                         <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#57534E] dark:text-[#A8A29E]">
-                          ${src.alreadyTransferredUsd.toFixed(2)}
+                          ${Math.max(src.alreadyTransferredUsd, src.walletCreditedUsd ?? 0).toFixed(2)}
                         </td>
                         <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-[#141413] dark:text-[#F5F3EE]">
                           ${src.transferableNowUsd.toFixed(2)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right">
+                          {isGatewayRow ? (
+                            <a
+                              href="#payout-hub"
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium bg-[#F5F2EB] dark:bg-[#1C1B19] border border-[#D6D1C7] dark:border-[#3A3732] rounded text-[#141413] dark:text-[#F5F3EE] whitespace-nowrap"
+                            >
+                              Rails
+                            </a>
+                          ) : (
+                            <div className="inline-flex items-center justify-end gap-1">
+                              {src.transferableNowUsd >= 0.01 && (
+                                <button
+                                  type="button"
+                                  disabled={transferring}
+                                  onClick={() => void handleTransferToCreatorWallet(false, src.accountKey)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium bg-[#141413] dark:bg-[#F5F3EE] text-white dark:text-[#141413] rounded hover:bg-[#292524] disabled:opacity-50 whitespace-nowrap"
+                                >
+                                  Transfer
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={withdrawingAccountKey !== null || withdrawing}
+                                onClick={() => void handleWithdrawConnectedAccount(src)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C] rounded disabled:opacity-50 whitespace-nowrap"
+                              >
+                                <Send className="w-3 h-3" />
+                                <span>
+                                  {withdrawingAccountKey === src.accountKey ? 'Paying…' : 'Withdraw'}
+                                </span>
+                              </button>
+                            </div>
+                          )}
                         </td>
                       </tr>
                     );

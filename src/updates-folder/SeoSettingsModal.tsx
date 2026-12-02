@@ -16,7 +16,7 @@ export const DEFAULT_GLOBAL_SEO_SETTINGS: GlobalSeoSettings = {
   author: 'News Hub 24+ Editorial Desk (newshub24plus.com)',
   ogTitle: 'News Hub 24+ (newshub24plus.com) – Official News Agency, Wire & Android APK',
   ogDescription:
-    'newshub24plus.com is the official standalone .com website of News Hub 24+ global news and media agency, linked to the Base44 app with 24/7 reporting and APK download.',
+    'newshub24plus.com is the official standalone .com website of News Hub 24+ global news and media agency, featuring 24/7 reporting, story reels, and APK download.',
   canonicalUrl: 'https://www.newshub24plus.com'
 };
 

@@ -118,7 +118,19 @@ export interface OwnerWithdrawalRecord {
   destinationLabel: string;
   maskedAccount: string;
   currency: string;
-  sourceScope: 'all_channels' | 'website' | 'android_apk' | 'base44_app';
+  sourceScope:
+    | 'all_channels'
+    | 'website'
+    | 'android_apk'
+    | 'base44_app'
+    | 'meta_facebook'
+    | 'meta_instagram'
+    | 'meta_threads'
+    | 'meta_whatsapp'
+    | 'youtube'
+    | 'creator_studio'
+    | 'airtime_bundles'
+    | 'rewards_ledger';
   sourceScopeLabel: string;
   amountUsd: number;
   processorFeeUsd?: number;

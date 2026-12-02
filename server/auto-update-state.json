@@ -1,0 +1,75 @@
+{
+  "currentRelease": {
+    "id": "REL-2026-4",
+    "osVersion": "NewsHub OS 26.4",
+    "buildNumber": "26L0204",
+    "releaseYear": 2026,
+    "codename": "Hydrogen Horizon",
+    "aiEngineModel": "gemini-4-hydrogen",
+    "triggerSource": "manual_ota_install",
+    "sha256Digest": "b59fc2783c5e2c963433c18c514dd57618536c06509117a809773b3721016697",
+    "swCacheVersion": "nh24-standalone-2026.4",
+    "tasksCompleted": [
+      "Initialized iOS-style OTA Annual Release Engine",
+      "Aligned Hydrogen AI 4 (gemini-4-hydrogen) runtime monitor",
+      "Verified Firestore rules & Service Worker cache namespace"
+    ],
+    "summaryNote": "NewsHub OS 26.4 (Hydrogen Horizon) active live release with automatic annual scheduling.",
+    "installedAt": "2026-12-02T03:09:57.287Z"
+  },
+  "copyrightYear": 2026,
+  "minorPatchCount": 4,
+  "settings": {
+    "automaticUpdatesEnabled": true,
+    "autoDownloadAndStage": true,
+    "autoSecurityResponses": true,
+    "hydrogenAi4AutonomousAudit": true,
+    "releaseChannel": "production_stable",
+    "annualRolloverMonth": 1,
+    "annualRolloverDay": 1,
+    "preferredWindowUtc": "02:00"
+  },
+  "otaPipeline": {
+    "phase": "staged_for_install",
+    "pendingTargetYear": 2027,
+    "pendingOsVersion": "NewsHub OS 27.0",
+    "pendingBuildNumber": "27A0104",
+    "pendingCodename": "Hydrogen Meridian",
+    "progressPercent": 100,
+    "sha256Digest": "966ec3a0c2b4ef4a2206377b881d473ece99d4761ebe2921a8768ea7c1a09333",
+    "lastCheckedAt": "2026-12-02T03:10:30.576Z",
+    "nextScheduledAnnualAt": "2027-01-01T02:00:00.000Z",
+    "releaseNotes": [
+      "NewsHub OS 27.0 (Hydrogen Meridian) annual platform rollout for 2027.",
+      "Updates standalone website copyright (2027), canonical metadata, and RSS/Atom/News Sitemap timestamps.",
+      "Rotates PWA Service Worker cache namespace (sw.js) for seamless zero-downtime client refreshes.",
+      "Runs Hydrogen AI 4 (gemini-4-hydrogen) editorial catalog, SEO, and Firestore security rules verification."
+    ],
+    "hydrogenAi4Brief": null,
+    "hydrogenAi4BriefGeneratedAt": null,
+    "hydrogenAi4Model": "gemini-4-hydrogen",
+    "hydrogenAi4Status": "ready",
+    "hydrogenAi4Detail": "Hydrogen AI 4 (gemini-4-hydrogen) ready for autonomous release auditing."
+  },
+  "history": [
+    {
+      "id": "REL-2026-4",
+      "osVersion": "NewsHub OS 26.4",
+      "buildNumber": "26L0204",
+      "releaseYear": 2026,
+      "codename": "Hydrogen Horizon",
+      "aiEngineModel": "gemini-4-hydrogen",
+      "triggerSource": "manual_ota_install",
+      "sha256Digest": "b59fc2783c5e2c963433c18c514dd57618536c06509117a809773b3721016697",
+      "swCacheVersion": "nh24-standalone-2026.4",
+      "tasksCompleted": [
+        "Initialized iOS-style OTA Annual Release Engine",
+        "Aligned Hydrogen AI 4 (gemini-4-hydrogen) runtime monitor",
+        "Verified Firestore rules & Service Worker cache namespace"
+      ],
+      "summaryNote": "NewsHub OS 26.4 (Hydrogen Horizon) active live release with automatic annual scheduling.",
+      "installedAt": "2026-12-02T03:09:57.287Z"
+    }
+  ],
+  "updatedAt": "2026-12-02T03:10:30.593Z"
+}
