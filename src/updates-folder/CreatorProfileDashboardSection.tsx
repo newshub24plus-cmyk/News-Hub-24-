@@ -85,6 +85,7 @@ export interface CreatorWalletReadinessPayload {
   totalExternalDisbursedUsd: number;
   readyForExternalPayment: boolean;
   liveGatewayReadyForDefault: boolean;
+  anyFiatGatewayLive?: boolean;
   readinessStatusLabel: string;
   preferredDestination: {
     id: string;
@@ -959,12 +960,18 @@ export function CreatorProfileDashboardSection({
               GH₵ {data.creatorWallet.walletBalanceGhs.toFixed(2)} · {data.creatorWallet.walletBalanceSol.toFixed(4)} SOL ·{' '}
               <span
                 className={
-                  data.creatorWallet.readyForExternalPayment
+                  data.creatorWallet.liveGatewayReadyForDefault
                     ? 'text-[#14532D] dark:text-[#4ADE80] font-semibold'
-                    : 'text-[#991B1B] dark:text-[#F87171] font-semibold'
+                    : walletBalanceUsd >= 0.01
+                      ? 'text-[#92400E] dark:text-[#FCD34D] font-semibold'
+                      : 'text-[#991B1B] dark:text-[#F87171] font-semibold'
                 }
               >
-                {data.creatorWallet.readyForExternalPayment ? 'Ready for External Payment' : 'Needs Funding / Rail'}
+                {data.creatorWallet.liveGatewayReadyForDefault
+                  ? 'Live Gateway Payout Ready'
+                  : walletBalanceUsd >= 0.01
+                    ? 'Ledger Credit · Gateway Keys Needed'
+                    : 'Wallet Empty'}
               </span>
             </p>
           </div>
@@ -983,7 +990,7 @@ export function CreatorProfileDashboardSection({
                   Connected Accounts → Stable Creator Wallet
                 </h3>
                 <p className="text-xs text-[#57534E] dark:text-[#A8A29E] mt-0.5">
-                  Transferred funds lock atomically into the integer-cent Creator Wallet and remain ready for external payment until you withdraw.
+                  Transferred amounts stay locked in the Creator Wallet ledger (and can queue for external disbursement once live payment processor keys and merchant funds are configured).
                 </p>
               </div>
               <span className="text-xs font-mono tabular-nums text-[#57534E] dark:text-[#A8A29E] whitespace-nowrap shrink-0">
@@ -1188,6 +1195,13 @@ export function CreatorProfileDashboardSection({
                 {data.creatorWallet.readinessStatusLabel}
               </p>
             </div>
+
+            {!data.creatorWallet.liveGatewayReadyForDefault && (
+              <div className="mx-4 mt-4 p-3 rounded-md border border-[#FDE68A] dark:border-[#78350F] bg-[#FFFBEB] dark:bg-[#271F0E] text-xs text-[#92400E] dark:text-[#FCD34D] leading-relaxed">
+                <strong className="font-semibold">Live Funds Status:</strong> Your{' '}
+                <span className="font-mono font-semibold">${walletBalanceUsd.toFixed(2)}</span> balance is currently internal app ledger credit (not yet backed by real bank or MoMo settlement funds). To send real external payouts, configure live provider secrets (MTN MoMo, Paystack/GhanaPay, Flutterwave, PayPal, or Stripe) and fund the connected merchant account.
+              </div>
+            )}
 
             <form onSubmit={handleWithdrawExternal} className="p-4 sm:p-5 space-y-3.5">
               <label className="block space-y-1">

@@ -1428,6 +1428,120 @@
         "summaryNote",
         "createdAt"
       ]
+    },
+    "ContinentalFollower": {
+      "title": "ContinentalFollower",
+      "description": "Public 4-continent follower network profile across Europe, Africa, America, and Asia (zero PII).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "handle": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "continent": {
+          "type": "string",
+          "enum": ["Europe", "Africa", "America", "Asia"]
+        },
+        "country": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "city": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "preferredDesks": {
+          "type": "array",
+          "description": "Bounded list of 1 to 6 followed story desks."
+        },
+        "feedChannels": {
+          "type": "array",
+          "description": "Bounded list of 1 to 5 active continental feed surfaces."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["following", "paused"]
+        },
+        "verifiedMember": { "type": "boolean" },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "displayName",
+        "handle",
+        "continent",
+        "country",
+        "city",
+        "preferredDesks",
+        "feedChannels",
+        "status",
+        "verifiedMember",
+        "joinedAt",
+        "updatedAt"
+      ]
+    },
+    "ContinentalTrendWave": {
+      "title": "ContinentalTrendWave",
+      "description": "Admin-dispatched multi-continent story trending wave across Europe, Africa, America, and Asia user feeds.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "articleId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "articleTitle": { "type": "string", "minLength": 4, "maxLength": 240 },
+        "category": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "continents": {
+          "type": "array",
+          "description": "Bounded list of 1 to 4 target continents (Europe, Africa, America, Asia)."
+        },
+        "channels": {
+          "type": "array",
+          "description": "Bounded list of 1 to 6 feed syndication surfaces."
+        },
+        "trendScoreBoost": { "type": "number" },
+        "targetReachEstimate": { "type": "number" },
+        "summaryNote": { "type": "string", "minLength": 4, "maxLength": 320 },
+        "status": {
+          "type": "string",
+          "enum": ["trending_live", "scheduled"]
+        },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "articleId",
+        "articleTitle",
+        "category",
+        "continents",
+        "channels",
+        "trendScoreBoost",
+        "targetReachEstimate",
+        "summaryNote",
+        "status",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -1518,6 +1632,14 @@
     "/system_annual_updates/{releaseId}": {
       "schema": { "$ref": "#/entities/SystemAnnualUpdate" },
       "description": "Non-PII annual OS & Hydrogen AI 4 system update release ledger managed by verified admins."
+    },
+    "/continental_followers/{followerId}": {
+      "schema": { "$ref": "#/entities/ContinentalFollower" },
+      "description": "Public 4-continent follower handles and feed preferences across Europe, Africa, America, and Asia (zero PII)."
+    },
+    "/continental_trend_waves/{waveId}": {
+      "schema": { "$ref": "#/entities/ContinentalTrendWave" },
+      "description": "Non-PII multi-continent story trending wave receipts across Europe, Africa, America, and Asia user feeds."
     }
   }
 }

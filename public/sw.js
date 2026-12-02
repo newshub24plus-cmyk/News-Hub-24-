@@ -1,4 +1,4 @@
-const CACHE_NAME = 'nh24-standalone-v1';
+const CACHE_NAME = 'nh24-standalone-2026.4';
 const STATIC_ASSETS = [
   '/',
   '/manifest.webmanifest',
@@ -32,10 +32,12 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Never cache live API, SSE streams, or media downloads
+  // Never cache live API, regional RSS feeds, or media downloads
   if (
     url.pathname.startsWith('/api/') ||
-    url.pathname.startsWith('/downloads/')
+    url.pathname.startsWith('/downloads/') ||
+    url.pathname.startsWith('/rss/') ||
+    url.pathname.endsWith('.xml')
   ) {
     return;
   }

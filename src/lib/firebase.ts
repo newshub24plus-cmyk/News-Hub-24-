@@ -1813,3 +1813,223 @@ export async function loadSystemAnnualUpdatesFromFirestore(): Promise<SystemAnnu
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
+
+// =========================================================================
+// 14. 4-CONTINENT FOLLOWER NETWORK & STORY TRENDING WAVES
+// =========================================================================
+
+export type TargetContinentFirestore = 'Europe' | 'Africa' | 'America' | 'Asia';
+
+export interface ContinentalFollowerFirestore {
+  id: string;
+  ownerUid: string;
+  displayName: string;
+  handle: string;
+  continent: TargetContinentFirestore;
+  country: string;
+  city: string;
+  preferredDesks: string[];
+  feedChannels: string[];
+  status: 'following' | 'paused';
+  verifiedMember: boolean;
+  joinedAt?: Timestamp | string;
+  updatedAt?: Timestamp | string;
+}
+
+export interface ContinentalTrendWaveFirestore {
+  id: string;
+  ownerUid: string;
+  articleId: string;
+  articleTitle: string;
+  category: string;
+  continents: TargetContinentFirestore[];
+  channels: string[];
+  trendScoreBoost: number;
+  targetReachEstimate: number;
+  summaryNote: string;
+  status: 'trending_live' | 'scheduled';
+  createdAt?: Timestamp | string;
+}
+
+function normalizeTargetContinentForFirestore(val: string): TargetContinentFirestore {
+  const s = val.trim().toLowerCase();
+  if (s === 'europe' || s.includes('europ')) return 'Europe';
+  if (s === 'america' || s.includes('americ')) return 'America';
+  if (s === 'asia' || s.includes('asia')) return 'Asia';
+  return 'Africa';
+}
+
+export async function syncContinentalFollowerToFirestore(
+  user: User,
+  follower: {
+    id: string;
+    displayName: string;
+    handle: string;
+    continent: TargetContinentFirestore;
+    country: string;
+    city: string;
+    preferredDesks: string[];
+    feedChannels: string[];
+    status: 'following' | 'paused';
+    verifiedMember?: boolean;
+  }
+): Promise<boolean> {
+  if (!user.emailVerified) return false;
+  const rawId = sanitizeDocId(follower.id, 'cf');
+  const docId = rawId.length >= 4 ? rawId : `${rawId}0000`.slice(0, 4);
+  const path = `continental_followers/${docId}`;
+  const docRef = doc(db, 'continental_followers', docId);
+  try {
+    const existing = await getDoc(docRef);
+    const desks = (follower.preferredDesks.length > 0 ? follower.preferredDesks : ['World'])
+      .slice(0, 6)
+      .map((d) => clampBoundedStr(d, 2, 40, 'World'));
+    const channels = (follower.feedChannels.length > 0 ? follower.feedChannels : ['Front-Page Story Feed'])
+      .slice(0, 5)
+      .map((c) => clampBoundedStr(c, 2, 48, 'Front-Page Story Feed'));
+    const cleanHandle = clampBoundedStr(
+      follower.handle.startsWith('@') ? follower.handle : `@${follower.handle}`,
+      2,
+      40,
+      '@reader'
+    );
+    const payload = {
+      displayName: clampBoundedStr(follower.displayName, 2, 80, 'News Hub Reader'),
+      handle: cleanHandle,
+      continent: normalizeTargetContinentForFirestore(follower.continent),
+      country: clampBoundedStr(follower.country, 2, 64, 'Ghana'),
+      city: clampBoundedStr(follower.city, 2, 64, 'Accra'),
+      preferredDesks: desks,
+      feedChannels: channels,
+      status: follower.status
+    };
+
+    if (!existing.exists()) {
+      await setDoc(docRef, {
+        id: docId,
+        ownerUid: user.uid,
+        ...payload,
+        verifiedMember: Boolean(follower.verifiedMember ?? user.emailVerified),
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    } else {
+      await updateDoc(docRef, {
+        ...payload,
+        updatedAt: serverTimestamp()
+      });
+    }
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function loadContinentalFollowersFromFirestore(): Promise<ContinentalFollowerFirestore[]> {
+  const path = 'continental_followers';
+  try {
+    const q = query(collection(db, path), orderBy('updatedAt', 'desc'), limit(40));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const raw = d.data() as ContinentalFollowerFirestore;
+      const joinedIso =
+        raw.joinedAt && typeof raw.joinedAt === 'object' && 'toDate' in raw.joinedAt
+          ? raw.joinedAt.toDate().toISOString()
+          : typeof raw.joinedAt === 'string'
+            ? raw.joinedAt
+            : new Date().toISOString();
+      const updatedIso =
+        raw.updatedAt && typeof raw.updatedAt === 'object' && 'toDate' in raw.updatedAt
+          ? raw.updatedAt.toDate().toISOString()
+          : typeof raw.updatedAt === 'string'
+            ? raw.updatedAt
+            : joinedIso;
+      return {
+        ...raw,
+        joinedAt: joinedIso,
+        updatedAt: updatedIso
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function syncContinentalTrendWaveToFirestore(
+  user: User,
+  wave: {
+    id: string;
+    articleId: string;
+    articleTitle: string;
+    category: string;
+    continents: TargetContinentFirestore[];
+    channels: string[];
+    trendScoreBoost: number;
+    targetReachEstimate: number;
+    summaryNote: string;
+    status: 'trending_live' | 'scheduled';
+  }
+): Promise<boolean> {
+  if (!isAgencyAdminUser(user)) return false;
+  const rawId = sanitizeDocId(wave.id, 'tw');
+  const docId = rawId.length >= 4 ? rawId : `${rawId}0000`.slice(0, 4);
+  const articleId = sanitizeDocId(wave.articleId, 'art');
+  const path = `continental_trend_waves/${docId}`;
+  const docRef = doc(db, 'continental_trend_waves', docId);
+  try {
+    const existing = await getDoc(docRef);
+    if (existing.exists()) return true;
+    const continents = (wave.continents.length > 0 ? wave.continents : ['Europe', 'Africa', 'America', 'Asia'])
+      .slice(0, 4)
+      .map((c) => normalizeTargetContinentForFirestore(c));
+    const channels = (wave.channels.length > 0 ? wave.channels : ['Front-Page Story Feed'])
+      .slice(0, 6)
+      .map((c) => clampBoundedStr(c, 2, 64, 'Front-Page Story Feed'));
+
+    await setDoc(docRef, {
+      id: docId,
+      ownerUid: user.uid,
+      articleId: articleId.length >= 2 ? articleId : 'nh24-001',
+      articleTitle: clampBoundedStr(wave.articleTitle, 4, 240, 'News Hub 24+ Continental Dispatch'),
+      category: clampBoundedStr(wave.category, 2, 64, 'World'),
+      continents,
+      channels,
+      trendScoreBoost: Math.max(1, Math.min(100, Math.round(wave.trendScoreBoost || 30))),
+      targetReachEstimate: Math.max(1, Math.min(100000000, Math.round(wave.targetReachEstimate || 100))),
+      summaryNote: clampBoundedStr(
+        wave.summaryNote,
+        4,
+        320,
+        'Multi-continent feed trending wave activated.'
+      ),
+      status: wave.status,
+      createdAt: serverTimestamp()
+    });
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function loadContinentalTrendWavesFromFirestore(): Promise<ContinentalTrendWaveFirestore[]> {
+  const path = 'continental_trend_waves';
+  try {
+    const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(25));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const raw = d.data() as ContinentalTrendWaveFirestore;
+      const createdIso =
+        raw.createdAt && typeof raw.createdAt === 'object' && 'toDate' in raw.createdAt
+          ? raw.createdAt.toDate().toISOString()
+          : typeof raw.createdAt === 'string'
+            ? raw.createdAt
+            : new Date().toISOString();
+      return {
+        ...raw,
+        createdAt: createdIso
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}

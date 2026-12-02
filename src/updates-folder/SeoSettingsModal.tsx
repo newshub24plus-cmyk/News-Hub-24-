@@ -8,15 +8,15 @@ import {
 } from '../lib/firebase';
 
 export const DEFAULT_GLOBAL_SEO_SETTINGS: GlobalSeoSettings = {
-  title: 'News Hub 24+ (newshub24plus.com) – Official News Agency, Wire & Android APK',
+  title: 'News Hub 24+ – Global Breaking News & World Wire',
   description:
-    'newshub24plus.com is the official standalone .com website of News Hub 24+ global news and media agency, featuring 24/7 reporting, GhanaPay monetization, and Android APK download.',
+    'Independent 24/7 global breaking news, investigations, video reels, and regional feeds across Africa, Europe, America, and Asia on newshub24plus.com.',
   news_keywords:
-    'newshub24plus.com, News Hub 24+, Ghana news, MTN MoMo, global news, breaking news, media agency, investigative journalism, Android APK',
+    'newshub24plus.com, News Hub 24+, Ghana News, Africa News, Europe News, America News, Asia News, breaking news, investigative journalism, video reels, Android APK',
   author: 'News Hub 24+ Editorial Desk (newshub24plus.com)',
-  ogTitle: 'News Hub 24+ (newshub24plus.com) – Official News Agency, Wire & Android APK',
+  ogTitle: 'News Hub 24+ – Global Breaking News & World Wire',
   ogDescription:
-    'newshub24plus.com is the official standalone .com website of News Hub 24+ global news and media agency, featuring 24/7 reporting, story reels, and APK download.',
+    'Independent 24/7 global breaking news, investigations, video reels, and regional feeds across Africa, Europe, America, and Asia on newshub24plus.com.',
   canonicalUrl: 'https://www.newshub24plus.com'
 };
 

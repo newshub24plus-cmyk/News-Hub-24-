@@ -721,6 +721,63 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidTargetContinent(c) {
+      return c == 'Europe' || c == 'Africa' || c == 'America' || c == 'Asia';
+    }
+
+    function isValidContinentalFollower(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'displayName', 'handle', 'continent', 'country', 'city',
+          'preferredDesks', 'feedChannels', 'status', 'verifiedMember', 'joinedAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'displayName', 'handle', 'continent', 'country', 'city',
+          'preferredDesks', 'feedChannels', 'status', 'verifiedMember', 'joinedAt', 'updatedAt'
+        ])
+        && isValidId(data.id) && data.id.size() >= 4
+        && isValidId(data.ownerUid)
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 80
+        && data.handle is string && data.handle.size() >= 2 && data.handle.size() <= 40
+        && isValidTargetContinent(data.continent)
+        && data.country is string && data.country.size() >= 2 && data.country.size() <= 64
+        && data.city is string && data.city.size() >= 2 && data.city.size() <= 64
+        && data.preferredDesks is list && data.preferredDesks.size() >= 1 && data.preferredDesks.size() <= 6
+        && data.preferredDesks[0] is string && data.preferredDesks[0].size() >= 2 && data.preferredDesks[0].size() <= 40
+        && data.feedChannels is list && data.feedChannels.size() >= 1 && data.feedChannels.size() <= 5
+        && data.feedChannels[0] is string && data.feedChannels[0].size() >= 2 && data.feedChannels[0].size() <= 48
+        && (data.status == 'following' || data.status == 'paused')
+        && data.verifiedMember is bool
+        && data.joinedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidContinentalTrendWave(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'articleId', 'articleTitle', 'category',
+          'continents', 'channels', 'trendScoreBoost', 'targetReachEstimate',
+          'summaryNote', 'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'articleId', 'articleTitle', 'category',
+          'continents', 'channels', 'trendScoreBoost', 'targetReachEstimate',
+          'summaryNote', 'status', 'createdAt'
+        ])
+        && isValidId(data.id) && data.id.size() >= 4
+        && isValidId(data.ownerUid)
+        && isValidId(data.articleId) && data.articleId.size() >= 2
+        && data.articleTitle is string && data.articleTitle.size() >= 4 && data.articleTitle.size() <= 240
+        && data.category is string && data.category.size() >= 2 && data.category.size() <= 64
+        && data.continents is list && data.continents.size() >= 1 && data.continents.size() <= 4
+        && isValidTargetContinent(data.continents[0])
+        && data.channels is list && data.channels.size() >= 1 && data.channels.size() <= 6
+        && data.channels[0] is string && data.channels[0].size() >= 2 && data.channels[0].size() <= 64
+        && data.trendScoreBoost is number && data.trendScoreBoost >= 1 && data.trendScoreBoost <= 100
+        && data.targetReachEstimate is number && data.targetReachEstimate >= 1 && data.targetReachEstimate <= 100000000
+        && data.summaryNote is string && data.summaryNote.size() >= 4 && data.summaryNote.size() <= 320
+        && (data.status == 'trending_live' || data.status == 'scheduled')
+        && data.createdAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection: /admins/{userId}
     // -------------------------------------------------------------------------
@@ -1307,6 +1364,59 @@ service cloud.firestore {
         && incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /continental_followers/{followerId}
+    // Public 4-continent follower handles & feed preferences (zero PII).
+    // -------------------------------------------------------------------------
+    match /continental_followers/{followerId} {
+      allow get: if isValidId(followerId);
+      allow list: if true;
+      allow create: if isVerifiedSignedIn()
+        && isValidId(followerId)
+        && isValidContinentalFollower(incoming())
+        && incoming().id == followerId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().joinedAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedSignedIn()
+        && isValidId(followerId)
+        && isValidContinentalFollower(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().joinedAt == existing().joinedAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            existing().ownerUid == request.auth.uid
+            && incoming().verifiedMember == existing().verifiedMember
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'handle', 'continent', 'country', 'city',
+              'preferredDesks', 'feedChannels', 'status', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isSignedIn() && isValidId(followerId)
+        && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /continental_trend_waves/{waveId}
+    // Public multi-continent feed trending receipts written by verified admins.
+    // -------------------------------------------------------------------------
+    match /continental_trend_waves/{waveId} {
+      allow get: if isValidId(waveId);
+      allow list: if true;
+      allow create: if isAdmin()
+        && isValidId(waveId)
+        && isValidContinentalTrendWave(incoming())
+        && incoming().id == waveId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(waveId);
     }
   }
 }

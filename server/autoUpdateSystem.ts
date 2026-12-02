@@ -258,6 +258,9 @@ export function loadAutoUpdateState(): AutoUpdateState {
           history: Array.isArray(parsed.history) && parsed.history.length > 0 ? parsed.history.slice(0, 30) : [parsed.currentRelease],
           updatedAt: parsed.updatedAt || new Date().toISOString()
         };
+        if (merged.currentRelease.swCacheVersion) {
+          updateServiceWorkerCacheVersion(merged.currentRelease.swCacheVersion);
+        }
         return merged;
       }
     }

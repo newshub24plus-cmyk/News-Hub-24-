@@ -230,6 +230,26 @@ import {
   type AutoUpdateState,
   type AutoUpdateTriggerSource
 } from './server/autoUpdateSystem.ts';
+import {
+  CONTINENTAL_FEED_CHANNELS,
+  CONTINENTAL_HUBS,
+  CONTINENT_BY_SLUG,
+  SLUG_BY_CONTINENT,
+  TARGET_CONTINENTS,
+  buildContinentalRssXml,
+  loadContinentalNetworkState,
+  mergeFollowersAcrossContinents,
+  normalizeTargetContinent,
+  rankStoriesForContinent,
+  saveContinentalNetworkState,
+  toCommunityContinent,
+  type ContinentalFeedActivityItem,
+  type ContinentalFollowerProfile,
+  type ContinentalNetworkState,
+  type ContinentalSlug,
+  type ContinentalTrendWaveRecord,
+  type TargetContinent
+} from './server/continentalNetwork.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -246,6 +266,7 @@ const treasuryLedgerState: TreasuryLedgerState = loadTreasuryLedgerState();
 const creatorEarningsState: CreatorEarningsState = loadCreatorEarningsState();
 const commercialSystemState: CommercialSystemState = loadCommercialSystemState();
 const autoUpdateState: AutoUpdateState = loadAutoUpdateState();
+const continentalNetworkState: ContinentalNetworkState = loadContinentalNetworkState();
 
 function resolvePublicationMeta(rawId?: unknown, rawTitle?: unknown, rawType?: unknown): {
   id: string;
@@ -777,17 +798,17 @@ interface DynamicSeoSettings {
 }
 
 const DEFAULT_SEO_SETTINGS: DynamicSeoSettings = {
-  title: 'News Hub 24+ (newshub24plus.com) – Official News Agency, Wire & Android APK',
+  title: 'News Hub 24+ – Global Breaking News & World Wire',
   description:
-    'newshub24plus.com is the official standalone .com website of News Hub 24+ global news and media agency, featuring 24/7 reporting, video monetization, and Android APK download.',
+    'Independent 24/7 global breaking news, investigations, video reels, and regional feeds across Africa, Europe, America, and Asia on newshub24plus.com.',
   news_keywords:
-    'newshub24plus.com, News Hub 24+, Ghana News, GhanaPay, MTN MoMo, official website, global news, breaking news, investigative journalism, Android APK',
+    'newshub24plus.com, News Hub 24+, Ghana News, Africa News, Europe News, America News, Asia News, breaking news, investigative journalism, video reels, Android APK',
   author: 'News Hub 24+ Editorial Desk (newshub24plus.com)',
-  ogTitle: 'News Hub 24+ (newshub24plus.com) – Official News Agency, Wire & Android APK',
+  ogTitle: 'News Hub 24+ – Global Breaking News & World Wire',
   ogDescription:
-    'newshub24plus.com is the official standalone .com website of News Hub 24+ global news and media agency, featuring 24/7 reporting and Android APK download.',
+    'Independent 24/7 global breaking news, investigations, video reels, and regional feeds across Africa, Europe, America, and Asia on newshub24plus.com.',
   canonicalUrl: 'https://www.newshub24plus.com',
-  updatedAt: '2026-11-16T00:00:00Z',
+  updatedAt: '2026-12-01T00:00:00Z',
   updatedBy: 'newshub24plus@gmail.com'
 };
 
@@ -3842,14 +3863,21 @@ async function startServer() {
   app.get('/ads.txt', (_req: Request, res: Response) => {
     const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
     if (caps.adsensePublisherId) {
       res.send(
-        `# News Hub 24+ Authorized Digital Sellers\ngoogle.com, ${caps.adsensePublisherId}, DIRECT, f08c47fec0942fa0\n`
+        [
+          `# News Hub 24+ (${domainConfig.primaryDomain}) Authorized Digital Sellers`,
+          `google.com, ${caps.adsensePublisherId}, DIRECT, f08c47fec0942fa0`
+        ].join('\n') + '\n'
       );
       return;
     }
     res.send(
-      '# News Hub 24+ Authorized Digital Sellers\n# Set GOOGLE_ADSENSE_PUBLISHER_ID=pub-XXXXXXXXXXXXXXXX in server environment secrets to activate programmatic Google AdSense inventory.\n'
+      [
+        `# News Hub 24+ (${domainConfig.primaryDomain}) Authorized Digital Sellers`,
+        '# Set GOOGLE_ADSENSE_PUBLISHER_ID=pub-XXXXXXXXXXXXXXXX in Settings > Secrets to activate programmatic Google AdSense inventory.'
+      ].join('\n') + '\n'
     );
   });
 
@@ -4232,15 +4260,20 @@ async function startServer() {
   app.get('/manifest.webmanifest', (req: Request, res: Response) => {
     const baseUrl = resolveBaseUrl(req);
     res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
     res.json({
       id: '/',
-      name: 'News Hub 24+ — Standalone Global News',
+      name: 'News Hub 24+ — Global Breaking News & World Wire',
       short_name: 'NewsHub24+',
       description:
-        'Official standalone website and installable reader for News Hub 24+ (newshub24plus.com), featuring 24/7 reporting, story reels, and direct syndication.',
+        'Independent 24/7 global breaking news, investigations, video reels, and regional feeds across Africa, Europe, America, and Asia.',
+      lang: 'en',
+      dir: 'ltr',
       start_url: '/',
       scope: '/',
       display: 'standalone',
+      orientation: 'any',
+      categories: ['news', 'magazines'],
       background_color: '#FBF9F5',
       theme_color: '#991B1B',
       icons: [
@@ -4267,6 +4300,23 @@ async function startServer() {
           sizes: 'any',
           type: 'image/svg+xml',
           purpose: 'any'
+        }
+      ],
+      shortcuts: [
+        {
+          name: 'Top Breaking Stories',
+          short_name: 'Top Stories',
+          url: '/#top-stories'
+        },
+        {
+          name: 'Video Reels Hub',
+          short_name: 'Reels',
+          url: '/#video-hub'
+        },
+        {
+          name: 'Follower Alerts',
+          short_name: 'Alerts',
+          url: '/#follower-alerts'
         }
       ],
       related_applications: [
@@ -8548,7 +8598,8 @@ async function startServer() {
         (defaultMethod?.rail === 'paypal' && caps.paypalConfigured)
     );
 
-    const readyForExternalPayment = walletBalanceUsd >= 0.01 && hasValidDestination;
+    const ledgerFundedWithDestination = walletBalanceUsd >= 0.01 && hasValidDestination;
+    const readyForExternalPayment = ledgerFundedWithDestination && liveGatewayReadyForDefault;
 
     return {
       schemaVersion: creatorWalletState.schemaVersion,
@@ -8568,13 +8619,14 @@ async function startServer() {
       totalExternalDisbursedUsd,
       readyForExternalPayment,
       liveGatewayReadyForDefault,
-      readinessStatusLabel: !readyForExternalPayment
-        ? walletBalanceUsd < 0.01
+      anyFiatGatewayLive: caps.anyFiatGatewayLive,
+      readinessStatusLabel: !hasValidDestination
+        ? 'Add a Preferred External Account'
+        : walletBalanceUsd < 0.01
           ? 'Wallet Empty — Transfer Funds From Connected Accounts'
-          : 'Add a Preferred External Account'
-        : liveGatewayReadyForDefault
-          ? 'Ready for Instant External Payment (Live Gateway Active)'
-          : 'Ready in Creator Wallet (Preferred Account Verified · Unlimited Duration)',
+          : liveGatewayReadyForDefault
+            ? 'Ready for Instant External Payment (Live Gateway Active)'
+            : 'Internal Ledger Credit Only — Configure Live Payment Keys & Funded Merchant Balance to Withdraw Externally',
       preferredDestination: defaultMethod
         ? {
             id: defaultMethod.id,
@@ -8589,16 +8641,16 @@ async function startServer() {
       readinessChecks: [
         {
           id: 'wallet_funded',
-          label: 'Creator Wallet Funded & Protected',
+          label: 'Creator Wallet Ledger Balance',
           passed: walletBalanceUsd >= 0.01,
           detail:
             walletBalanceUsd >= 0.01
-              ? `$${walletBalanceUsd.toFixed(2)} USD (GH₵ ${(walletBalanceUsd * fxGhsRate).toFixed(2)}) locked in integer-cent Creator Wallet`
-              : 'Transfer funds from connected accounts to fund external payout'
+              ? `$${walletBalanceUsd.toFixed(2)} USD (GH₵ ${(walletBalanceUsd * fxGhsRate).toFixed(2)}) tracked in Creator Wallet ledger`
+              : 'Transfer funds from connected accounts to populate wallet ledger'
         },
         {
           id: 'destination_verified',
-          label: 'Preferred External Account Verified',
+          label: 'Preferred External Account Saved',
           passed: hasValidDestination,
           detail: defaultMethod
             ? `${defaultMethod.destinationLabel} (${defaultMethod.maskedAccount})`
@@ -8612,11 +8664,11 @@ async function startServer() {
         },
         {
           id: 'live_gateway_rail',
-          label: 'External Payment Gateway Rail',
+          label: 'Live External Payment Gateway Rail',
           passed: liveGatewayReadyForDefault,
           detail: liveGatewayReadyForDefault
             ? 'Live external API credentials detected — instant direct transfer enabled'
-            : 'Preferred account queue & reversible treasury ledger ready; add MTN MoMo / Paystack / Flutterwave keys for instant API push'
+            : 'No live payment processor keys (MTN MoMo, Paystack, Flutterwave, PayPal, Stripe) in Settings → Secrets. Current balance is internal ledger credit and cannot hit external MoMo/bank yet.'
         }
       ],
       sourceBuckets: Object.values(creatorWalletState.sourceBuckets),
@@ -11264,17 +11316,6 @@ async function startServer() {
   app.get('/CNAME', (_req: Request, res: Response) => {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.send(`${domainConfig.wwwDomain}\n`);
-  });
-
-  app.get('/ads.txt', (_req: Request, res: Response) => {
-    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-    res.send(
-      [
-        `# News Hub 24+ (${domainConfig.primaryDomain}) Authorized Digital Sellers`,
-        `${domainConfig.primaryDomain}, pub-nh24plus-2026, DIRECT, f08c47fec0942fa0`,
-        `${domainConfig.wwwDomain}, pub-nh24plus-2026, DIRECT, f08c47fec0942fa0`
-      ].join('\n')
-    );
   });
 
   app.get('/.well-known/assetlinks.json', (_req: Request, res: Response) => {
@@ -15290,7 +15331,17 @@ async function startServer() {
       base44AppUrl: linkedBase44Url,
       apkFilename: APK_FILENAME,
       apkDownloadUrl: `/downloads/${APK_FILENAME}`,
-      sitemaps: ['/robots.txt', '/sitemap_index.xml', '/news-sitemap.xml', '/video-sitemap.xml', '/rss.xml'],
+      sitemaps: [
+        '/robots.txt',
+        '/sitemap_index.xml',
+        '/news-sitemap.xml',
+        '/video-sitemap.xml',
+        '/rss.xml',
+        '/rss/europe.xml',
+        '/rss/africa.xml',
+        '/rss/america.xml',
+        '/rss/asia.xml'
+      ],
       integrations: {
         mtnMomoLive: caps.mtnMomoConfigured,
         ghanaPayLive: caps.ghanaPayConfigured,
@@ -15308,6 +15359,15 @@ async function startServer() {
         automaticUpdatesEnabled: autoUpdateState.settings.automaticUpdatesEnabled,
         nextScheduledAnnualAt: autoUpdateState.otaPipeline.nextScheduledAnnualAt,
         aiEngineModel: 'gemini-4-hydrogen'
+      },
+      continentalNetwork: {
+        continents: TARGET_CONTINENTS.length,
+        regionalHubs: CONTINENTAL_HUBS.length,
+        activeFollowers: mergeFollowersAcrossContinents({
+          networkFollowers: continentalNetworkState.followers,
+          communityFollowers: communityState.followers
+        }).mergedFollowers.filter((f) => f.status === 'following').length,
+        trendWaves: continentalNetworkState.trendWaves.length
       },
       checkedAt: new Date().toISOString()
     });
@@ -18734,6 +18794,628 @@ async function startServer() {
       autoUpdate: buildAutoUpdateResponsePayload(),
       audit,
       message: audit.detail
+    });
+  });
+
+  // =========================================================================
+  // 22. 4-CONTINENT FOLLOWER NETWORK & STORY TRENDING ENGINE (EUROPE, AFRICA, AMERICA, ASIA)
+  // =========================================================================
+
+  function buildContinentalNetworkStatusPayload(baseOrigin: string) {
+    const allArticles = getAllArticles();
+    const { mergedFollowers, countsByContinent, verifiedByContinent } =
+      mergeFollowersAcrossContinents({
+        networkFollowers: continentalNetworkState.followers,
+        communityFollowers: communityState.followers
+      });
+
+    let totalFollowers = 0;
+    let totalVerifiedFollowers = 0;
+    let totalImpressions = 0;
+    let totalClicks = 0;
+    let totalShares = 0;
+    let totalTrendUpvotes = 0;
+
+    const continents = TARGET_CONTINENTS.map((continent) => {
+      const slug = SLUG_BY_CONTINENT[continent];
+      const hubs = CONTINENTAL_HUBS.filter((h) => h.continent === continent);
+      const metrics = continentalNetworkState.metricsByContinent[continent];
+      const followerCount = countsByContinent[continent] || 0;
+      const verifiedFollowersCount = verifiedByContinent[continent] || 0;
+      const activeWaveCount = continentalNetworkState.trendWaves.filter((w) =>
+        w.continents.includes(continent)
+      ).length;
+      const ranked = rankStoriesForContinent({
+        articles: allArticles,
+        continent,
+        state: continentalNetworkState,
+        reactionsByArticle: communityState.reactionsByArticle,
+        baseOrigin
+      });
+
+      totalFollowers += followerCount;
+      totalVerifiedFollowers += verifiedFollowersCount;
+      totalImpressions += metrics.feedImpressions;
+      totalClicks += metrics.storyClicks;
+      totalShares += metrics.storyShares;
+      totalTrendUpvotes += metrics.trendUpvotes;
+
+      return {
+        continent,
+        slug,
+        hubCount: hubs.length,
+        hubs,
+        followerCount,
+        verifiedFollowersCount,
+        feedImpressions: metrics.feedImpressions,
+        storyClicks: metrics.storyClicks,
+        storyShares: metrics.storyShares,
+        trendUpvotes: metrics.trendUpvotes,
+        lastActivityAt: metrics.lastActivityAt,
+        activeWaveCount,
+        feedUrl: `/api/continental-network/feed/${slug}`,
+        rssUrl: `/rss/${slug}.xml`,
+        topStories: ranked.slice(0, 8)
+      };
+    });
+
+    return {
+      continents,
+      totals: {
+        totalFollowers,
+        totalVerifiedFollowers,
+        totalImpressions,
+        totalClicks,
+        totalShares,
+        totalTrendUpvotes,
+        totalTrendWaves: continentalNetworkState.trendWaves.length,
+        activeContinents: TARGET_CONTINENTS.length,
+        regionalHubsCount: CONTINENTAL_HUBS.length
+      },
+      hubs: CONTINENTAL_HUBS,
+      channels: [...CONTINENTAL_FEED_CHANNELS],
+      followers: mergedFollowers.slice(0, 60),
+      trendWaves: continentalNetworkState.trendWaves.slice(0, 30),
+      recentActivity: continentalNetworkState.recentActivity.slice(0, 30),
+      generatedAt: new Date().toISOString()
+    };
+  }
+
+  function resolveContinentParam(raw: string): TargetContinent | null {
+    const clean = raw.trim().toLowerCase();
+    if (clean === 'europe' || clean === 'africa' || clean === 'america' || clean === 'asia') {
+      return CONTINENT_BY_SLUG[clean as ContinentalSlug];
+    }
+    return null;
+  }
+
+  app.get('/api/continental-network/status', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const baseOrigin = resolveBaseUrl(req);
+    res.json(buildContinentalNetworkStatusPayload(baseOrigin));
+  });
+
+  app.get('/api/continental-network/feed/:continent', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const targetContinent = resolveContinentParam(req.params.continent || '');
+    if (!targetContinent) {
+      res.status(404).json({ error: 'Unknown continent feed. Use europe, africa, america, or asia.' });
+      return;
+    }
+
+    const baseOrigin = resolveBaseUrl(req);
+    if (req.query.track === '1') {
+      continentalNetworkState.metricsByContinent[targetContinent].feedImpressions += 1;
+      continentalNetworkState.metricsByContinent[targetContinent].lastActivityAt =
+        new Date().toISOString();
+      saveContinentalNetworkState(continentalNetworkState);
+    }
+
+    const stories = rankStoriesForContinent({
+      articles: getAllArticles(),
+      continent: targetContinent,
+      state: continentalNetworkState,
+      reactionsByArticle: communityState.reactionsByArticle,
+      baseOrigin
+    });
+
+    const { countsByContinent } = mergeFollowersAcrossContinents({
+      networkFollowers: continentalNetworkState.followers,
+      communityFollowers: communityState.followers
+    });
+
+    res.json({
+      continent: targetContinent,
+      slug: SLUG_BY_CONTINENT[targetContinent],
+      hubCount: CONTINENTAL_HUBS.filter((h) => h.continent === targetContinent).length,
+      followersCount: countsByContinent[targetContinent] || 0,
+      rssUrl: `/rss/${SLUG_BY_CONTINENT[targetContinent]}.xml`,
+      stories,
+      generatedAt: new Date().toISOString()
+    });
+  });
+
+  for (const slug of ['europe', 'africa', 'america', 'asia'] as const) {
+    app.get(`/rss/${slug}.xml`, (req: Request, res: Response) => {
+      const targetContinent = CONTINENT_BY_SLUG[slug];
+      const baseOrigin = resolveBaseUrl(req);
+      const rankedStories = rankStoriesForContinent({
+        articles: getAllArticles(),
+        continent: targetContinent,
+        state: continentalNetworkState,
+        reactionsByArticle: communityState.reactionsByArticle,
+        baseOrigin
+      });
+      const xml = buildContinentalRssXml({
+        continent: targetContinent,
+        rankedStories,
+        baseOrigin,
+        primaryDomain: domainConfig.primaryDomain
+      });
+      res.setHeader('Content-Type', 'application/rss+xml; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(xml);
+    });
+  }
+
+  app.post('/api/continental-network/follow', async (req: Request, res: Response) => {
+    const {
+      ownerUid,
+      displayName,
+      handle,
+      continent,
+      country,
+      city,
+      preferredDesks,
+      feedChannels,
+      email,
+      verifiedMember
+    } = req.body ?? {};
+
+    const cleanName = typeof displayName === 'string' ? displayName.trim() : '';
+    if (cleanName.length < 2) {
+      res.status(400).json({ error: 'Please enter a follower name (at least 2 characters).' });
+      return;
+    }
+
+    const targetContinent = normalizeTargetContinent(continent);
+    const defaultCityByContinent: Record<TargetContinent, { city: string; country: string }> = {
+      Europe: { city: 'London', country: 'United Kingdom' },
+      Africa: { city: 'Accra', country: 'Ghana' },
+      America: { city: 'New York', country: 'United States' },
+      Asia: { city: 'Singapore', country: 'Singapore' }
+    };
+
+    const rawHandle =
+      typeof handle === 'string' && handle.trim().length >= 2
+        ? handle.trim().replace(/\s+/g, '')
+        : cleanName.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 20) || 'reader';
+    const normalizedHandle = rawHandle.startsWith('@')
+      ? rawHandle.slice(0, 40)
+      : `@${rawHandle.slice(0, 39)}`;
+
+    const desksList: string[] = Array.isArray(preferredDesks)
+      ? preferredDesks.filter((d): d is string => typeof d === 'string' && d.trim().length > 0).slice(0, 6)
+      : ['World', 'Economy'];
+    if (desksList.length === 0) desksList.push('World');
+
+    const channelsList: string[] = Array.isArray(feedChannels)
+      ? feedChannels.filter((c): c is string => typeof c === 'string' && c.trim().length > 0).slice(0, 5)
+      : ['Front-Page Story Feed', 'Breaking Email Alerts'];
+    if (channelsList.length === 0) channelsList.push('Front-Page Story Feed');
+
+    const validEmail =
+      typeof email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())
+        ? email.trim().toLowerCase()
+        : null;
+
+    const cleanCountry =
+      typeof country === 'string' && country.trim().length >= 2
+        ? country.trim().slice(0, 64)
+        : defaultCityByContinent[targetContinent].country;
+    const cleanCity =
+      typeof city === 'string' && city.trim().length >= 2
+        ? city.trim().slice(0, 64)
+        : defaultCityByContinent[targetContinent].city;
+    const uidStr = typeof ownerUid === 'string' && ownerUid.trim() ? ownerUid.trim().slice(0, 80) : 'reader';
+    const nowIso = new Date().toISOString();
+
+    const existing = continentalNetworkState.followers.find(
+      (f) => f.handle.toLowerCase() === normalizedHandle.toLowerCase() || (uidStr !== 'reader' && f.ownerUid === uidStr)
+    );
+
+    let follower: ContinentalFollowerProfile;
+    if (existing) {
+      existing.displayName = cleanName.slice(0, 80);
+      existing.continent = targetContinent;
+      existing.country = cleanCountry;
+      existing.city = cleanCity;
+      existing.preferredDesks = desksList;
+      existing.feedChannels = channelsList;
+      existing.emailSubscribed = Boolean(existing.emailSubscribed || validEmail);
+      existing.status = 'following';
+      existing.verifiedMember = Boolean(verifiedMember || existing.verifiedMember);
+      existing.updatedAt = nowIso;
+      follower = existing;
+    } else {
+      follower = {
+        id: `CF-${Date.now().toString(36).toUpperCase().slice(-5)}-${Math.random().toString(36).slice(2, 4).toUpperCase()}`,
+        ownerUid: uidStr,
+        displayName: cleanName.slice(0, 80),
+        handle: normalizedHandle,
+        continent: targetContinent,
+        country: cleanCountry,
+        city: cleanCity,
+        preferredDesks: desksList,
+        feedChannels: channelsList,
+        emailSubscribed: Boolean(validEmail),
+        status: 'following',
+        verifiedMember: Boolean(verifiedMember),
+        joinedAt: nowIso,
+        updatedAt: nowIso
+      };
+      continentalNetworkState.followers.unshift(follower);
+      if (continentalNetworkState.followers.length > 500) {
+        continentalNetworkState.followers.length = 500;
+      }
+    }
+    saveContinentalNetworkState(continentalNetworkState);
+
+    // Keep Community state synchronized with the 4-continent follower profile
+    const communityContinent = toCommunityContinent(targetContinent);
+    const existingCommunity = communityState.followers.find(
+      (f) => f.handle.toLowerCase() === normalizedHandle.toLowerCase() || (uidStr !== 'reader' && f.ownerUid === uidStr)
+    );
+    if (existingCommunity) {
+      existingCommunity.displayName = follower.displayName;
+      existingCommunity.country = follower.country;
+      existingCommunity.continent = communityContinent;
+      existingCommunity.preferredDesks = follower.preferredDesks;
+      existingCommunity.status = 'following';
+      existingCommunity.verifiedMember = follower.verifiedMember;
+      existingCommunity.updatedAt = nowIso;
+    } else {
+      communityState.followers.unshift({
+        id: follower.id,
+        ownerUid: follower.ownerUid,
+        displayName: follower.displayName,
+        handle: follower.handle,
+        country: follower.country,
+        continent: communityContinent,
+        preferredDesks: follower.preferredDesks,
+        status: 'following',
+        verifiedMember: follower.verifiedMember,
+        joinedAt: nowIso,
+        updatedAt: nowIso
+      });
+      if (communityState.followers.length > 500) communityState.followers.length = 500;
+    }
+    saveCommunityAndSyndicationState(communityState);
+
+    let alertSubscribed = false;
+    if (validEmail) {
+      const { subscriber } = subscribeFollowerForAlerts({
+        email: validEmail,
+        followerName: follower.displayName,
+        catalogs: desksList.filter((d) => ARTICLE_CATALOGS.includes(d as NewsArticle['category'])),
+        catalog: 'All Dispatches',
+        frequency: 'instant'
+      });
+      alertSubscribed = true;
+      const latestArticle = getAllArticles()[0];
+      void sendWelcomeEmailToFollower({
+        subscriber,
+        latestArticle: latestArticle
+          ? {
+              id: latestArticle.id,
+              slug: latestArticle.slug,
+              title: latestArticle.title,
+              deck: latestArticle.deck,
+              category: latestArticle.category,
+              kicker: latestArticle.kicker,
+              author: latestArticle.author,
+              bureau: latestArticle.bureau,
+              readTime: latestArticle.readTime,
+              breaking: latestArticle.breaking,
+              publishedAt: latestArticle.publishedAt
+            }
+          : null,
+        baseUrl: resolvePublicReaderBaseUrl(req)
+      }).catch(() => {});
+    }
+
+    const baseOrigin = resolveBaseUrl(req);
+    res.status(201).json({
+      follower,
+      alertSubscribed,
+      alertStatus: getSanitizedAlertStatusPayload(),
+      network: buildContinentalNetworkStatusPayload(baseOrigin),
+      community: buildCommunitySnapshotPayload(),
+      message: `${follower.displayName} (${follower.handle}) joined the ${targetContinent} follower network in ${cleanCity}, ${cleanCountry}.`
+    });
+  });
+
+  app.post('/api/continental-network/trend-story', async (req: Request, res: Response) => {
+    const {
+      articleId,
+      continents,
+      channels,
+      trendScoreBoost,
+      summaryNote,
+      triggerCrossPlatform,
+      triggerEmailAlerts,
+      ownerUid
+    } = req.body ?? {};
+
+    const allArticles = getAllArticles();
+    const article =
+      allArticles.find((a) => a.id === articleId || a.slug === articleId) ?? allArticles[0];
+    if (!article) {
+      res.status(404).json({ error: 'Story not found for trending wave.' });
+      return;
+    }
+
+    const selectedContinents: TargetContinent[] = Array.isArray(continents)
+      ? Array.from(
+          new Set(
+            continents
+              .map((c) => normalizeTargetContinent(c))
+              .filter((c): c is TargetContinent => TARGET_CONTINENTS.includes(c))
+          )
+        ).slice(0, 4)
+      : [...TARGET_CONTINENTS];
+    if (selectedContinents.length === 0) {
+      res.status(400).json({ error: 'Select at least one continent (Europe, Africa, America, or Asia).' });
+      return;
+    }
+
+    const selectedChannels: string[] = Array.isArray(channels)
+      ? channels
+          .filter((c): c is string => typeof c === 'string' && c.trim().length >= 2)
+          .map((c) => c.trim().slice(0, 64))
+          .slice(0, 6)
+      : ['Front-Page Story Feed', 'Regional RSS & Google Discover'];
+    if (selectedChannels.length === 0) {
+      selectedChannels.push('Front-Page Story Feed');
+    }
+
+    const boostValue = Math.max(1, Math.min(100, Math.round(Number(trendScoreBoost) || 30)));
+    const nowIso = new Date().toISOString();
+
+    if (!continentalNetworkState.articleBoostsByContinent[article.id]) {
+      continentalNetworkState.articleBoostsByContinent[article.id] = {};
+    }
+
+    const { countsByContinent } = mergeFollowersAcrossContinents({
+      networkFollowers: continentalNetworkState.followers,
+      communityFollowers: communityState.followers
+    });
+
+    let totalFollowerReach = 0;
+    for (const c of selectedContinents) {
+      const prevBoost = Number(continentalNetworkState.articleBoostsByContinent[article.id]?.[c] ?? 0);
+      continentalNetworkState.articleBoostsByContinent[article.id]![c] = Math.min(
+        100,
+        Number((prevBoost + boostValue).toFixed(1))
+      );
+      continentalNetworkState.metricsByContinent[c].trendUpvotes += 1;
+      continentalNetworkState.metricsByContinent[c].lastActivityAt = nowIso;
+      totalFollowerReach += countsByContinent[c] || 0;
+
+      const actItem: ContinentalFeedActivityItem = {
+        id: `ACT-${Date.now().toString(36).toUpperCase().slice(-5)}-${Math.random().toString(36).slice(2, 4).toUpperCase()}`,
+        continent: c,
+        articleId: article.id,
+        articleTitle: article.title,
+        action: 'trend_wave',
+        channel: selectedChannels[0] || 'Front-Page Story Feed',
+        actorHandle: '@newshub24plus',
+        createdAt: nowIso
+      };
+      continentalNetworkState.recentActivity.unshift(actItem);
+    }
+
+    let emailAlertsDispatched = 0;
+    if (triggerEmailAlerts) {
+      const dispatch = await dispatchNewStoryEmailAlerts({
+        article: {
+          id: article.id,
+          slug: article.slug,
+          title: article.title,
+          deck: article.deck,
+          category: article.category,
+          kicker: article.kicker,
+          author: article.author,
+          bureau: article.bureau,
+          readTime: article.readTime,
+          breaking: article.breaking,
+          publishedAt: article.publishedAt
+        },
+        baseUrl: resolvePublicReaderBaseUrl(req),
+        trigger: 'manual_broadcast'
+      });
+      emailAlertsDispatched = dispatch.sentCount || dispatch.queuedCount;
+    }
+
+    const baseOrigin = resolveBaseUrl(req);
+    let crossPlatformSyndicated = false;
+    if (triggerCrossPlatform) {
+      const targetPlatforms: SyndicationPlatform[] = ALL_SYNDICATION_PLATFORMS.map((p) => p.id);
+      const synResult = await dispatchStoryToPlatforms({
+        article: {
+          id: article.id,
+          slug: article.slug,
+          title: article.title,
+          deck: article.deck,
+          category: article.category,
+          author: article.author
+        },
+        targetPlatforms,
+        baseOrigin,
+        customNote:
+          typeof summaryNote === 'string' && summaryNote.trim()
+            ? summaryNote.trim()
+            : `Continental trend wave across ${selectedContinents.join(', ')}`
+      });
+      communityState.syndications.unshift({
+        id: `SYN-${Date.now().toString(36).toUpperCase().slice(-5)}-${Math.random().toString(36).slice(2, 4).toUpperCase()}`,
+        ownerUid: typeof ownerUid === 'string' && ownerUid.trim() ? ownerUid.trim() : 'creator',
+        articleId: article.id,
+        articleSlug: article.slug,
+        articleTitle: article.title,
+        category: article.category,
+        platforms: targetPlatforms,
+        deliveryResults: synResult.deliveryResults,
+        canonicalUrl: `${baseOrigin}/?story=${encodeURIComponent(article.slug)}`,
+        summaryNote: `Continental trend wave: ${selectedContinents.join(', ')}`,
+        status: synResult.status,
+        createdAt: nowIso
+      });
+      if (communityState.syndications.length > 100) communityState.syndications.length = 100;
+      saveCommunityAndSyndicationState(communityState);
+      crossPlatformSyndicated = true;
+    }
+
+    const targetReachEstimate = Math.max(
+      1,
+      Math.round((article.views || 1) + totalFollowerReach * 12 + selectedContinents.length * 100 + boostValue * 10)
+    );
+
+    const wave: ContinentalTrendWaveRecord = {
+      id: `TW-${Date.now().toString(36).toUpperCase().slice(-5)}-${Math.random().toString(36).slice(2, 4).toUpperCase()}`,
+      ownerUid: typeof ownerUid === 'string' && ownerUid.trim() ? ownerUid.trim().slice(0, 80) : 'creator',
+      articleId: article.id,
+      articleSlug: article.slug,
+      articleTitle: article.title.slice(0, 240),
+      category: article.category.slice(0, 64),
+      continents: selectedContinents,
+      channels: selectedChannels,
+      trendScoreBoost: boostValue,
+      targetReachEstimate,
+      summaryNote:
+        typeof summaryNote === 'string' && summaryNote.trim().length >= 4
+          ? summaryNote.trim().slice(0, 320)
+          : `Trending wave launched across ${selectedContinents.join(', ')} (+${boostValue} feed score).`,
+      emailAlertsDispatched,
+      crossPlatformSyndicated,
+      status: 'trending_live',
+      createdAt: nowIso
+    };
+
+    continentalNetworkState.trendWaves.unshift(wave);
+    if (continentalNetworkState.trendWaves.length > 80) {
+      continentalNetworkState.trendWaves.length = 80;
+    }
+    if (continentalNetworkState.recentActivity.length > 120) {
+      continentalNetworkState.recentActivity.length = 120;
+    }
+    saveContinentalNetworkState(continentalNetworkState);
+
+    pushCreatorNotification({
+      type: 'daily_total_milestone',
+      severity: 'success',
+      title: `Trending Across ${selectedContinents.join(', ')}`,
+      message: `"${article.title.slice(0, 80)}" boosted +${boostValue} across ${selectedContinents.length} continent feeds (${selectedChannels.length} channels).`,
+      metricDate: nowIso.slice(0, 10),
+      actualAmountUsd: 0,
+      verifiedRealFunds: false,
+      referenceId: wave.id,
+      actionTarget: '#analytics'
+    });
+
+    res.status(201).json({
+      wave,
+      network: buildContinentalNetworkStatusPayload(baseOrigin),
+      message: `"${article.title.slice(0, 48)}" is now trending across ${selectedContinents.join(', ')} (+${boostValue} feed priority).`
+    });
+  });
+
+  app.post('/api/continental-network/engage', (req: Request, res: Response) => {
+    const { articleId, continent, action, channel, actorHandle } = req.body ?? {};
+    const allArticles = getAllArticles();
+    const article =
+      allArticles.find((a) => a.id === articleId || a.slug === articleId) ?? allArticles[0];
+    if (!article) {
+      res.status(404).json({ error: 'Story not found.' });
+      return;
+    }
+
+    const targetContinent = normalizeTargetContinent(continent);
+    const validAction: ContinentalFeedActivityItem['action'] =
+      action === 'impression' ||
+      action === 'click' ||
+      action === 'share' ||
+      action === 'trend_upvote'
+        ? action
+        : 'click';
+    const nowIso = new Date().toISOString();
+    const bucket = continentalNetworkState.metricsByContinent[targetContinent];
+
+    if (validAction === 'impression') {
+      bucket.feedImpressions += 1;
+    } else if (validAction === 'click') {
+      bucket.storyClicks += 1;
+      const nextViews = (articleViewOverrides[article.id] ?? article.views) + 1;
+      articleViewOverrides[article.id] = nextViews;
+      viewDeltas.dayByArticle[article.id] = (viewDeltas.dayByArticle[article.id] ?? 0) + 1;
+      viewDeltas.hourDelta += 1;
+      saveArticleViews();
+      saveViewDeltas();
+    } else if (validAction === 'share') {
+      bucket.storyShares += 1;
+      if (!continentalNetworkState.articleBoostsByContinent[article.id]) {
+        continentalNetworkState.articleBoostsByContinent[article.id] = {};
+      }
+      const prev = Number(continentalNetworkState.articleBoostsByContinent[article.id]?.[targetContinent] ?? 0);
+      continentalNetworkState.articleBoostsByContinent[article.id]![targetContinent] = Math.min(
+        100,
+        Number((prev + 0.5).toFixed(1))
+      );
+    } else if (validAction === 'trend_upvote') {
+      bucket.trendUpvotes += 1;
+      if (!continentalNetworkState.articleBoostsByContinent[article.id]) {
+        continentalNetworkState.articleBoostsByContinent[article.id] = {};
+      }
+      const prev = Number(continentalNetworkState.articleBoostsByContinent[article.id]?.[targetContinent] ?? 0);
+      continentalNetworkState.articleBoostsByContinent[article.id]![targetContinent] = Math.min(
+        100,
+        Number((prev + 1).toFixed(1))
+      );
+    }
+    bucket.lastActivityAt = nowIso;
+
+    if (validAction !== 'impression') {
+      continentalNetworkState.recentActivity.unshift({
+        id: `ACT-${Date.now().toString(36).toUpperCase().slice(-5)}-${Math.random().toString(36).slice(2, 4).toUpperCase()}`,
+        continent: targetContinent,
+        articleId: article.id,
+        articleTitle: article.title,
+        action: validAction,
+        channel: typeof channel === 'string' && channel.trim() ? channel.trim().slice(0, 64) : 'Front-Page Story Feed',
+        actorHandle:
+          typeof actorHandle === 'string' && actorHandle.trim()
+            ? actorHandle.trim().slice(0, 40)
+            : '@reader',
+        createdAt: nowIso
+      });
+      if (continentalNetworkState.recentActivity.length > 120) {
+        continentalNetworkState.recentActivity.length = 120;
+      }
+    }
+
+    saveContinentalNetworkState(continentalNetworkState);
+    const baseOrigin = resolveBaseUrl(req);
+    const stories = rankStoriesForContinent({
+      articles: getAllArticles(),
+      continent: targetContinent,
+      state: continentalNetworkState,
+      reactionsByArticle: communityState.reactionsByArticle,
+      baseOrigin
+    });
+
+    res.json({
+      network: buildContinentalNetworkStatusPayload(baseOrigin),
+      stories
     });
   });
 

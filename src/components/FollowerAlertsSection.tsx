@@ -1,7 +1,12 @@
-import { Bell, CheckCircle2, Mail, Rss, Sparkles } from 'lucide-react';
+import { Bell, CheckCircle2, Globe2, Mail, Rss, Sparkles } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import { ARTICLE_CATALOGS } from '../data/newsData';
-import { auth, syncFollowerEmailSubscriptionToFirestore } from '../lib/firebase';
+import {
+  auth,
+  syncContinentalFollowerToFirestore,
+  syncFollowerEmailSubscriptionToFirestore,
+  type TargetContinentFirestore
+} from '../lib/firebase';
 
 export interface AlertStatusSummary {
   subscriberCount: number;
@@ -16,16 +21,26 @@ export interface AlertStatusSummary {
 interface FollowerAlertsSectionProps {
   alertStatus: AlertStatusSummary | null;
   onSubscribed?: (nextStatus?: AlertStatusSummary) => void;
+  onNetworkFollowed?: () => void;
   defaultCatalog?: string;
 }
+
+const CONTINENT_OPTIONS: Array<{ value: TargetContinentFirestore; defaultCity: string; defaultCountry: string }> = [
+  { value: 'Europe', defaultCity: 'London', defaultCountry: 'United Kingdom' },
+  { value: 'Africa', defaultCity: 'Accra', defaultCountry: 'Ghana' },
+  { value: 'America', defaultCity: 'New York', defaultCountry: 'United States' },
+  { value: 'Asia', defaultCity: 'Singapore', defaultCountry: 'Singapore' }
+];
 
 export function FollowerAlertsSection({
   alertStatus,
   onSubscribed,
+  onNetworkFollowed,
   defaultCatalog = 'All Dispatches'
 }: FollowerAlertsSectionProps) {
   const [followerName, setFollowerName] = useState('');
   const [email, setEmail] = useState('');
+  const [continent, setContinent] = useState<TargetContinentFirestore>('Africa');
   const [selectedCatalogs, setSelectedCatalogs] = useState<string[]>([
     defaultCatalog === 'All' || defaultCatalog === 'Saved' ? 'All Dispatches' : defaultCatalog
   ]);
@@ -96,11 +111,62 @@ export function FollowerAlertsSection({
         }).catch(() => {});
       }
 
+      // Register reader into the selected Continental Follower Network (Europe, Africa, America, Asia)
+      const chosenContinentMeta =
+        CONTINENT_OPTIONS.find((item) => item.value === continent) ?? CONTINENT_OPTIONS[1];
+      const safeFollowerName =
+        followerName.trim().length >= 2
+          ? followerName.trim()
+          : email.trim().split('@')[0] || 'News Hub Reader';
+      const preferredDesks =
+        selectedCatalogs.filter((c) => c !== 'All Dispatches').length > 0
+          ? selectedCatalogs.filter((c) => c !== 'All Dispatches').slice(0, 6)
+          : ['World', 'Economy'];
+
+      try {
+        const netRes = await fetch('/api/continental-network/follow', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ownerUid: auth.currentUser?.uid,
+            displayName: safeFollowerName,
+            continent: chosenContinentMeta.value,
+            city: chosenContinentMeta.defaultCity,
+            country: chosenContinentMeta.defaultCountry,
+            preferredDesks,
+            feedChannels: ['Front-Page Story Feed', 'Breaking Email Alerts', 'Regional RSS & Google Discover'],
+            verifiedMember: Boolean(auth.currentUser?.emailVerified)
+          })
+        });
+        if (netRes.ok) {
+          const netPayload = (await netRes.json()) as {
+            follower?: {
+              id: string;
+              displayName: string;
+              handle: string;
+              continent: TargetContinentFirestore;
+              country: string;
+              city: string;
+              preferredDesks: string[];
+              feedChannels: string[];
+              status: 'following' | 'paused';
+              verifiedMember: boolean;
+            };
+          };
+          if (auth.currentUser?.emailVerified && netPayload.follower) {
+            void syncContinentalFollowerToFirestore(auth.currentUser, netPayload.follower).catch(() => {});
+          }
+          onNetworkFollowed?.();
+        }
+      } catch {
+        // Non-fatal continental network follow sync
+      }
+
       setEmail('');
       setFollowerName('');
       setFeedback({
         type: 'success',
-        text: payload.message || 'Subscribed to News Hub 24+ new story email alerts.'
+        text: payload.message || `Subscribed to News Hub 24+ story alerts (${continent} follower feed).`
       });
       onSubscribed?.(payload.status);
     } catch (err: unknown) {
@@ -186,6 +252,33 @@ export function FollowerAlertsSection({
                   placeholder="e.g. Ama Mensah"
                   className="w-full px-3 py-2 text-xs bg-white dark:bg-[#141413] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] placeholder:text-[#78716C] focus:outline-none focus:border-[#991B1B] dark:focus:border-[#F87171]"
                 />
+              </div>
+            </div>
+
+            <div>
+              <p className="text-xs font-medium text-[#292524] dark:text-[#D6D3CD] mb-2 inline-flex items-center gap-1.5">
+                <Globe2 className="w-3.5 h-3.5 text-[#991B1B] dark:text-[#F87171]" />
+                <span>Your Continental Story Feed Region</span>
+              </p>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                {CONTINENT_OPTIONS.map((opt) => {
+                  const active = continent === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setContinent(opt.value)}
+                      aria-pressed={active}
+                      className={`px-3 py-1.5 text-xs rounded-md border transition-colors whitespace-nowrap ${
+                        active
+                          ? 'bg-[#991B1B] text-white border-[#991B1B] dark:bg-[#DC2626] dark:border-[#DC2626] font-semibold'
+                          : 'bg-white dark:bg-[#141413] text-[#44403C] dark:text-[#D6D3CD] border-[#D6D1C7] dark:border-[#3A3732] hover:border-[#991B1B]'
+                      }`}
+                    >
+                      {opt.value}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 

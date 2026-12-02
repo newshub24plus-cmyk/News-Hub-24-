@@ -23,6 +23,10 @@ import {
   type CommunitySnapshotResponse,
   type DeployStatusResponse
 } from './CommunityEngagementSection';
+import {
+  ContinentalNetworkSection,
+  type ContinentalNetworkStatusResponse
+} from './ContinentalNetworkSection';
 import type { NotificationsStateResponse } from './CreatorNotificationCenter';
 import {
   CreatorProfileDashboardSection,
@@ -93,6 +97,7 @@ const HASH_TO_TAB: Record<string, UpdatesFolderTab> = {
   'platform-thresholds': 'media',
   analytics: 'media',
   community: 'community',
+  'continental-network': 'community',
   'follower-email-alerts': 'community',
   'workspace-hub': 'community',
   'security-defense': 'community',
@@ -165,6 +170,8 @@ interface UpdatesFolderHubProps {
   refreshNotifications: () => void;
   communityState: CommunitySnapshotResponse | null;
   setCommunityState: React.Dispatch<React.SetStateAction<CommunitySnapshotResponse | null>>;
+  continentalNetwork: ContinentalNetworkStatusResponse | null;
+  onContinentalNetworkUpdated: (next: ContinentalNetworkStatusResponse) => void;
   emailAlertsOverview: EmailAlertsOverview | null;
   onRefreshEmailAlerts: () => void;
   deployStatus: DeployStatusResponse | null;
@@ -262,6 +269,8 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
     refreshNotifications,
     communityState,
     setCommunityState,
+    continentalNetwork,
+    onContinentalNetworkUpdated,
     emailAlertsOverview,
     onRefreshEmailAlerts,
     deployStatus,
@@ -862,9 +871,16 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
         </>
       )}
 
-      {/* Group 4: Community & Deploy, Google Workspace & Security Shield */}
+      {/* Group 4: Community, 4-Continent Network, Google Workspace & Security Shield */}
       {showSection('community') && (
         <>
+          <ContinentalNetworkSection
+            data={continentalNetwork}
+            articles={articles}
+            onNetworkUpdated={onContinentalNetworkUpdated}
+            onOpenArticle={onOpenArticle}
+          />
+
           <CommunityEngagementSection
             community={communityState}
             deployStatus={deployStatus}

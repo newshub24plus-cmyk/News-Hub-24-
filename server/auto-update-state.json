@@ -36,8 +36,8 @@
     "pendingBuildNumber": "27A0104",
     "pendingCodename": "Hydrogen Meridian",
     "progressPercent": 100,
-    "sha256Digest": "966ec3a0c2b4ef4a2206377b881d473ece99d4761ebe2921a8768ea7c1a09333",
-    "lastCheckedAt": "2026-12-02T03:10:30.576Z",
+    "sha256Digest": "eb06f5eefc82c7396324d8b9d2af712ff2b2ce336f02ead731658dfaa690603f",
+    "lastCheckedAt": "2026-12-02T03:37:24.402Z",
     "nextScheduledAnnualAt": "2027-01-01T02:00:00.000Z",
     "releaseNotes": [
       "NewsHub OS 27.0 (Hydrogen Meridian) annual platform rollout for 2027.",
@@ -71,5 +71,5 @@
       "installedAt": "2026-12-02T03:09:57.287Z"
     }
   ],
-  "updatedAt": "2026-12-02T03:10:30.593Z"
+  "updatedAt": "2026-12-02T03:37:24.402Z"
 }

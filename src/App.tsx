@@ -7,6 +7,7 @@ import {
   ExternalLink,
   Film,
   FolderOpen,
+  Globe2,
   Menu,
   Moon,
   Search,
@@ -31,6 +32,11 @@ import type {
   DeployStatusResponse,
   PostReactionKind
 } from './updates-folder/CommunityEngagementSection';
+import type {
+  ContinentalNetworkStatusResponse,
+  ContinentalRankedStory,
+  TargetContinent
+} from './updates-folder/ContinentalNetworkSection';
 import { ConfidentialTipBotModal } from './updates-folder/ConfidentialTipBotModal';
 import {
   CreatorNotificationCenter,
@@ -124,6 +130,7 @@ const UPDATES_HASH_TARGETS = new Set([
   'platform-thresholds',
   'analytics',
   'community',
+  'continental-network',
   'follower-email-alerts',
   'workspace-hub',
   'security-defense',
@@ -301,6 +308,9 @@ export default function App() {
   });
   const [platformThresholds, setPlatformThresholds] = useState<PlatformThresholdsResponse | null>(null);
   const [communityState, setCommunityState] = useState<CommunitySnapshotResponse | null>(null);
+  const [continentalNetwork, setContinentalNetwork] = useState<ContinentalNetworkStatusResponse | null>(null);
+  const [selectedContinent, setSelectedContinent] = useState<'All' | TargetContinent>('All');
+  const [continentRankedStories, setContinentRankedStories] = useState<ContinentalRankedStory[]>([]);
   const [deployStatus, setDeployStatus] = useState<DeployStatusResponse | null>(null);
   const [autoUpdateStatus, setAutoUpdateStatus] = useState<AutoUpdateStatusResponse | null>(null);
   const [attributedPlatform, setAttributedPlatform] = useState<ConnectedVideoPlatform | null>(() => {
@@ -377,6 +387,17 @@ export default function App() {
       if (!res.ok) return;
       const data = (await res.json()) as CommunitySnapshotResponse;
       setCommunityState(data);
+    } catch {
+      // Ignore non-fatal fetch error
+    }
+  }, []);
+
+  const refreshContinentalNetwork = useCallback(async () => {
+    try {
+      const res = await fetch('/api/continental-network/status');
+      if (!res.ok) return;
+      const data = (await res.json()) as ContinentalNetworkStatusResponse;
+      setContinentalNetwork(data);
     } catch {
       // Ignore non-fatal fetch error
     }
@@ -752,6 +773,11 @@ export default function App() {
     const storySlug = params.get('story');
     const reelParam = params.get('reel');
     const queryParam = params.get('q');
+    const regionParam = (params.get('region') || params.get('utm_continent') || '').trim().toLowerCase();
+    if (regionParam === 'europe') setSelectedContinent('Europe');
+    else if (regionParam === 'africa') setSelectedContinent('Africa');
+    else if (regionParam === 'america') setSelectedContinent('America');
+    else if (regionParam === 'asia') setSelectedContinent('Asia');
     const platformParam = (params.get('platform') || params.get('utm_source') || '').toLowerCase();
 
     const mappedAttribution: ConnectedVideoPlatform | null =
@@ -950,6 +976,7 @@ export default function App() {
     void refreshCommercialPublic();
     void refreshSearchVisibilityAudit();
     void refreshCommunityState();
+    void refreshContinentalNetwork();
     void refreshDeployStatus();
 
     fetch('/api/auto-update/status')
@@ -1123,6 +1150,7 @@ export default function App() {
   }, [
     refreshCommercialPublic,
     refreshCommunityState,
+    refreshContinentalNetwork,
     refreshCreatorProfile,
     refreshDeployStatus,
     refreshEmailAlertsOverview,
@@ -1130,6 +1158,28 @@ export default function App() {
     refreshRewardsSummary,
     refreshSearchVisibilityAudit
   ]);
+
+  useEffect(() => {
+    if (selectedContinent === 'All') {
+      setContinentRankedStories([]);
+      return;
+    }
+    const slug = selectedContinent.toLowerCase();
+    let cancelled = false;
+    fetch(`/api/continental-network/feed/${encodeURIComponent(slug)}?track=1`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { stories?: ContinentalRankedStory[] } | null) => {
+        if (!cancelled && Array.isArray(data?.stories)) {
+          setContinentRankedStories(data.stories);
+        }
+      })
+      .catch(() => {
+        // Keep cached summary ranking if network fails
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedContinent]);
 
   useEffect(() => {
     const syncMetaName = (name: string, content: string) => {
@@ -1320,6 +1370,25 @@ export default function App() {
         // Keep optimistic view count
       });
 
+    if (selectedContinent !== 'All') {
+      fetch('/api/continental-network/engage', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          articleId: article.id,
+          continent: selectedContinent,
+          action: 'click',
+          channel: 'Front-Page Story Feed'
+        })
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((payload: { network?: ContinentalNetworkStatusResponse; stories?: ContinentalRankedStory[] } | null) => {
+          if (payload?.network) setContinentalNetwork(payload.network);
+          if (Array.isArray(payload?.stories)) setContinentRankedStories(payload.stories);
+        })
+        .catch(() => {});
+    }
+
     const activeBoost = activeBoostByArticleId.get(article.id);
     if (activeBoost) {
       fetch(`/api/trending-boosts/${encodeURIComponent(activeBoost.id)}/click`, { method: 'POST' })
@@ -1343,7 +1412,7 @@ export default function App() {
     url.searchParams.delete('story');
     window.history.replaceState({}, '', url.toString());
     updateCanonicalUrl(`${window.location.origin}${window.location.pathname}`);
-    document.title = seoSettings.title || 'News Hub 24+.com – Official News Agency, Wire & Android APK';
+    document.title = seoSettings.title || 'News Hub 24+ – Global Breaking News & World Wire';
   };
 
   const handleShareArticle = async (article: NewsArticle) => {
@@ -1622,6 +1691,19 @@ export default function App() {
     return map;
   }, [monetization?.trendingBoosts]);
 
+  const continentalRankByArticleId = useMemo(() => {
+    const map = new Map<string, ContinentalRankedStory>();
+    if (selectedContinent === 'All') return map;
+    const sourceList =
+      continentRankedStories.length > 0
+        ? continentRankedStories
+        : continentalNetwork?.continents.find((c) => c.continent === selectedContinent)?.topStories ?? [];
+    for (const s of sourceList) {
+      map.set(s.id, s);
+    }
+    return map;
+  }, [selectedContinent, continentRankedStories, continentalNetwork]);
+
   const filteredArticles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const matched = articles.filter((article) => {
@@ -1644,9 +1726,22 @@ export default function App() {
     return [...matched].sort((a, b) => {
       const boostA = activeBoostByArticleId.get(a.id)?.boostScore ?? 0;
       const boostB = activeBoostByArticleId.get(b.id)?.boostScore ?? 0;
+      if (selectedContinent !== 'All') {
+        const scoreA = boostA + (continentalRankByArticleId.get(a.id)?.trendScore ?? 0);
+        const scoreB = boostB + (continentalRankByArticleId.get(b.id)?.trendScore ?? 0);
+        if (scoreB !== scoreA) return scoreB - scoreA;
+      }
       return boostB - boostA;
     });
-  }, [articles, selectedCategory, savedArticleIds, searchQuery, activeBoostByArticleId]);
+  }, [
+    articles,
+    selectedCategory,
+    savedArticleIds,
+    searchQuery,
+    activeBoostByArticleId,
+    selectedContinent,
+    continentalRankByArticleId
+  ]);
 
   const investigationArticles = useMemo(
     () =>
@@ -2185,6 +2280,12 @@ export default function App() {
             refreshNotifications={refreshNotifications}
             communityState={communityState}
             setCommunityState={setCommunityState}
+            continentalNetwork={continentalNetwork}
+            onContinentalNetworkUpdated={(next) => {
+              setContinentalNetwork(next);
+              void refreshCommunityState();
+              refreshCreatorProfile();
+            }}
             emailAlertsOverview={emailAlertsOverview}
             onRefreshEmailAlerts={refreshEmailAlertsOverview}
             deployStatus={deployStatus}
@@ -2480,6 +2581,49 @@ export default function App() {
                   );
                 })}
               </div>
+              {/* Continental Trending Feed Filter */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1 font-medium text-[#57534E] dark:text-[#A8A29E] mr-1">
+                    <Globe2 className="w-3.5 h-3.5 text-[#991B1B] dark:text-[#F87171]" />
+                    <span>Continental Feed:</span>
+                  </span>
+                  {(['All', 'Europe', 'Africa', 'America', 'Asia'] as const).map((region) => {
+                    const active = selectedContinent === region;
+                    const count =
+                      region === 'All'
+                        ? continentalNetwork?.totals.totalFollowers ?? 0
+                        : continentalNetwork?.continents.find((c) => c.continent === region)?.followerCount ?? 0;
+                    return (
+                      <button
+                        key={region}
+                        type="button"
+                        onClick={() => setSelectedContinent(region)}
+                        aria-pressed={active}
+                        className={`px-2.5 py-1 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                          active
+                            ? 'bg-[#991B1B] text-white border-[#991B1B] dark:bg-[#DC2626] dark:border-[#DC2626] font-semibold'
+                            : 'bg-[#FBF9F5] dark:bg-[#1C1B19] text-[#44403C] dark:text-[#D6D3CD] border-[#D6D1C7] dark:border-[#3A3732] hover:border-[#991B1B]'
+                        }`}
+                      >
+                        {region === 'All' ? 'All Regions' : region}
+                        {count > 0 ? ` (${count})` : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {selectedContinent !== 'All' && (
+                  <a
+                    href={`/rss/${selectedContinent.toLowerCase()}.xml`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-mono text-[11px] text-[#991B1B] dark:text-[#F87171] hover:underline underline-offset-4 whitespace-nowrap"
+                  >
+                    {selectedContinent} RSS Feed →
+                  </a>
+                )}
+              </div>
             </div>
 
             {filteredArticles.length === 0 ? (
@@ -2500,6 +2644,7 @@ export default function App() {
                     onClick={() => {
                       setSearchQuery('');
                       setSelectedCategory('All');
+                      setSelectedContinent('All');
                     }}
                     className="px-4 py-2 text-xs font-semibold text-white bg-[#141413] dark:bg-[#242320] rounded-md hover:bg-[#292524] transition-colors"
                   >
@@ -2509,7 +2654,9 @@ export default function App() {
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-8 gap-y-10 pt-8">
-                {filteredArticles.map((article) => (
+                {filteredArticles.map((article) => {
+                  const continentRank = continentalRankByArticleId.get(article.id);
+                  return (
                   <article
                     key={article.id}
                     className="flex flex-col justify-between pb-6 border-b border-[#E5E2DC] dark:border-[#2C2A26]"
@@ -2530,6 +2677,14 @@ export default function App() {
                       )}
 
                       <div className="flex flex-wrap items-center gap-2 text-xs text-[#57534E] dark:text-[#A8A29E] mb-2">
+                        {continentRank && (
+                          <>
+                            <span className="font-mono font-semibold text-[#991B1B] dark:text-[#F87171] tabular-nums">
+                              Trending #{continentRank.feedRank} in {selectedContinent} · Score {continentRank.trendScore}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                          </>
+                        )}
                         {activeBoostByArticleId.get(article.id) && (
                           <>
                             <span className="font-mono font-semibold text-[#14532D] dark:text-[#4ADE80]">
@@ -2650,7 +2805,8 @@ export default function App() {
                       </div>
                     </div>
                   </article>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -2745,6 +2901,11 @@ export default function App() {
         <FollowerAlertsSection
           alertStatus={emailAlertsOverview}
           onSubscribed={() => refreshEmailAlertsOverview()}
+          onNetworkFollowed={() => {
+            void refreshContinentalNetwork();
+            void refreshCommunityState();
+            refreshCreatorProfile();
+          }}
           defaultCatalog={selectedCategory}
         />
 
@@ -2877,6 +3038,10 @@ export default function App() {
               <p className="text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] mb-3">Story Feeds &amp; Wire Syndication</p>
               <ul className="space-y-2 text-xs text-[#57534E] dark:text-[#A8A29E]">
                 <li><a href="/rss.xml" target="_blank" rel="noopener noreferrer" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">RSS 2.0 Story Feed (/rss.xml)</a></li>
+                <li><a href="/rss/europe.xml" target="_blank" rel="noopener noreferrer" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Europe Trending RSS (/rss/europe.xml)</a></li>
+                <li><a href="/rss/africa.xml" target="_blank" rel="noopener noreferrer" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Africa Trending RSS (/rss/africa.xml)</a></li>
+                <li><a href="/rss/america.xml" target="_blank" rel="noopener noreferrer" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">America Trending RSS (/rss/america.xml)</a></li>
+                <li><a href="/rss/asia.xml" target="_blank" rel="noopener noreferrer" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Asia Trending RSS (/rss/asia.xml)</a></li>
                 <li><a href="/atom.xml" target="_blank" rel="noopener noreferrer" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Google Discover Atom (/atom.xml)</a></li>
                 <li><a href="/news-sitemap.xml" target="_blank" rel="noopener noreferrer" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">Google News Sitemap (/news-sitemap.xml)</a></li>
                 <li><a href="/feed.json" target="_blank" rel="noopener noreferrer" className="hover:text-[#141413] dark:hover:text-[#F5F3EE]">JSON Feed 1.1 (/feed.json)</a></li>

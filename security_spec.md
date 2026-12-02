@@ -40,6 +40,12 @@
 14. **System Annual Updates (`system_annual_updates/{releaseId}`)**:
    - Non-PII public system release manifest (`allow get: if isValidId(releaseId); allow list: if true;`).
    - Creation strictly restricted to verified admins (`isAdmin()`), validating `isValidSystemAnnualUpdate(incoming())` (valid `sha256Digest`, bounded `tasksCompleted` 1..12, `releaseYear` 2024..2100, `createdAt == request.time`). Updates and deletions are permanently denied (`allow update: if false; allow delete: if false;`).
+15. **Continental Followers (`continental_followers/{followerId}`)**:
+   - Public non-PII continental follower profiles across Europe, Africa, America, and Asia (`allow get: if isValidId(followerId); allow list: if true;`).
+   - Creation requires `isVerifiedSignedIn()`, valid path ID, `incoming().ownerUid == request.auth.uid`, valid target continent enum (`Europe`, `Africa`, `America`, `Asia`), bounded `preferredDesks` (1..6) and `feedChannels` (1..5), and `joinedAt == request.time && updatedAt == request.time`. Updates restricted to owner or admin with immutable `id`, `ownerUid`, `joinedAt`, and `verifiedMember`.
+16. **Continental Trend Waves (`continental_trend_waves/{waveId}`)**:
+   - Public non-PII multi-continent feed trending receipts (`allow get: if isValidId(waveId); allow list: if true;`).
+   - Creation strictly restricted to verified admins (`isAdmin()`), validating bounded `continents` (1..4) and `channels` (1..6), numeric bounds on `trendScoreBoost` and `targetReachEstimate`, and `createdAt == request.time`. Updates denied; deletion admin-only.
 
 ---
 
