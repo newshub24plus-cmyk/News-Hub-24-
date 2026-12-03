@@ -45,8 +45,10 @@ import {
   executePayPalPayout,
   fetchAfricaFxRates,
   getGatewayCapabilities,
+  getNormalizedPaystackSecretKey,
   isBase58SolanaPubkey,
   loadGhanaPayLogs,
+  loadPaystackTrackedTransactions,
   loadSponsoredCampaigns,
   loadTrendingBoosts,
   normalizeGhanaAccountOrPhone,
@@ -54,8 +56,11 @@ import {
   resolveGhanaPayBankCode,
   retrieveStripeCheckoutSession,
   saveGhanaPayLogs,
+  savePaystackTrackedTransactions,
   saveSponsoredCampaigns,
   saveTrendingBoosts,
+  upsertPaystackTrackedTransaction,
+  validateSafePaystackUrl,
   verifyFlutterwaveTransaction,
   verifyFlutterwaveTransferStatus,
   verifyFlutterwaveWebhookHash,
@@ -69,6 +74,7 @@ import {
   type BoostTierId,
   type GhanaPayChannelCode,
   type GhanaPayTransactionLog,
+  type PaystackTrackedTransaction,
   type SponsoredCampaign,
   type TrendingAdBoost
 } from './server/realMonetization.ts';
@@ -151,6 +157,22 @@ import {
   type MotherAppRevenueEventRecord,
   type MotherAppStreamType
 } from './server/motherAppBridge.ts';
+import {
+  ALL_SITE_API_SCOPES,
+  createSiteApiKeyRecord,
+  getEnvDeveloperAdminPasscode,
+  hashAdminPasscode,
+  issueAdminSessionToken,
+  loadSiteApiKeysState,
+  maskSiteApiKey,
+  revokeSiteApiKeyRecord,
+  rotateSiteApiKeyRecord,
+  saveSiteApiKeysState,
+  verifyAdminSessionToken,
+  verifyConfiguredAdminPasscode,
+  verifySiteApiKeyRequest,
+  type SiteApiScope
+} from './server/siteApiKeys.ts';
 import {
   allocateAndDeployTreasuryCapital,
   computeCapitalEfficiencyMetrics,
@@ -783,6 +805,8 @@ const sponsoredCampaigns: SponsoredCampaign[] = loadSponsoredCampaigns();
 const trendingBoosts: TrendingAdBoost[] = loadTrendingBoosts();
 
 const ghanaPayLogs: GhanaPayTransactionLog[] = loadGhanaPayLogs();
+const paystackTrackedTransactions: PaystackTrackedTransaction[] = loadPaystackTrackedTransactions();
+const siteApiKeysState = loadSiteApiKeysState();
 
 const seoSettingsPath = path.join(__dirname, 'server', 'seo-settings.json');
 interface DynamicSeoSettings {
@@ -866,6 +890,7 @@ function saveMonetizationState() {
 }
 
 type OwnerWithdrawalRail =
+  | 'paystack_merchant'
   | 'ghana_momo'
   | 'ghanapay_transfer'
   | 'flutterwave_payout'
@@ -957,6 +982,15 @@ const OWNER_RAIL_META: Array<{
   placeholderAccount: string;
   placeholderRouting: string;
 }> = [
+  {
+    rail: 'paystack_merchant',
+    label: 'Paystack Merchant App (Bank & Mobile Money · GHS · NGN · KES)',
+    monetizationMethodId: 'ghana-pay',
+    settlementEta: 'Instant Paystack Merchant Transfer',
+    placeholderDestination: 'Paystack Merchant App (News Hub 24+)',
+    placeholderAccount: 'MoMo phone (e.g. 0557711975) or Bank Account / NUBAN',
+    placeholderRouting: 'MTN, VOD, ATL, GCB, ECO, FID, or CBN code (e.g. 058)'
+  },
   {
     rail: 'ghana_momo',
     label: 'MTN Mobile Money / Telecel / AT Ghana (MoMo)',
@@ -1072,6 +1106,24 @@ function loadOwnerPayoutsState(): OwnerPayoutsState {
   const defaults: OwnerPayoutsState = {
     methods: [
       {
+        id: 'own-method-paystack-merchant',
+        rail: 'paystack_merchant',
+        railLabel: 'Paystack Merchant App (Bank & Mobile Money · GHS · NGN · KES)',
+        accountHolderName: 'News Hub 24+ Media Owner',
+        destinationLabel: 'Paystack Merchant App',
+        maskedAccount: '•••• 1975',
+        routingOrCode: 'MTN',
+        currency: 'GHS',
+        country: 'Ghana',
+        isDefault: true,
+        momoPhoneOrAccount: '0557711975',
+        bankOrNetworkCode: 'MTN',
+        payoutType: 'mobile_money',
+        expirationPolicy: 'unlimited',
+        expiresAt: null,
+        addedAt: '2026-12-02T04:56:00.000Z'
+      },
+      {
         id: 'own-method-mtn-momo',
         rail: 'ghana_momo',
         railLabel: 'Ghana Mobile Money (MTN MoMo / Telecel Cash / AT Money)',
@@ -1081,7 +1133,7 @@ function loadOwnerPayoutsState(): OwnerPayoutsState {
         routingOrCode: 'MTN',
         currency: 'GHS',
         country: 'Ghana',
-        isDefault: true,
+        isDefault: false,
         momoPhoneOrAccount: '0557711975',
         bankOrNetworkCode: 'MTN',
         payoutType: 'mobile_money',
@@ -3480,7 +3532,7 @@ async function startServer() {
     '/api/webhooks/paystack',
     express.raw({ type: 'application/json' }),
     async (req: Request, res: Response) => {
-      const secretKey = (process.env.PAYSTACK_SECRET_KEY || process.env.GHANAPAY_SECRET_KEY)?.trim();
+      const secretKey = getNormalizedPaystackSecretKey();
       const sigHeader = req.headers['x-paystack-signature'];
       if (!secretKey || typeof sigHeader !== 'string' || !Buffer.isBuffer(req.body)) {
         res.status(401).json({ error: 'Paystack webhook signature verification failed.' });
@@ -3500,6 +3552,9 @@ async function startServer() {
             status?: string;
             amount?: number;
             currency?: string;
+            channel?: string;
+            gateway_response?: string;
+            paid_at?: string;
             reason?: string;
             customer?: { email?: string };
             metadata?: Record<string, unknown>;
@@ -3563,11 +3618,67 @@ async function startServer() {
           const order = commercialSystemState.orders.find(
             (o) => (orderIdMeta && o.id === orderIdMeta) || o.paymentReference === ref
           );
-          if (order && order.status === 'Awaiting_Payment') {
-            await withPayoutLock(async () => {
+          const fxRates = await fetchAfricaFxRates();
+          const currency = (payload.data?.currency || 'GHS').toUpperCase();
+          const amountLocal = Number(((payload.data?.amount ?? 0) / 100).toFixed(2));
+          const fxRate = fxRates.rates?.[currency] ?? (currency === 'GHS' ? fxRates.GHS : 1);
+          const amountUsd =
+            amountLocal > 0 ? Number((amountLocal / Math.max(0.01, fxRate)).toFixed(2)) : 0;
+
+          await withPayoutLock(async () => {
+            if (order && order.status === 'Awaiting_Payment') {
               activateCommercialOrderAfterRealPayment(order, ref);
+            } else if (amountUsd > 0) {
+              const metaPlanId =
+                typeof payload.data?.metadata?.planId === 'string'
+                  ? payload.data.metadata.planId
+                  : 'custom-contribution';
+              const metaPlanName =
+                typeof payload.data?.metadata?.planName === 'string'
+                  ? payload.data.metadata.planName
+                  : 'Paystack Live Checkout Settlement';
+              const metaCycle =
+                payload.data?.metadata?.billingCycle === 'annual'
+                  ? 'annual'
+                  : payload.data?.metadata?.billingCycle === 'monthly'
+                    ? 'monthly'
+                    : 'one-time';
+              applyVerifiedRealCheckout({
+                externalRef: `paystack:${ref}`,
+                paymentReference: ref,
+                gatewayProvider: 'ghana_pay',
+                paymentMethodId: 'ghana-pay',
+                paymentMethodName: `Paystack Live (${payload.data?.channel || 'checkout'})`,
+                currencyLocal: currency,
+                amountLocal,
+                planId: metaPlanId,
+                planName: metaPlanName,
+                billingCycle: metaCycle,
+                amountUsd,
+                customerName:
+                  (typeof payload.data?.metadata?.customerName === 'string' &&
+                    payload.data.metadata.customerName) ||
+                  payload.data?.customer?.email ||
+                  'Paystack Customer',
+                customerEmail: payload.data?.customer?.email || domainConfig.contactEmail,
+                accountHint: `${currency} ${amountLocal.toFixed(2)} · Paystack ${ref}`,
+                verifiedRealFunds: true
+              });
+            }
+
+            upsertPaystackTrackedTransaction(paystackTrackedTransactions, {
+              reference: ref,
+              status: 'verified_paid',
+              currency,
+              amountLocal: amountLocal > 0 ? amountLocal : undefined,
+              amountUsd: amountUsd > 0 ? amountUsd : undefined,
+              channel: payload.data?.channel || 'checkout',
+              customerEmail: payload.data?.customer?.email,
+              gatewayResponse: payload.data?.gateway_response || 'Approved via Paystack Webhook',
+              paidAt: payload.data?.paid_at || new Date().toISOString(),
+              verifiedAt: new Date().toISOString()
             });
-          }
+          });
         }
 
         res.json({ received: true });
@@ -6643,7 +6754,97 @@ async function startServer() {
         return;
       }
 
-      res.status(400).json({ error: 'Unsupported provider. Choose solana, flutterwave, stripe, or paypal.' });
+      if (provider === 'paystack') {
+        const fx = await fetchAfricaFxRates();
+        const verified = await verifyPaystackTransaction(cleanRef, fx);
+        if (!verified.paid) {
+          upsertPaystackTrackedTransaction(paystackTrackedTransactions, {
+            reference: verified.reference,
+            status:
+              verified.rawStatus === 'abandoned'
+                ? 'abandoned'
+                : verified.rawStatus === 'failed'
+                  ? 'failed'
+                  : 'awaiting_payment',
+            currency: verified.currency,
+            amountLocal: verified.amountLocal > 0 ? verified.amountLocal : undefined,
+            amountUsd: verified.amountUsd > 0 ? verified.amountUsd : undefined,
+            channel: verified.channel,
+            customerEmail: verified.customerEmail,
+            gatewayResponse: verified.gatewayResponse
+          });
+          res.status(402).json({
+            error: `Paystack reference ${verified.reference} is currently "${verified.rawStatus}" (${verified.gatewayResponse}). Complete checkout first, then verify again.`
+          });
+          return;
+        }
+        const recorded = await withPayoutLock(async () => {
+          const metaPlanId =
+            typeof verified.metadata?.planId === 'string'
+              ? verified.metadata.planId
+              : 'custom-contribution';
+          const metaPlanName =
+            typeof verified.metadata?.planName === 'string'
+              ? verified.metadata.planName
+              : 'Verified Paystack Checkout Receipt';
+          const metaCycle =
+            verified.metadata?.billingCycle === 'annual'
+              ? 'annual'
+              : verified.metadata?.billingCycle === 'monthly'
+                ? 'monthly'
+                : 'one-time';
+          const resCheckout = applyVerifiedRealCheckout({
+            externalRef: `paystack:${verified.reference}`,
+            paymentReference: verified.reference,
+            gatewayProvider: 'ghana_pay',
+            paymentMethodId: 'ghana-pay',
+            paymentMethodName: `Paystack Checkout (${verified.channel})`,
+            currencyLocal: verified.currency,
+            amountLocal: verified.amountLocal,
+            planId: metaPlanId,
+            planName: metaPlanName,
+            billingCycle: metaCycle,
+            amountUsd: verified.amountUsd,
+            customerName:
+              (typeof verified.metadata?.customerName === 'string' &&
+                verified.metadata.customerName) ||
+              verified.customerEmail ||
+              'Paystack Customer',
+            customerEmail: verified.customerEmail,
+            accountHint: `${verified.currency} ${verified.amountLocal.toFixed(2)} · Paystack ${verified.reference}`,
+            verifiedRealFunds: true,
+            motherAppStoryId: linkedStoryId
+          });
+          upsertPaystackTrackedTransaction(paystackTrackedTransactions, {
+            reference: verified.reference,
+            status: 'verified_paid',
+            currency: verified.currency,
+            amountLocal: verified.amountLocal,
+            amountUsd: verified.amountUsd,
+            channel: verified.channel,
+            customerEmail: verified.customerEmail,
+            planName: metaPlanName,
+            gatewayResponse: verified.gatewayResponse,
+            paidAt: verified.paidAt,
+            verifiedAt: new Date().toISOString()
+          });
+          return resCheckout;
+        });
+        res.status(201).json({
+          alreadyRecorded: recorded.alreadyRecorded,
+          transaction: recorded.transaction,
+          realSession: await buildRealVerifiedSessionPayload(),
+          summary: getMonetizationSummaryPayload(),
+          recentTransactions: monetizationState.transactions.slice(0, 10),
+          ownerPayouts: await buildOwnerPayoutsPayload(),
+          motherApp: await buildMotherAppSummaryPayload(baseUrl),
+          paystackTransactions: paystackTrackedTransactions.slice(0, 30),
+          message: `Paystack transaction ${verified.reference} verified (${verified.currency} ${verified.amountLocal.toFixed(2)} ≈ $${verified.amountUsd.toFixed(2)} USD).`
+        });
+        return;
+      }
+
+      res.status(400).json({ error: 'Unsupported provider. Choose solana, paystack, flutterwave, stripe, or paypal.' });
     } catch (err: unknown) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Unable to verify external transaction.'
@@ -7108,6 +7309,350 @@ async function startServer() {
     } catch (err: unknown) {
       res.status(502).json({
         error: err instanceof Error ? err.message : 'Unable to verify Flutterwave transaction.'
+      });
+    }
+  });
+
+  // 9e-5b. Paystack API Checkout Session Initialize, Register & Verify Endpoints
+  app.get('/api/monetization/paystack/transactions', (_req: Request, res: Response) => {
+    const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
+    res.json({
+      paystackConfigured: caps.ghanaPayConfigured,
+      publicKeyConfigured: Boolean(process.env.PAYSTACK_PUBLIC_KEY?.trim()),
+      transactions: paystackTrackedTransactions.slice(0, 50)
+    });
+  });
+
+  app.post('/api/monetization/paystack/register', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawRef =
+      typeof body.reference === 'string'
+        ? body.reference.trim()
+        : '';
+    const rawAccessCode =
+      typeof body.access_code === 'string'
+        ? body.access_code.trim()
+        : typeof body.accessCode === 'string'
+          ? body.accessCode.trim()
+          : '';
+    const rawAuthUrl =
+      typeof body.authorization_url === 'string'
+        ? body.authorization_url.trim()
+        : typeof body.authorizationUrl === 'string'
+          ? body.authorizationUrl.trim()
+          : rawAccessCode
+            ? `https://checkout.paystack.com/${rawAccessCode}`
+            : '';
+
+    if (!/^[A-Za-z0-9_-]{4,100}$/.test(rawRef)) {
+      res.status(400).json({ error: 'Enter a valid Paystack transaction reference (e.g. T669186304362093).' });
+      return;
+    }
+
+    const safeCheckoutUrl = rawAuthUrl ? validateSafePaystackUrl(rawAuthUrl) : '';
+    if (rawAuthUrl && !safeCheckoutUrl) {
+      res.status(400).json({
+        error: 'Paystack authorization_url must be an https://checkout.paystack.com/ or https://standard.paystack.co/ URL.'
+      });
+      return;
+    }
+
+    const derivedAccessCode =
+      rawAccessCode ||
+      (safeCheckoutUrl ? new URL(safeCheckoutUrl).pathname.replace(/^\/+/, '').split('/')[0] : '');
+
+    let tracked = upsertPaystackTrackedTransaction(paystackTrackedTransactions, {
+      reference: rawRef,
+      accessCode: derivedAccessCode,
+      authorizationUrl: safeCheckoutUrl || (derivedAccessCode ? `https://checkout.paystack.com/${derivedAccessCode}` : ''),
+      source: 'external_paystack_api',
+      planName:
+        typeof body.planName === 'string' && body.planName.trim()
+          ? body.planName.trim().slice(0, 120)
+          : 'Paystack API Checkout Session'
+    });
+
+    const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
+    let liveVerifyError: string | undefined;
+    let verifiedPaid = false;
+
+    if (caps.ghanaPayConfigured) {
+      try {
+        const fxRates = await fetchAfricaFxRates();
+        const verified = await verifyPaystackTransaction(rawRef, fxRates);
+        if (verified.paid) {
+          verifiedPaid = true;
+          await withPayoutLock(async () => {
+            applyVerifiedRealCheckout({
+              externalRef: `paystack:${verified.reference}`,
+              paymentReference: verified.reference,
+              gatewayProvider: 'ghana_pay',
+              paymentMethodId: 'ghana-pay',
+              paymentMethodName: `Paystack Checkout (${verified.channel})`,
+              currencyLocal: verified.currency,
+              amountLocal: verified.amountLocal,
+              planId: 'custom-contribution',
+              planName: tracked.planName || 'Paystack API Checkout Settlement',
+              billingCycle: 'one-time',
+              amountUsd: verified.amountUsd,
+              customerName: verified.customerEmail || 'Paystack Customer',
+              customerEmail: verified.customerEmail,
+              accountHint: `${verified.currency} ${verified.amountLocal.toFixed(2)} · Paystack ${verified.reference}`,
+              verifiedRealFunds: true
+            });
+            tracked = upsertPaystackTrackedTransaction(paystackTrackedTransactions, {
+              reference: verified.reference,
+              status: 'verified_paid',
+              currency: verified.currency,
+              amountLocal: verified.amountLocal,
+              amountUsd: verified.amountUsd,
+              channel: verified.channel,
+              customerEmail: verified.customerEmail,
+              gatewayResponse: verified.gatewayResponse,
+              paidAt: verified.paidAt,
+              verifiedAt: new Date().toISOString()
+            });
+          });
+        } else {
+          tracked = upsertPaystackTrackedTransaction(paystackTrackedTransactions, {
+            reference: verified.reference,
+            status:
+              verified.rawStatus === 'abandoned'
+                ? 'abandoned'
+                : verified.rawStatus === 'failed'
+                  ? 'failed'
+                  : 'awaiting_payment',
+            currency: verified.currency,
+            amountLocal: verified.amountLocal > 0 ? verified.amountLocal : undefined,
+            amountUsd: verified.amountUsd > 0 ? verified.amountUsd : undefined,
+            channel: verified.channel,
+            customerEmail: verified.customerEmail,
+            gatewayResponse: verified.gatewayResponse
+          });
+        }
+      } catch (err: unknown) {
+        liveVerifyError = err instanceof Error ? err.message : 'Unable to query Paystack verify API right now.';
+      }
+    }
+
+    res.status(201).json({
+      transactionRecord: tracked,
+      paid: verifiedPaid,
+      liveVerifyError,
+      transactions: paystackTrackedTransactions.slice(0, 50),
+      realSession: await buildRealVerifiedSessionPayload(),
+      ownerPayouts: await buildOwnerPayoutsPayload(),
+      message: verifiedPaid
+        ? `Paystack transaction ${tracked.reference} verified & credited ($${(tracked.amountUsd ?? 0).toFixed(2)} USD).`
+        : `Registered Paystack transaction ${tracked.reference}${tracked.accessCode ? ` (access code ${tracked.accessCode})` : ''} — status: ${tracked.status.replace('_', ' ')}.`
+    });
+  });
+
+  app.post('/api/monetization/paystack/initialize', async (req: Request, res: Response) => {
+    const {
+      email,
+      customerName,
+      amountUsd,
+      currency,
+      planId,
+      planName,
+      billingCycle,
+      reference
+    } = req.body ?? {};
+
+    const cleanEmail =
+      typeof email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())
+        ? email.trim()
+        : domainConfig.contactEmail;
+    const cleanUsd =
+      typeof amountUsd === 'number' && Number.isFinite(amountUsd) && amountUsd >= 1
+        ? Number(amountUsd.toFixed(2))
+        : 15;
+    const allowedCur = ['GHS', 'NGN', 'KES', 'ZAR', 'USD'] as const;
+    const cleanCurrency: (typeof allowedCur)[number] = allowedCur.includes(currency)
+      ? currency
+      : 'GHS';
+    const cleanRef =
+      typeof reference === 'string' && /^[A-Za-z0-9_-]{4,100}$/.test(reference.trim())
+        ? reference.trim()
+        : `NH24-PSK-${Date.now().toString(36).toUpperCase()}`;
+
+    try {
+      const fxRates = await fetchAfricaFxRates();
+      const originUrl = resolveBaseUrl(req);
+      const cleanPlanName =
+        typeof planName === 'string' && planName.trim()
+          ? planName.trim().slice(0, 120)
+          : 'News Hub 24+ Paystack Live Checkout';
+      const cleanCycle =
+        billingCycle === 'annual' ? 'annual' : billingCycle === 'monthly' ? 'monthly' : 'one-time';
+
+      const session = await createPaystackCheckoutSession({
+        email: cleanEmail,
+        amountUsd: cleanUsd,
+        currency: cleanCurrency,
+        fxRates,
+        callbackUrl: `${originUrl}/?gateway=paystack&reference=${encodeURIComponent(cleanRef)}#monetization`,
+        reference: cleanRef,
+        metadata: {
+          planId: typeof planId === 'string' && planId.trim() ? planId.trim() : 'custom-contribution',
+          planName: cleanPlanName,
+          billingCycle: cleanCycle,
+          customerName:
+            typeof customerName === 'string' && customerName.trim()
+              ? customerName.trim().slice(0, 100)
+              : 'Paystack Customer'
+        }
+      });
+
+      const tracked = upsertPaystackTrackedTransaction(paystackTrackedTransactions, {
+        reference: session.reference,
+        accessCode: session.accessCode,
+        authorizationUrl: session.authorizationUrl,
+        status: 'awaiting_payment',
+        source: 'site_checkout',
+        currency: session.currency,
+        amountLocal: session.amountLocal,
+        amountUsd: cleanUsd,
+        customerEmail: cleanEmail,
+        planName: cleanPlanName,
+        gatewayResponse: 'Initialized via Paystack /transaction/initialize'
+      });
+
+      res.status(201).json({
+        authorizationUrl: session.authorizationUrl,
+        accessCode: session.accessCode,
+        reference: session.reference,
+        amountLocal: session.amountLocal,
+        currency: session.currency,
+        transactionRecord: tracked,
+        transactions: paystackTrackedTransactions.slice(0, 50),
+        message: `Paystack checkout initialized (${session.currency} ${session.amountLocal.toFixed(2)} · Ref ${session.reference}).`
+      });
+    } catch (err: unknown) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to initialize Paystack checkout session.'
+      });
+    }
+  });
+
+  app.post('/api/monetization/paystack/verify', async (req: Request, res: Response) => {
+    const { reference, motherAppStoryId } = req.body ?? {};
+    const cleanRef = typeof reference === 'string' ? reference.trim() : '';
+    if (!/^[A-Za-z0-9_-]{4,100}$/.test(cleanRef)) {
+      res.status(400).json({ error: 'Enter a valid Paystack transaction reference.' });
+      return;
+    }
+
+    try {
+      const fxRates = await fetchAfricaFxRates();
+      const verified = await verifyPaystackTransaction(cleanRef, fxRates);
+
+      if (!verified.paid) {
+        const updatedRecord = upsertPaystackTrackedTransaction(paystackTrackedTransactions, {
+          reference: verified.reference,
+          status:
+            verified.rawStatus === 'abandoned'
+              ? 'abandoned'
+              : verified.rawStatus === 'failed'
+                ? 'failed'
+                : 'awaiting_payment',
+          currency: verified.currency,
+          amountLocal: verified.amountLocal > 0 ? verified.amountLocal : undefined,
+          amountUsd: verified.amountUsd > 0 ? verified.amountUsd : undefined,
+          channel: verified.channel,
+          customerEmail: verified.customerEmail,
+          gatewayResponse: verified.gatewayResponse
+        });
+        res.json({
+          paid: false,
+          rawStatus: verified.rawStatus,
+          transactionRecord: updatedRecord,
+          transactions: paystackTrackedTransactions.slice(0, 50),
+          message: `Paystack reports status "${verified.rawStatus}" for ${verified.reference} (${verified.gatewayResponse}). Complete checkout using the Paystack link and verify again.`
+        });
+        return;
+      }
+
+      const linkedStoryId =
+        typeof motherAppStoryId === 'string' && motherAppStoryId.trim()
+          ? motherAppStoryId.trim()
+          : undefined;
+
+      const recorded = await withPayoutLock(async () => {
+        const existingTracked = paystackTrackedTransactions.find(
+          (i) => i.reference === verified.reference
+        );
+        const metaPlanId =
+          typeof verified.metadata?.planId === 'string'
+            ? verified.metadata.planId
+            : 'custom-contribution';
+        const metaPlanName =
+          typeof verified.metadata?.planName === 'string'
+            ? verified.metadata.planName
+            : existingTracked?.planName || 'Verified Paystack Checkout Receipt';
+        const metaCycle =
+          verified.metadata?.billingCycle === 'annual'
+            ? 'annual'
+            : verified.metadata?.billingCycle === 'monthly'
+              ? 'monthly'
+              : 'one-time';
+
+        const checkoutRes = applyVerifiedRealCheckout({
+          externalRef: `paystack:${verified.reference}`,
+          paymentReference: verified.reference,
+          gatewayProvider: 'ghana_pay',
+          paymentMethodId: 'ghana-pay',
+          paymentMethodName: `Paystack Checkout (${verified.channel})`,
+          currencyLocal: verified.currency,
+          amountLocal: verified.amountLocal,
+          planId: metaPlanId,
+          planName: metaPlanName,
+          billingCycle: metaCycle,
+          amountUsd: verified.amountUsd,
+          customerName:
+            (typeof verified.metadata?.customerName === 'string' &&
+              verified.metadata.customerName) ||
+            verified.customerEmail ||
+            'Paystack Customer',
+          customerEmail: verified.customerEmail,
+          accountHint: `${verified.currency} ${verified.amountLocal.toFixed(2)} · Paystack ${verified.reference}`,
+          verifiedRealFunds: true,
+          motherAppStoryId: linkedStoryId
+        });
+
+        const updatedRecord = upsertPaystackTrackedTransaction(paystackTrackedTransactions, {
+          reference: verified.reference,
+          status: 'verified_paid',
+          currency: verified.currency,
+          amountLocal: verified.amountLocal,
+          amountUsd: verified.amountUsd,
+          channel: verified.channel,
+          customerEmail: verified.customerEmail,
+          planName: metaPlanName,
+          gatewayResponse: verified.gatewayResponse,
+          paidAt: verified.paidAt,
+          verifiedAt: new Date().toISOString()
+        });
+
+        return { checkoutRes, updatedRecord };
+      });
+
+      res.json({
+        paid: true,
+        alreadyRecorded: recorded.checkoutRes.alreadyRecorded,
+        transaction: recorded.checkoutRes.transaction,
+        transactionRecord: recorded.updatedRecord,
+        transactions: paystackTrackedTransactions.slice(0, 50),
+        realSession: await buildRealVerifiedSessionPayload(),
+        summary: getMonetizationSummaryPayload(),
+        recentTransactions: monetizationState.transactions.slice(0, 10),
+        ownerPayouts: await buildOwnerPayoutsPayload(),
+        message: `Paystack payment ${verified.reference} verified & credited (${verified.currency} ${verified.amountLocal.toFixed(2)} ≈ $${verified.amountUsd.toFixed(2)} USD).`
+      });
+    } catch (err: unknown) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to verify Paystack transaction.'
       });
     }
   });
@@ -8016,6 +8561,7 @@ async function startServer() {
     } else if (
       rail === 'ghana_momo' ||
       rail === 'ghanapay_transfer' ||
+      rail === 'paystack_merchant' ||
       rail === 'flutterwave_payout' ||
       rail === 'mobile_money'
     ) {
@@ -8198,15 +8744,17 @@ async function startServer() {
         ? `SOL-SIG-${withdrawalId}`
         : targetMethod.rail === 'paypal'
           ? `PP-PAY-${withdrawalId}`
-          : targetMethod.rail === 'ghana_momo'
-            ? `GHMOMO-${withdrawalId}`
-            : targetMethod.rail === 'ghanapay_transfer'
-              ? `GHP-GH-${withdrawalId}`
-              : targetMethod.rail === 'flutterwave_payout'
-                ? `FLW-AF-${withdrawalId}`
-                : targetMethod.rail === 'bank_wire'
-                  ? `ACH-${withdrawalId}`
-                  : `TXN-${withdrawalId}`;
+          : targetMethod.rail === 'paystack_merchant'
+            ? `PAYSTACK-${withdrawalId}`
+            : targetMethod.rail === 'ghana_momo'
+              ? `GHMOMO-${withdrawalId}`
+              : targetMethod.rail === 'ghanapay_transfer'
+                ? `GHP-GH-${withdrawalId}`
+                : targetMethod.rail === 'flutterwave_payout'
+                  ? `FLW-AF-${withdrawalId}`
+                  : targetMethod.rail === 'bank_wire'
+                    ? `ACH-${withdrawalId}`
+                    : `TXN-${withdrawalId}`;
     let effectiveSettlementMode: 'live_configured' | 'live_treasury_ledger' = 'live_treasury_ledger';
     let effectiveEta = 'Queued for preferred account (external gateway credentials not configured)';
     let effectiveStatus: OwnerWithdrawalRecord['status'] = 'Processing (1-2 Business Days)';
@@ -8214,6 +8762,7 @@ async function startServer() {
     let gatewayFallbackNote: string | undefined;
 
     const isMobileMoneyOrAfricaRail =
+      targetMethod.rail === 'paystack_merchant' ||
       targetMethod.rail === 'ghana_momo' ||
       targetMethod.rail === 'mobile_money' ||
       targetMethod.rail === 'ghanapay_transfer' ||
@@ -8223,8 +8772,12 @@ async function startServer() {
 
     if (isMobileMoneyOrAfricaRail) {
       const payoutAccountOrPhone = targetMethod.momoPhoneOrAccount?.trim() || '';
+      const isPaystackMerchant = targetMethod.rail === 'paystack_merchant';
       const isMomoRail =
-        targetMethod.rail === 'ghana_momo' || targetMethod.rail === 'mobile_money';
+        targetMethod.rail === 'ghana_momo' ||
+        targetMethod.rail === 'mobile_money' ||
+        (isPaystackMerchant &&
+          (targetMethod.payoutType === 'mobile_money' || /^0[235]\d{8}$/.test(payoutAccountOrPhone)));
       const bankOrNetCode =
         targetMethod.bankOrNetworkCode ||
         targetMethod.routingOrCode ||
@@ -8244,13 +8797,19 @@ async function startServer() {
       const payoutFxRate =
         fxRates.rates?.[payoutCurrency] ?? (payoutCurrency === 'GHS' ? fxRates.GHS : 1);
       const payoutLocalAmount = Number((netSettledUsd * payoutFxRate).toFixed(2));
-      const resolvedNetUpper = resolveGhanaPayBankCode(bankOrNetCode, isMomoRail ? 'mobile_money' : 'ghipss');
+      const paystackTransferType: 'mobile_money' | 'ghipss' | 'nuban' = isPaystackMerchant
+        ? targetMethod.payoutType ??
+          (payoutCurrency === 'NGN' ? 'nuban' : isMomoRail ? 'mobile_money' : 'ghipss')
+        : isMomoRail
+          ? 'mobile_money'
+          : 'ghipss';
+      const resolvedNetUpper = resolveGhanaPayBankCode(bankOrNetCode, paystackTransferType);
       const reasonText =
         typeof params.note === 'string' && params.note.trim().length > 0
           ? params.note.trim().slice(0, 120)
           : `News Hub 24+ Owner Withdrawal (${withdrawalId})`;
 
-      if (isMomoRail && caps.mtnMomoConfigured && resolvedNetUpper === 'MTN') {
+      if (!isPaystackMerchant && isMomoRail && caps.mtnMomoConfigured && resolvedNetUpper === 'MTN') {
         const momoRes = await executeMtnMomoDisbursement({
           msisdn: payoutAccountOrPhone,
           amountLocal: payoutLocalAmount,
@@ -8273,13 +8832,16 @@ async function startServer() {
         effectiveEta = `Disbursed via Live MTN MoMo OpenAPI (${payoutCurrency} ${payoutLocalAmount.toFixed(2)} · Ref ${settlementReference})`;
       } else if (
         caps.ghanaPayConfigured &&
-        (targetMethod.rail === 'ghana_momo' || targetMethod.rail === 'ghanapay_transfer' || targetMethod.rail === 'mobile_money')
+        (isPaystackMerchant ||
+          targetMethod.rail === 'ghana_momo' ||
+          targetMethod.rail === 'ghanapay_transfer' ||
+          targetMethod.rail === 'mobile_money')
       ) {
         const ghpRes = await executeGhanaPayTransfer({
           name: targetMethod.accountHolderName,
           accountNumber: payoutAccountOrPhone,
           bankCode: resolvedNetUpper,
-          type: isMomoRail ? 'mobile_money' : 'ghipss',
+          type: paystackTransferType,
           currency: payoutCurrency === 'NGN' || payoutCurrency === 'KES' ? payoutCurrency : 'GHS',
           amountLocal: payoutLocalAmount,
           reason: reasonText
@@ -8297,12 +8859,15 @@ async function startServer() {
           effectiveSettlementMode = 'live_configured';
           effectiveStatus = 'Disbursed';
           settlementReference = ghpRes.reference || ghpRes.transferCode;
-          effectiveEta = `Disbursed via Live GhanaPay / Paystack (${payoutCurrency} ${payoutLocalAmount.toFixed(2)})`;
+          effectiveEta = isPaystackMerchant
+            ? `Disbursed via Paystack Merchant App (${payoutCurrency} ${payoutLocalAmount.toFixed(2)})`
+            : `Disbursed via Live GhanaPay / Paystack (${payoutCurrency} ${payoutLocalAmount.toFixed(2)})`;
         } else {
-          gatewayFallbackNote =
-            'Queued for preferred MoMo/Bank account. Add MTN_MOMO_DISBURSEMENT_SUBSCRIPTION_KEY + MTN_MOMO_API_USER + MTN_MOMO_API_KEY (or PAYSTACK_SECRET_KEY) in Settings → Secrets to send real money to your wallet.';
+          gatewayFallbackNote = isPaystackMerchant
+            ? 'Queued for Paystack Merchant App. Add PAYSTACK_SECRET_KEY (and PAYSTACK_PUBLIC_KEY) in AI Studio Settings → Secrets with a funded Paystack Merchant balance so withdrawals disburse externally.'
+            : 'Queued for preferred MoMo/Bank account. Add MTN_MOMO_DISBURSEMENT_SUBSCRIPTION_KEY + MTN_MOMO_API_USER + MTN_MOMO_API_KEY (or PAYSTACK_SECRET_KEY) in Settings → Secrets to send real money to your wallet.';
         }
-      } else if (caps.flutterwaveConfigured) {
+      } else if (!isPaystackMerchant && caps.flutterwaveConfigured) {
         const flwRes = await executeFlutterwaveTransfer({
           beneficiaryName: targetMethod.accountHolderName,
           accountNumberOrPhone: payoutAccountOrPhone,
@@ -8327,8 +8892,9 @@ async function startServer() {
         settlementReference = flwRes.reference || flwRes.transferId;
         effectiveEta = `Disbursed via Live Flutterwave Transfers (${payoutCurrency} ${payoutLocalAmount.toFixed(2)})`;
       } else {
-        gatewayFallbackNote =
-          `Queued for your preferred ${targetMethod.destinationLabel} (${targetMethod.maskedAccount}). External wallet transfer requires live MTN MoMo Disbursement keys (MTN_MOMO_DISBURSEMENT_SUBSCRIPTION_KEY, MTN_MOMO_API_USER, MTN_MOMO_API_KEY), PAYSTACK_SECRET_KEY, or FLW_SECRET_KEY in AI Studio Settings → Secrets.`;
+        gatewayFallbackNote = isPaystackMerchant
+          ? `Queued for ${targetMethod.destinationLabel} (${targetMethod.maskedAccount}). Add PAYSTACK_SECRET_KEY and PAYSTACK_PUBLIC_KEY in AI Studio Settings → Secrets and ensure your Paystack Merchant balance is funded to disburse externally.`
+          : `Queued for your preferred ${targetMethod.destinationLabel} (${targetMethod.maskedAccount}). External wallet transfer requires live MTN MoMo Disbursement keys (MTN_MOMO_DISBURSEMENT_SUBSCRIPTION_KEY, MTN_MOMO_API_USER, MTN_MOMO_API_KEY), PAYSTACK_SECRET_KEY, or FLW_SECRET_KEY in AI Studio Settings → Secrets.`;
       }
     } else if (targetMethod.rail === 'paypal') {
       const recipientEmail = targetMethod.payoutEmail?.trim() || domainConfig.contactEmail;
@@ -8578,7 +9144,8 @@ async function startServer() {
 
     const hasValidDestination = Boolean(
       defaultMethod &&
-        (defaultMethod.rail === 'ghana_momo' ||
+        (defaultMethod.rail === 'paystack_merchant' ||
+        defaultMethod.rail === 'ghana_momo' ||
         defaultMethod.rail === 'mobile_money' ||
         defaultMethod.rail === 'ghanapay_transfer' ||
         defaultMethod.rail === 'flutterwave_payout'
@@ -8592,6 +9159,7 @@ async function startServer() {
       defaultMethod &&
         ((defaultMethod.rail === 'ghana_momo' || defaultMethod.rail === 'mobile_money') &&
           (caps.mtnMomoConfigured || caps.ghanaPayConfigured || caps.flutterwaveConfigured)) ||
+        (defaultMethod?.rail === 'paystack_merchant' && caps.ghanaPayConfigured) ||
         (defaultMethod?.rail === 'ghanapay_transfer' &&
           (caps.ghanaPayConfigured || caps.flutterwaveConfigured)) ||
         (defaultMethod?.rail === 'flutterwave_payout' && caps.flutterwaveConfigured) ||
@@ -9242,8 +9810,12 @@ async function startServer() {
 
       const isGhanaMomo = railMeta.rail === 'ghana_momo';
       const isAnyMomo = isGhanaMomo || railMeta.rail === 'mobile_money';
+      const isPaystackMerchant = railMeta.rail === 'paystack_merchant';
       const isAfricaRail =
-        isAnyMomo || railMeta.rail === 'ghanapay_transfer' || railMeta.rail === 'flutterwave_payout';
+        isAnyMomo ||
+        isPaystackMerchant ||
+        railMeta.rail === 'ghanapay_transfer' ||
+        railMeta.rail === 'flutterwave_payout';
 
       const resolvedCurrency =
         railMeta.rail === 'solana'
@@ -9256,23 +9828,37 @@ async function startServer() {
               ? currency.trim().toUpperCase()
               : 'USD';
 
-      const cleanHandle = isAnyMomo
-        ? normalizeGhanaAccountOrPhone(rawHandle, true)
-        : rawHandle;
-      const inferredPayoutType: 'mobile_money' | 'ghipss' | undefined = isAnyMomo
-        ? 'mobile_money'
-        : railMeta.rail === 'ghanapay_transfer'
-          ? 'ghipss'
-          : undefined;
-
       const rawRouting =
         typeof routingOrCode === 'string' && routingOrCode.trim().length > 0
           ? routingOrCode.trim().toUpperCase()
-          : isAnyMomo
+          : isAnyMomo || isPaystackMerchant
             ? 'MTN'
             : railMeta.rail === 'ghanapay_transfer'
               ? 'GCB'
               : railMeta.label;
+
+      const paystackLooksLikeMomo =
+        isPaystackMerchant &&
+        (['MTN', 'TELECEL', 'VOD', 'VODAFONE', 'AT', 'ATL', 'AIRTELTIGO', 'TIGO', 'GHANAPAY', 'GHP', 'MPESA', 'AIRTEL'].includes(
+          rawRouting
+        ) ||
+          /^0[235]\d{8}$/.test(normalizeGhanaAccountOrPhone(rawHandle, true)));
+
+      const cleanHandle =
+        isAnyMomo || paystackLooksLikeMomo
+          ? normalizeGhanaAccountOrPhone(rawHandle, true)
+          : rawHandle;
+      const inferredPayoutType: 'mobile_money' | 'ghipss' | 'nuban' | undefined =
+        isAnyMomo || paystackLooksLikeMomo
+          ? 'mobile_money'
+          : isPaystackMerchant
+            ? resolvedCurrency === 'NGN'
+              ? 'nuban'
+              : 'ghipss'
+            : railMeta.rail === 'ghanapay_transfer'
+              ? 'ghipss'
+              : undefined;
+
       const normalizedBankOrNetworkCode = inferredPayoutType
         ? resolveGhanaPayBankCode(rawRouting, inferredPayoutType)
         : rawRouting;
@@ -9544,25 +10130,36 @@ async function startServer() {
           ? record.amountLocal
           : Number((netSettledUsd * payoutFxRate).toFixed(2));
 
+      const isPaystackMerchant = targetMethod.rail === 'paystack_merchant';
+      const account = targetMethod.momoPhoneOrAccount?.trim() || '';
       const isMomoRail =
-        targetMethod.rail === 'ghana_momo' || targetMethod.rail === 'mobile_money';
+        targetMethod.rail === 'ghana_momo' ||
+        targetMethod.rail === 'mobile_money' ||
+        (isPaystackMerchant &&
+          (targetMethod.payoutType === 'mobile_money' || /^0[235]\d{8}$/.test(account)));
       const isAfricaRail =
         isMomoRail ||
+        isPaystackMerchant ||
         targetMethod.rail === 'ghanapay_transfer' ||
         targetMethod.rail === 'flutterwave_payout';
 
       if (isAfricaRail) {
-        const account = targetMethod.momoPhoneOrAccount?.trim() || '';
         const bankOrNetCode =
           targetMethod.bankOrNetworkCode ||
           targetMethod.routingOrCode ||
           (targetMethod.rail === 'ghanapay_transfer' ? 'GCB' : 'MTN');
+        const paystackTransferType: 'mobile_money' | 'ghipss' | 'nuban' = isPaystackMerchant
+          ? targetMethod.payoutType ??
+            (payoutCurrency === 'NGN' ? 'nuban' : isMomoRail ? 'mobile_money' : 'ghipss')
+          : isMomoRail
+            ? 'mobile_money'
+            : 'ghipss';
         const resolvedNet = resolveGhanaPayBankCode(
           bankOrNetCode,
-          isMomoRail ? 'mobile_money' : 'ghipss'
+          paystackTransferType
         );
 
-        if (isMomoRail && caps.mtnMomoConfigured && resolvedNet === 'MTN') {
+        if (!isPaystackMerchant && isMomoRail && caps.mtnMomoConfigured && resolvedNet === 'MTN') {
           const momoRes = await executeMtnMomoDisbursement({
             msisdn: account,
             amountLocal: payoutLocalAmount,
@@ -9591,7 +10188,7 @@ async function startServer() {
             name: targetMethod.accountHolderName,
             accountNumber: account,
             bankCode: resolvedNet,
-            type: isMomoRail ? 'mobile_money' : 'ghipss',
+            type: paystackTransferType,
             currency:
               payoutCurrency === 'NGN' || payoutCurrency === 'KES'
                 ? payoutCurrency
@@ -9612,7 +10209,9 @@ async function startServer() {
           record.status = 'Disbursed';
           record.settlementReference = ghpRes.reference || ghpRes.transferCode;
           record.gatewayFallbackNote = undefined;
-          record.settlementEta = `Disbursed via Live GhanaPay / Paystack (${payoutCurrency} ${payoutLocalAmount.toFixed(2)})`;
+          record.settlementEta = isPaystackMerchant
+            ? `Disbursed via Paystack Merchant App (${payoutCurrency} ${payoutLocalAmount.toFixed(2)})`
+            : `Disbursed via Live GhanaPay / Paystack (${payoutCurrency} ${payoutLocalAmount.toFixed(2)})`;
         } else if (caps.flutterwaveConfigured) {
           const flwRes = await executeFlutterwaveTransfer({
             beneficiaryName: targetMethod.accountHolderName,
@@ -9725,7 +10324,13 @@ async function startServer() {
         const check = await verifyMtnMomoDisbursementStatus(ref);
         resolvedState = check.providerStatus;
         reasonDetail = check.reason;
-      } else if (caps.ghanaPayConfigured && (rail === 'ghana_momo' || rail === 'ghanapay_transfer' || rail === 'mobile_money')) {
+      } else if (
+        caps.ghanaPayConfigured &&
+        (rail === 'paystack_merchant' ||
+          rail === 'ghana_momo' ||
+          rail === 'ghanapay_transfer' ||
+          rail === 'mobile_money')
+      ) {
         const check = await verifyPaystackTransferStatus(ref);
         resolvedState =
           check.status === 'success'
@@ -19416,6 +20021,392 @@ async function startServer() {
     res.json({
       network: buildContinentalNetworkStatusPayload(baseOrigin),
       stories
+    });
+  });
+
+  // ==========================================
+  // 16. SITE API KEYS & AUTHENTICATED /api/v1/* ENDPOINTS
+  // ==========================================
+  function extractDeveloperBearerToken(req: Request): string {
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      return authHeader.slice(7).trim();
+    }
+    return '';
+  }
+
+  function requireDeveloperAdmin(req: Request, res: Response): boolean {
+    const token = extractDeveloperBearerToken(req);
+    if (!token || !verifyAdminSessionToken(token)) {
+      res.status(401).json({
+        error: 'Developer admin unlock required. Sign in with your Site API Admin passcode first.'
+      });
+      return false;
+    }
+    return true;
+  }
+
+  function extractSiteApiKeyFromRequest(req: Request): string {
+    const xApiKey = req.headers['x-api-key'];
+    if (typeof xApiKey === 'string' && xApiKey.trim()) {
+      return xApiKey.trim();
+    }
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      return authHeader.slice(7).trim();
+    }
+    return '';
+  }
+
+  function authenticateSiteApiKey(
+    req: Request,
+    res: Response,
+    requiredScope?: SiteApiScope
+  ): ReturnType<typeof verifySiteApiKeyRequest> | null {
+    const rawKey = extractSiteApiKeyFromRequest(req);
+    const verdict = verifySiteApiKeyRequest(siteApiKeysState, rawKey, requiredScope);
+    if (verdict.rateLimit) {
+      res.setHeader('X-RateLimit-Limit', String(verdict.rateLimit.limit));
+      res.setHeader('X-RateLimit-Remaining', String(verdict.rateLimit.remaining));
+      res.setHeader('X-RateLimit-Reset', String(verdict.rateLimit.resetEpochSec));
+    }
+    if (!verdict.ok) {
+      res.status(verdict.statusCode).json({ error: verdict.error });
+      return null;
+    }
+    return verdict;
+  }
+
+  app.get('/api/developer/keys', (req: Request, res: Response) => {
+    const baseUrl = resolveBaseUrl(req);
+    const token = extractDeveloperBearerToken(req);
+    const authenticated = Boolean(token && verifyAdminSessionToken(token));
+    const envConfigured = Boolean(getEnvDeveloperAdminPasscode());
+    const passcodeClaimed = Boolean(siteApiKeysState.adminPasscodeHash);
+
+    res.json({
+      adminAuth: {
+        envConfigured,
+        passcodeClaimed,
+        authenticated
+      },
+      scopes: ALL_SITE_API_SCOPES,
+      keys: siteApiKeysState.keys.map(maskSiteApiKey),
+      endpoints: [
+        {
+          method: 'GET',
+          path: '/api/v1/health',
+          scope: 'any active key',
+          url: `${baseUrl}/api/v1/health`
+        },
+        {
+          method: 'GET',
+          path: '/api/v1/articles',
+          scope: 'articles:read',
+          url: `${baseUrl}/api/v1/articles?limit=10`
+        },
+        {
+          method: 'GET',
+          path: '/api/v1/reels',
+          scope: 'reels:read',
+          url: `${baseUrl}/api/v1/reels`
+        },
+        {
+          method: 'GET',
+          path: '/api/v1/analytics',
+          scope: 'analytics:read',
+          url: `${baseUrl}/api/v1/analytics`
+        },
+        {
+          method: 'POST',
+          path: '/api/v1/articles',
+          scope: 'articles:write',
+          url: `${baseUrl}/api/v1/articles`
+        }
+      ]
+    });
+  });
+
+  app.post('/api/developer/admin/claim', (req: Request, res: Response) => {
+    if (getEnvDeveloperAdminPasscode()) {
+      res.status(409).json({
+        error: 'NEWSHUB_DEVELOPER_ADMIN_KEY is configured in server Secrets and overrides local claiming.'
+      });
+      return;
+    }
+    if (siteApiKeysState.adminPasscodeHash) {
+      res.status(409).json({
+        error: 'Developer admin passcode is already claimed. Use unlock/login instead.'
+      });
+      return;
+    }
+    const { passcode } = req.body ?? {};
+    if (typeof passcode !== 'string' || passcode.trim().length < 8) {
+      res.status(400).json({
+        error: 'Choose an admin passcode of at least 8 characters to protect API key management.'
+      });
+      return;
+    }
+
+    siteApiKeysState.adminPasscodeHash = hashAdminPasscode(passcode.trim());
+    saveSiteApiKeysState(siteApiKeysState);
+    const session = issueAdminSessionToken();
+
+    res.status(201).json({
+      token: session.token,
+      expiresAt: session.expiresAt,
+      adminAuth: {
+        envConfigured: false,
+        passcodeClaimed: true,
+        authenticated: true
+      },
+      message: 'Site API admin passcode claimed securely (scrypt hashed).'
+    });
+  });
+
+  app.post('/api/developer/admin/login', (req: Request, res: Response) => {
+    const { passcode } = req.body ?? {};
+    if (typeof passcode !== 'string' || !passcode.trim()) {
+      res.status(400).json({ error: 'Enter your Site API Admin passcode.' });
+      return;
+    }
+    if (!verifyConfiguredAdminPasscode(siteApiKeysState, passcode)) {
+      res.status(401).json({ error: 'Invalid Site API Admin passcode.' });
+      return;
+    }
+    const session = issueAdminSessionToken();
+    res.json({
+      token: session.token,
+      expiresAt: session.expiresAt,
+      adminAuth: {
+        envConfigured: Boolean(getEnvDeveloperAdminPasscode()),
+        passcodeClaimed: Boolean(siteApiKeysState.adminPasscodeHash),
+        authenticated: true
+      },
+      message: 'Developer API Key workspace unlocked.'
+    });
+  });
+
+  app.post('/api/developer/keys', (req: Request, res: Response) => {
+    if (!requireDeveloperAdmin(req, res)) return;
+    const { label, scopes, rateLimitPerMinute } = req.body ?? {};
+    if (typeof label !== 'string' || label.trim().length < 2) {
+      res.status(400).json({ error: 'Enter a clear API key label (at least 2 characters).' });
+      return;
+    }
+
+    const parsedScopes: SiteApiScope[] = Array.isArray(scopes)
+      ? scopes.filter((s): s is SiteApiScope => typeof s === 'string')
+      : ['articles:read', 'reels:read', 'analytics:read'];
+
+    const created = createSiteApiKeyRecord(siteApiKeysState, {
+      label: label.trim(),
+      scopes: parsedScopes,
+      rateLimitPerMinute: typeof rateLimitPerMinute === 'number' ? rateLimitPerMinute : 120
+    });
+
+    res.status(201).json({
+      apiKey: created.rawKey,
+      keyRecord: created.masked,
+      keys: siteApiKeysState.keys.map(maskSiteApiKey),
+      message: `API key "${created.masked.label}" generated. Copy it now — the raw secret is shown only once.`
+    });
+  });
+
+  app.post('/api/developer/keys/:id/rotate', (req: Request, res: Response) => {
+    if (!requireDeveloperAdmin(req, res)) return;
+    const rotated = rotateSiteApiKeyRecord(siteApiKeysState, req.params.id);
+    if (!rotated) {
+      res.status(404).json({ error: 'API key not found.' });
+      return;
+    }
+    res.json({
+      apiKey: rotated.rawKey,
+      keyRecord: rotated.masked,
+      keys: siteApiKeysState.keys.map(maskSiteApiKey),
+      message: `API key "${rotated.masked.label}" rotated. The previous key is immediately invalid.`
+    });
+  });
+
+  app.post('/api/developer/keys/:id/revoke', (req: Request, res: Response) => {
+    if (!requireDeveloperAdmin(req, res)) return;
+    const revoked = revokeSiteApiKeyRecord(siteApiKeysState, req.params.id);
+    if (!revoked) {
+      res.status(404).json({ error: 'API key not found.' });
+      return;
+    }
+    res.json({
+      keyRecord: revoked,
+      keys: siteApiKeysState.keys.map(maskSiteApiKey),
+      message: `API key "${revoked.label}" revoked permanently.`
+    });
+  });
+
+  app.get('/api/v1/health', (req: Request, res: Response) => {
+    const auth = authenticateSiteApiKey(req, res);
+    if (!auth) return;
+    res.json({
+      ok: true,
+      publisher: 'News Hub 24+ (newshub24plus.com)',
+      keyId: auth.key?.id,
+      keyLabel: auth.key?.label,
+      keyPrefix: auth.key?.keyPrefix,
+      scopes: auth.key?.scopes,
+      rateLimit: auth.rateLimit,
+      serverTime: new Date().toISOString()
+    });
+  });
+
+  app.get('/api/v1/articles', (req: Request, res: Response) => {
+    const auth = authenticateSiteApiKey(req, res, 'articles:read');
+    if (!auth) return;
+    const baseUrl = resolveBaseUrl(req);
+    const categoryFilter = typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : '';
+    const queryFilter = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const limitNum = Math.min(50, Math.max(1, Number(req.query.limit || 20) || 20));
+
+    let items = getAllArticles();
+    if (categoryFilter) {
+      items = items.filter((a) => a.category.toLowerCase() === categoryFilter);
+    }
+    if (queryFilter) {
+      items = items.filter(
+        (a) =>
+          a.title.toLowerCase().includes(queryFilter) ||
+          a.deck.toLowerCase().includes(queryFilter) ||
+          a.bureau.toLowerCase().includes(queryFilter)
+      );
+    }
+
+    res.json({
+      publisher: 'News Hub 24+ (newshub24plus.com)',
+      authenticatedKey: auth.key?.label,
+      totalMatched: items.length,
+      articles: items.slice(0, limitNum).map((a) => ({
+        id: a.id,
+        slug: a.slug,
+        title: a.title,
+        deck: a.deck,
+        category: a.category,
+        author: a.author,
+        bureau: a.bureau,
+        breaking: a.breaking,
+        publishedAt: a.publishedAt,
+        views: a.views,
+        canonicalUrl: `${baseUrl}/?story=${encodeURIComponent(a.slug)}`
+      }))
+    });
+  });
+
+  app.get('/api/v1/reels', (req: Request, res: Response) => {
+    const auth = authenticateSiteApiKey(req, res, 'reels:read');
+    if (!auth) return;
+    const baseUrl = resolveBaseUrl(req);
+    const limitNum = Math.min(50, Math.max(1, Number(req.query.limit || 20) || 20));
+    const reels = getAllReelsCatalog().slice(0, limitNum).map((r) => ({
+      id: r.id,
+      title: r.title,
+      category: r.category,
+      creator: r.creator,
+      durationSec: r.durationSec,
+      durationBracket:
+        r.durationBracket ?? (r.durationSec < 60 ? 'beneath_1m' : 'above_1m_to_2m'),
+      bureau: r.bureau,
+      views: r.initialViews,
+      linkedArticleId: r.linkedArticleId,
+      canonicalUrl: `${baseUrl}/?reel=${encodeURIComponent(r.id)}`
+    }));
+    res.json({
+      publisher: 'News Hub 24+ (newshub24plus.com)',
+      authenticatedKey: auth.key?.label,
+      total: reels.length,
+      reels
+    });
+  });
+
+  app.get('/api/v1/analytics', (req: Request, res: Response) => {
+    const auth = authenticateSiteApiKey(req, res, 'analytics:read');
+    if (!auth) return;
+    const articles = getAllArticles();
+    const totalArticleViews = articles.reduce((sum, a) => sum + a.views, 0);
+    res.json({
+      publisher: 'News Hub 24+ (newshub24plus.com)',
+      authenticatedKey: auth.key?.label,
+      totalArticles: articles.length,
+      totalReels: getAllReelsCatalog().length,
+      totalArticleViews,
+      catalogs: ARTICLE_CATALOGS,
+      updatedAt: new Date().toISOString()
+    });
+  });
+
+  app.post('/api/v1/articles', (req: Request, res: Response) => {
+    const auth = authenticateSiteApiKey(req, res, 'articles:write');
+    if (!auth) return;
+    const { title, deck, category, author, bureau, body, breaking } = req.body ?? {};
+    if (
+      typeof title !== 'string' ||
+      title.trim().length < 6 ||
+      typeof deck !== 'string' ||
+      deck.trim().length < 12 ||
+      typeof category !== 'string' ||
+      !ARTICLE_CATALOGS.includes(category as (typeof ARTICLE_CATALOGS)[number]) ||
+      typeof author !== 'string' ||
+      author.trim().length < 2 ||
+      typeof body !== 'string' ||
+      body.trim().length < 30
+    ) {
+      res.status(400).json({
+        error: 'Provide valid category, title (6+ chars), deck (12+ chars), author (2+ chars), and body (30+ chars).'
+      });
+      return;
+    }
+
+    const paragraphs = body
+      .split(/\n+/)
+      .map((p) => p.trim())
+      .filter((p) => p.length > 0);
+    const dynamicReadStats = calculateEstimatedReadTime({
+      title: title.trim(),
+      deck: deck.trim(),
+      paragraphs
+    });
+    const now = new Date();
+    const id = `nh24-api-${Date.now().toString(36)}`;
+    const slug = `${slugifyTitle(title.trim()) || id}-${Date.now().toString(36).slice(-4)}`;
+
+    const newArticle: NewsArticle = {
+      id,
+      slug,
+      category: category as NewsArticle['category'],
+      tier: 'wire',
+      breaking: Boolean(breaking),
+      isUserPublished: true,
+      views: 1,
+      kicker: `${category} API Wire`,
+      title: title.trim(),
+      deck: deck.trim(),
+      author: author.trim(),
+      authorRole: 'API Partner Desk',
+      bureau: typeof bureau === 'string' && bureau.trim() ? bureau.trim().slice(0, 60) : 'API Wire Desk',
+      publishedAt: now.toISOString(),
+      displayDate: `${now.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })} · ${now.toISOString().slice(11, 16)} UTC`,
+      readTime: dynamicReadStats.label,
+      paragraphs
+    };
+
+    publishedArticles.unshift(newArticle);
+    articleViewOverrides[newArticle.id] = 1;
+    savePublishedArticles();
+    saveArticleViews();
+
+    const baseUrl = resolveBaseUrl(req);
+    res.status(201).json({
+      published: true,
+      article: {
+        ...newArticle,
+        canonicalUrl: `${baseUrl}/?story=${encodeURIComponent(newArticle.slug)}`
+      }
     });
   });
 

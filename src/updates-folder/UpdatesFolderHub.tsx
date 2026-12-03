@@ -67,6 +67,7 @@ import { PerformanceDashboardSection, type AnalyticsResponse } from './Performan
 import { PlatformThresholdSection, type PlatformThresholdsResponse } from './PlatformThresholdSection';
 import type { SearchVisibilityAuditResponse } from './SearchVisibilityDiagnostics';
 import { SecurityShieldSection } from './SecurityShieldSection';
+import { SiteApiKeySection } from './SiteApiKeySection';
 import { TreasuryIntegrityYieldSection } from './TreasuryIntegrityYieldSection';
 import {
   VideoReelsHubSection,
@@ -103,6 +104,7 @@ const HASH_TO_TAB: Record<string, UpdatesFolderTab> = {
   'security-defense': 'community',
   'auto-update': 'infrastructure',
   'android-apk': 'infrastructure',
+  'developer-api': 'infrastructure',
   'official-domain': 'infrastructure',
   agency: 'infrastructure'
 };
@@ -959,6 +961,8 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
             formReceipt={formReceipt}
             onPressSubmit={onPressSubmit}
           />
+
+          <SiteApiKeySection />
         </>
       )}
 

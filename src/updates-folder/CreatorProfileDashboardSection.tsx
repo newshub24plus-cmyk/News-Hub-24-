@@ -250,6 +250,7 @@ function estimateExternalFeeUsd(rail: OwnerWithdrawalRail | undefined, amountUsd
   } else if (
     rail === 'ghana_momo' ||
     rail === 'ghanapay_transfer' ||
+    rail === 'paystack_merchant' ||
     rail === 'flutterwave_payout' ||
     rail === 'mobile_money'
   ) {
@@ -1197,9 +1198,17 @@ export function CreatorProfileDashboardSection({
             </div>
 
             {!data.creatorWallet.liveGatewayReadyForDefault && (
-              <div className="mx-4 mt-4 p-3 rounded-md border border-[#FDE68A] dark:border-[#78350F] bg-[#FFFBEB] dark:bg-[#271F0E] text-xs text-[#92400E] dark:text-[#FCD34D] leading-relaxed">
-                <strong className="font-semibold">Live Funds Status:</strong> Your{' '}
-                <span className="font-mono font-semibold">${walletBalanceUsd.toFixed(2)}</span> balance is currently internal app ledger credit (not yet backed by real bank or MoMo settlement funds). To send real external payouts, configure live provider secrets (MTN MoMo, Paystack/GhanaPay, Flutterwave, PayPal, or Stripe) and fund the connected merchant account.
+              <div className="mx-4 mt-4 p-3.5 rounded-md border border-[#FDE68A] dark:border-[#78350F] bg-[#FFFBEB] dark:bg-[#271F0E] text-xs text-[#92400E] dark:text-[#FCD34D] space-y-1.5 leading-relaxed">
+                <p>
+                  <strong className="font-semibold">Live Funds Status:</strong> Your{' '}
+                  <span className="font-mono font-semibold">${walletBalanceUsd.toFixed(2)}</span> balance is currently internal app ledger credit (not yet backed by real bank or MoMo settlement funds).
+                </p>
+                <p>
+                  <strong className="font-semibold">How to make it real &amp; withdrawable via Paystack Merchant App:</strong>{' '}
+                  (1) Add <span className="font-mono">PAYSTACK_SECRET_KEY</span> and <span className="font-mono">PAYSTACK_PUBLIC_KEY</span> in AI Studio Settings → Secrets,{' '}
+                  (2) Receive real paid revenue (commercial ads, subscriptions, or Paystack balance top-up) into your Paystack Merchant account, and{' '}
+                  (3) Select <strong>Paystack Merchant App</strong> below to disburse directly.
+                </p>
               </div>
             )}
 

@@ -448,6 +448,7 @@ export function recordDisbursementToTreasury(
     params.rail === 'ghana_momo' ||
     params.rail === 'mobile_money' ||
     params.rail === 'ghanapay_transfer' ||
+    params.rail === 'paystack_merchant' ||
     params.rail === 'flutterwave_payout' ||
     params.currencyLocal === 'GHS';
 

@@ -236,6 +236,109 @@ export function resolveGhanaPayBankCode(rawCode: string, type: 'mobile_money' | 
 const sponsoredPath = path.join(process.cwd(), 'server', 'sponsored-campaigns.json');
 const trendingBoostsPath = path.join(process.cwd(), 'server', 'trending-boosts.json');
 const ghanaPayLogsPath = path.join(process.cwd(), 'server', 'ghanapay-logs.json');
+const paystackTrackedPath = path.join(process.cwd(), 'server', 'paystack-transactions.json');
+
+export function getNormalizedPaystackSecretKey(): string {
+  const raw = (process.env.PAYSTACK_SECRET_KEY || process.env.GHANAPAY_SECRET_KEY || '').trim();
+  const unquoted = raw.replace(/^["']+|["']+$/g, '').trim();
+  const withoutBearer = unquoted.replace(/^authorization:\s*/i, '').replace(/^bearer\s+/i, '').trim();
+  return withoutBearer;
+}
+
+export interface PaystackTrackedTransaction {
+  reference: string;
+  accessCode: string;
+  authorizationUrl: string;
+  status: 'awaiting_payment' | 'verified_paid' | 'failed' | 'abandoned';
+  source: 'external_paystack_api' | 'site_checkout';
+  currency: string;
+  amountLocal?: number;
+  amountUsd?: number;
+  channel?: string;
+  customerEmail?: string;
+  planName?: string;
+  gatewayResponse?: string;
+  paidAt?: string;
+  verifiedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function validateSafePaystackUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'checkout.paystack.com' && host !== 'standard.paystack.co') {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function loadPaystackTrackedTransactions(): PaystackTrackedTransaction[] {
+  try {
+    if (fs.existsSync(paystackTrackedPath)) {
+      const parsed = JSON.parse(fs.readFileSync(paystackTrackedPath, 'utf8'));
+      if (Array.isArray(parsed)) return parsed as PaystackTrackedTransaction[];
+    }
+  } catch {
+    // Fallback cleanly
+  }
+  return [];
+}
+
+export function savePaystackTrackedTransactions(items: PaystackTrackedTransaction[]): void {
+  writeJsonAtomic(paystackTrackedPath, items.slice(0, 100));
+}
+
+export function upsertPaystackTrackedTransaction(
+  items: PaystackTrackedTransaction[],
+  entry: Partial<PaystackTrackedTransaction> & { reference: string }
+): PaystackTrackedTransaction {
+  const now = new Date().toISOString();
+  const idx = items.findIndex((i) => i.reference === entry.reference);
+  if (idx >= 0) {
+    const current = items[idx];
+    const updated: PaystackTrackedTransaction = {
+      ...current,
+      ...entry,
+      accessCode: entry.accessCode || current.accessCode,
+      authorizationUrl: entry.authorizationUrl || current.authorizationUrl,
+      currency: entry.currency || current.currency || 'GHS',
+      createdAt: current.createdAt || now,
+      updatedAt: now
+    };
+    items[idx] = updated;
+    savePaystackTrackedTransactions(items);
+    return updated;
+  }
+  const created: PaystackTrackedTransaction = {
+    reference: entry.reference,
+    accessCode: entry.accessCode || '',
+    authorizationUrl:
+      entry.authorizationUrl ||
+      (entry.accessCode ? `https://checkout.paystack.com/${entry.accessCode}` : ''),
+    status: entry.status || 'awaiting_payment',
+    source: entry.source || 'external_paystack_api',
+    currency: entry.currency || 'GHS',
+    amountLocal: entry.amountLocal,
+    amountUsd: entry.amountUsd,
+    channel: entry.channel,
+    customerEmail: entry.customerEmail,
+    planName: entry.planName || 'Paystack API Checkout Session',
+    gatewayResponse: entry.gatewayResponse,
+    paidAt: entry.paidAt,
+    verifiedAt: entry.verifiedAt,
+    createdAt: now,
+    updatedAt: now
+  };
+  items.unshift(created);
+  savePaystackTrackedTransactions(items);
+  return created;
+}
 
 export function loadSponsoredCampaigns(): SponsoredCampaign[] {
   try {
@@ -570,9 +673,7 @@ export function getGatewayCapabilities(ownerSolanaAddress?: string | null): Gate
     process.env.PAYPAL_CLIENT_ID?.trim() && process.env.PAYPAL_CLIENT_SECRET?.trim()
   );
   const paypalEnv: 'live' = 'live';
-  const ghanaPayConfigured = Boolean(
-    (process.env.PAYSTACK_SECRET_KEY || process.env.GHANAPAY_SECRET_KEY)?.trim()
-  );
+  const ghanaPayConfigured = Boolean(getNormalizedPaystackSecretKey());
   const ghanaPayEnv: 'live' = 'live';
   const mtnMomoConfigured = Boolean(
     process.env.MTN_MOMO_DISBURSEMENT_SUBSCRIPTION_KEY?.trim() &&
@@ -1065,7 +1166,7 @@ export async function executeGhanaPayTransfer(params: {
 }> {
   const resolvedCode = resolveGhanaPayBankCode(params.bankCode, params.type);
   const reference = `NH24-GHPTR-${Date.now().toString(36).toUpperCase()}`;
-  const secretKey = (process.env.PAYSTACK_SECRET_KEY || process.env.GHANAPAY_SECRET_KEY)?.trim();
+  const secretKey = getNormalizedPaystackSecretKey();
 
   if (!secretKey) {
     return {
@@ -1253,7 +1354,7 @@ export async function createPaystackCheckoutSession(params: {
   amountLocal: number;
   currency: string;
 }> {
-  const secretKey = (process.env.PAYSTACK_SECRET_KEY || process.env.GHANAPAY_SECRET_KEY)?.trim();
+  const secretKey = getNormalizedPaystackSecretKey();
   if (!secretKey) {
     throw new Error('PAYSTACK_SECRET_KEY / GHANAPAY_SECRET_KEY is not configured in server Secrets.');
   }
@@ -1286,7 +1387,13 @@ export async function createPaystackCheckoutSession(params: {
     data?: { authorization_url?: string; access_code?: string; reference?: string };
   };
   if (!res.ok || !json.status || !json.data?.authorization_url) {
-    throw new Error(json.message || `Paystack checkout initialize failed (${res.status}).`);
+    const rawMsg = json.message || `Paystack checkout initialize failed (${res.status}).`;
+    if (res.status === 401 || /Authorization Bearer/i.test(rawMsg)) {
+      throw new Error(
+        'Paystack rejected PAYSTACK_SECRET_KEY. Open AI Studio Settings → Secrets and set PAYSTACK_SECRET_KEY to your Paystack Secret Key (starting with sk_live_...), not a public key or quoted string.'
+      );
+    }
+    throw new Error(rawMsg);
   }
 
   return {
@@ -1303,6 +1410,9 @@ export async function verifyPaystackTransaction(
   fxRates: AfricaFxRates
 ): Promise<{
   paid: boolean;
+  rawStatus: string;
+  gatewayResponse: string;
+  paidAt?: string;
   reference: string;
   currency: string;
   amountLocal: number;
@@ -1311,7 +1421,7 @@ export async function verifyPaystackTransaction(
   customerEmail: string;
   metadata: Record<string, unknown>;
 }> {
-  const secretKey = (process.env.PAYSTACK_SECRET_KEY || process.env.GHANAPAY_SECRET_KEY)?.trim();
+  const secretKey = getNormalizedPaystackSecretKey();
   if (!secretKey) {
     throw new Error('PAYSTACK_SECRET_KEY / GHANAPAY_SECRET_KEY is not configured in server Secrets.');
   }
@@ -1330,6 +1440,8 @@ export async function verifyPaystackTransaction(
     message?: string;
     data?: {
       status?: string;
+      gateway_response?: string;
+      paid_at?: string;
       reference?: string;
       amount?: number;
       currency?: string;
@@ -1339,16 +1451,26 @@ export async function verifyPaystackTransaction(
     };
   };
   if (!res.ok || !json.status || !json.data) {
-    throw new Error(json.message || `Paystack transaction verification failed (${res.status}).`);
+    const rawMsg = json.message || `Paystack transaction verification failed (${res.status}).`;
+    if (res.status === 401 || /Authorization Bearer/i.test(rawMsg)) {
+      throw new Error(
+        'Paystack rejected PAYSTACK_SECRET_KEY. Open AI Studio Settings → Secrets and set PAYSTACK_SECRET_KEY to your Paystack Secret Key (starting with sk_live_...), not a public key or quoted string.'
+      );
+    }
+    throw new Error(rawMsg);
   }
 
   const currency = (json.data.currency || 'GHS').toUpperCase();
   const amountLocal = Number(((json.data.amount ?? 0) / 100).toFixed(2));
   const rate = fxRates.rates?.[currency] ?? (currency === 'GHS' ? fxRates.GHS : 1);
   const amountUsd = Number((amountLocal / Math.max(0.01, rate)).toFixed(2));
+  const rawStatus = (json.data.status || 'pending').toLowerCase();
 
   return {
-    paid: json.data.status === 'success',
+    paid: rawStatus === 'success',
+    rawStatus,
+    gatewayResponse: json.data.gateway_response || json.message || rawStatus,
+    paidAt: json.data.paid_at,
     reference: json.data.reference || reference,
     currency,
     amountLocal,
@@ -1375,7 +1497,7 @@ export async function verifyPaystackTransferStatus(reference: string): Promise<{
   status: 'success' | 'pending' | 'failed' | 'reversed' | 'NOT_CONFIGURED';
   reason?: string;
 }> {
-  const secretKey = (process.env.PAYSTACK_SECRET_KEY || process.env.GHANAPAY_SECRET_KEY)?.trim();
+  const secretKey = getNormalizedPaystackSecretKey();
   if (!secretKey) {
     return {
       checked: false,

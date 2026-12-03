@@ -1,0 +1,14 @@
+[
+  {
+    "reference": "T669186304362093",
+    "accessCode": "y25hfabm4r4grrn",
+    "authorizationUrl": "https://checkout.paystack.com/y25hfabm4r4grrn",
+    "status": "awaiting_payment",
+    "source": "external_paystack_api",
+    "currency": "GHS",
+    "planName": "Paystack API Checkout Session",
+    "gatewayResponse": "Registered Paystack checkout session awaiting payment or live verification",
+    "createdAt": "2026-12-02T13:13:50.000Z",
+    "updatedAt": "2026-12-02T13:13:50.000Z"
+  }
+]

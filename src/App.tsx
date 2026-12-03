@@ -1131,6 +1131,47 @@ export default function App() {
           const cleanUrl = `${window.location.pathname}${window.location.hash}`;
           window.history.replaceState({}, '', cleanUrl);
         });
+    } else if (flwGateway === 'paystack' && (urlParams.get('reference') || urlParams.get('trxref'))) {
+      const psRef = urlParams.get('reference') || urlParams.get('trxref') || '';
+      fetch('/api/monetization/paystack/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reference: psRef })
+      })
+        .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Paystack verification failed'))))
+        .then(
+          (payload: {
+            paid?: boolean;
+            summary?: MonetizationSummary;
+            recentTransactions?: MonetizationTransaction[];
+            message?: string;
+          }) => {
+            if (payload.paid && payload.summary && payload.recentTransactions) {
+              setMonetization((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      summary: payload.summary!,
+                      recentTransactions: payload.recentTransactions!
+                    }
+                  : prev
+              );
+              refreshOwnerPayouts();
+              refreshCreatorProfile();
+            }
+            if (payload.message) {
+              setPublishNotice(payload.message);
+              window.setTimeout(() => setPublishNotice(null), 7000);
+            }
+          }
+        )
+        .catch(() => {
+          // Ignore non-fatal Paystack redirect check
+        })
+        .finally(() => {
+          const cleanUrl = `${window.location.pathname}${window.location.hash}`;
+          window.history.replaceState({}, '', cleanUrl);
+        });
     }
     const unsubscribeToken = urlParams.get('unsubscribe');
     if (unsubscribeToken && unsubscribeToken !== 'manage') {

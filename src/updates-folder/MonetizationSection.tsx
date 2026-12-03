@@ -223,8 +223,8 @@ export function MonetizationSection({
   const [realSession, setRealSession] = useState<RealVerifiedSessionResponse | null>(null);
   const [loadingRealSession, setLoadingRealSession] = useState<boolean>(false);
   const [clearingSimulated, setClearingSimulated] = useState<boolean>(false);
-  const [verifyProvider, setVerifyProvider] = useState<'solana' | 'flutterwave' | 'stripe' | 'paypal'>(
-    'solana'
+  const [verifyProvider, setVerifyProvider] = useState<'paystack' | 'solana' | 'flutterwave' | 'stripe' | 'paypal'>(
+    'paystack'
   );
   const [verifyReference, setVerifyReference] = useState<string>('');
   const [verifyingReference, setVerifyingReference] = useState<boolean>(false);
@@ -232,6 +232,29 @@ export function MonetizationSection({
     type: 'success' | 'error';
     text: string;
   } | null>(null);
+  const [paystackTransactions, setPaystackTransactions] = useState<
+    Array<{
+      reference: string;
+      accessCode: string;
+      authorizationUrl: string;
+      status: 'awaiting_payment' | 'verified_paid' | 'failed' | 'abandoned';
+      currency: string;
+      amountLocal?: number;
+      amountUsd?: number;
+      channel?: string;
+      customerEmail?: string;
+      planName?: string;
+      gatewayResponse?: string;
+      createdAt: string;
+      updatedAt: string;
+    }>
+  >([]);
+  const [paystackConfiguredFlag, setPaystackConfiguredFlag] = useState<boolean>(false);
+  const [verifyingPaystackRef, setVerifyingPaystackRef] = useState<string | null>(null);
+  const [registerPaystackRef, setRegisterPaystackRef] = useState<string>('');
+  const [registerPaystackAccessCode, setRegisterPaystackAccessCode] = useState<string>('');
+  const [registerPaystackUrl, setRegisterPaystackUrl] = useState<string>('');
+  const [registeringPaystack, setRegisteringPaystack] = useState<boolean>(false);
 
   const [withdrawalStatusFilter, setWithdrawalStatusFilter] = useState<
     'all' | NormalizedWithdrawalStatus
@@ -256,10 +279,23 @@ export function MonetizationSection({
   const fetchRealSession = useCallback(async () => {
     setLoadingRealSession(true);
     try {
-      const res = await fetch('/api/monetization/real-session');
+      const [res, psRes] = await Promise.all([
+        fetch('/api/monetization/real-session'),
+        fetch('/api/monetization/paystack/transactions')
+      ]);
       if (res.ok) {
         const json = (await res.json()) as RealVerifiedSessionResponse;
         setRealSession(json);
+      }
+      if (psRes.ok) {
+        const psJson = (await psRes.json()) as {
+          paystackConfigured?: boolean;
+          transactions?: typeof paystackTransactions;
+        };
+        setPaystackConfiguredFlag(Boolean(psJson.paystackConfigured));
+        if (Array.isArray(psJson.transactions)) {
+          setPaystackTransactions(psJson.transactions);
+        }
       }
     } catch {
       // Ignore non-fatal sync error
@@ -423,6 +459,9 @@ export function MonetizationSection({
       if (payload.realSession) {
         setRealSession(payload.realSession as RealVerifiedSessionResponse);
       }
+      if (Array.isArray(payload.paystackTransactions)) {
+        setPaystackTransactions(payload.paystackTransactions);
+      }
       setVerifyReference('');
       onRealSessionUpdated?.({
         summary: payload.summary as MonetizationSummary,
@@ -437,6 +476,94 @@ export function MonetizationSection({
       });
     } finally {
       setVerifyingReference(false);
+    }
+  };
+
+  const handleVerifyTrackedPaystack = async (reference: string) => {
+    setRealSessionFeedback(null);
+    setVerifyingPaystackRef(reference);
+    try {
+      const res = await fetch('/api/monetization/paystack/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reference })
+      });
+      const payload = await res.json();
+      if (!res.ok) {
+        throw new Error(payload.error || 'Unable to verify Paystack transaction.');
+      }
+      if (Array.isArray(payload.transactions)) {
+        setPaystackTransactions(payload.transactions);
+      }
+      if (payload.realSession) {
+        setRealSession(payload.realSession as RealVerifiedSessionResponse);
+      }
+      if (payload.paid && payload.summary) {
+        onRealSessionUpdated?.({
+          summary: payload.summary as MonetizationSummary,
+          recentTransactions: payload.recentTransactions as MonetizationTransaction[],
+          ownerPayouts: payload.ownerPayouts
+        });
+      }
+      setRealSessionFeedback({
+        type: payload.paid ? 'success' : 'error',
+        text: payload.message as string
+      });
+    } catch (err: unknown) {
+      setRealSessionFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Paystack verification failed.'
+      });
+    } finally {
+      setVerifyingPaystackRef(null);
+    }
+  };
+
+  const handleRegisterPaystackTransaction = async (e: FormEvent) => {
+    e.preventDefault();
+    setRealSessionFeedback(null);
+    if (registerPaystackRef.trim().length < 4) {
+      setRealSessionFeedback({
+        type: 'error',
+        text: 'Enter the Paystack transaction reference (e.g. T669186304362093).'
+      });
+      return;
+    }
+    setRegisteringPaystack(true);
+    try {
+      const res = await fetch('/api/monetization/paystack/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reference: registerPaystackRef.trim(),
+          access_code: registerPaystackAccessCode.trim(),
+          authorization_url: registerPaystackUrl.trim()
+        })
+      });
+      const payload = await res.json();
+      if (!res.ok) {
+        throw new Error(payload.error || 'Could not register Paystack transaction.');
+      }
+      if (Array.isArray(payload.transactions)) {
+        setPaystackTransactions(payload.transactions);
+      }
+      if (payload.realSession) {
+        setRealSession(payload.realSession as RealVerifiedSessionResponse);
+      }
+      setRegisterPaystackRef('');
+      setRegisterPaystackAccessCode('');
+      setRegisterPaystackUrl('');
+      setRealSessionFeedback({
+        type: 'success',
+        text: payload.message as string
+      });
+    } catch (err: unknown) {
+      setRealSessionFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to register Paystack transaction.'
+      });
+    } finally {
+      setRegisteringPaystack(false);
     }
   };
 
@@ -1244,6 +1371,20 @@ export function MonetizationSection({
                       detail: 'Zero-API Direct Verifiable Settlement Ready'
                     },
                     {
+                      label: 'Paystack Checkout & Merchant App (GHS · NGN · KES)',
+                      ready: Boolean(
+                        paystackConfiguredFlag ||
+                          realSession?.capabilities?.ghanaPayConfigured ||
+                          data?.realCapabilities?.ghanaPayConfigured
+                      ),
+                      detail:
+                        paystackConfiguredFlag ||
+                        realSession?.capabilities?.ghanaPayConfigured ||
+                        data?.realCapabilities?.ghanaPayConfigured
+                          ? 'Live Paystack API Connected (Verify & Payout Ready)'
+                          : 'Set PAYSTACK_SECRET_KEY in Secrets to verify live'
+                    },
+                    {
                       label: 'GhanaPay & MTN MoMo (0557711975)',
                       ready: true,
                       detail: 'Zero-API Direct Verifiable Settlement Ready'
@@ -1279,7 +1420,7 @@ export function MonetizationSection({
                     Verify Live Gateway Settlement Reference
                   </h3>
                   <p className="text-xs text-[#57534E] dark:text-[#A8A29E] mt-0.5">
-                    Validate an actual external transaction directly against Solana Mainnet RPC, Flutterwave, Stripe, or PayPal to credit Real Verified Revenue USD.
+                    Validate an actual external transaction directly against Paystack, Solana Mainnet RPC, Flutterwave, Stripe, or PayPal to credit Real Verified Revenue USD.
                   </p>
                 </div>
 
@@ -1292,10 +1433,13 @@ export function MonetizationSection({
                       id="verify-provider"
                       value={verifyProvider}
                       onChange={(e) =>
-                        setVerifyProvider(e.target.value as 'solana' | 'flutterwave' | 'stripe' | 'paypal')
+                        setVerifyProvider(
+                          e.target.value as 'paystack' | 'solana' | 'flutterwave' | 'stripe' | 'paypal'
+                        )
                       }
                       className="w-full px-3 py-2 bg-white dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
                     >
+                      <option value="paystack">Paystack Checkout (Reference / T...)</option>
                       <option value="solana">Solana Mainnet (TX Signature)</option>
                       <option value="flutterwave">Flutterwave (Transaction ID)</option>
                       <option value="stripe">Stripe Checkout (Session ID cs_...)</option>
@@ -1313,13 +1457,15 @@ export function MonetizationSection({
                       value={verifyReference}
                       onChange={(e) => setVerifyReference(e.target.value)}
                       placeholder={
-                        verifyProvider === 'solana'
-                          ? 'Paste Base58 Solana Mainnet TX signature…'
-                          : verifyProvider === 'stripe'
-                            ? 'cs_live_... or cs_test_...'
-                            : verifyProvider === 'flutterwave'
-                              ? 'Flutterwave numeric transaction ID…'
-                              : 'PayPal Order ID…'
+                        verifyProvider === 'paystack'
+                          ? 'e.g. T669186304362093'
+                          : verifyProvider === 'solana'
+                            ? 'Paste Base58 Solana Mainnet TX signature…'
+                            : verifyProvider === 'stripe'
+                              ? 'cs_live_... or cs_test_...'
+                              : verifyProvider === 'flutterwave'
+                                ? 'Flutterwave numeric transaction ID…'
+                                : 'PayPal Order ID…'
                       }
                       className="w-full px-3 py-2 bg-white dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm font-mono text-[#141413] dark:text-[#F5F3EE]"
                     />
@@ -1334,6 +1480,146 @@ export function MonetizationSection({
                   </button>
                 </form>
               </div>
+            </div>
+
+            {/* Paystack API Checkout Sessions Registry */}
+            <div className="bg-white dark:bg-[#141413] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md overflow-hidden">
+              <div className="px-5 py-3.5 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div>
+                  <h3 className="font-serif text-base font-semibold text-[#141413] dark:text-[#F5F3EE]">
+                    Paystack API Checkout Transactions
+                  </h3>
+                  <p className="text-[11px] text-[#57534E] dark:text-[#A8A29E] mt-0.5">
+                    Registered Paystack authorization URLs, access codes, and live verification status.
+                  </p>
+                </div>
+                <span className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E] tabular-nums">
+                  {paystackTransactions.length} tracked
+                </span>
+              </div>
+
+              {paystackTransactions.length > 0 && (
+                <div className="divide-y divide-[#E5E2DC] dark:divide-[#2C2A26]">
+                  {paystackTransactions.map((ps) => {
+                    const isVerified = ps.status === 'verified_paid';
+                    const safeUrl =
+                      ps.authorizationUrl.startsWith('https://checkout.paystack.com/') ||
+                      ps.authorizationUrl.startsWith('https://standard.paystack.co/')
+                        ? ps.authorizationUrl
+                        : '';
+                    return (
+                      <div
+                        key={ps.reference}
+                        className="p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-semibold text-[#141413] dark:text-[#F5F3EE]">
+                              {ps.reference}
+                            </span>
+                            {ps.accessCode && (
+                              <span className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E]">
+                                Access: {ps.accessCode}
+                              </span>
+                            )}
+                            <span
+                              className={`font-mono text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-sm ${
+                                isVerified
+                                  ? 'bg-[#DCFCE7] text-[#14532D] dark:bg-[#14532D]/40 dark:text-[#4ADE80]'
+                                  : 'bg-[#FEF3C7] text-[#92400E] dark:bg-[#78350F]/40 dark:text-[#FCD34D]'
+                              }`}
+                            >
+                              {isVerified ? 'Verified Paid' : ps.status.replace('_', ' ')}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[#57534E] dark:text-[#A8A29E] truncate">
+                            {ps.gatewayResponse || ps.planName || 'Paystack Checkout Session'}
+                            {typeof ps.amountLocal === 'number' && ps.amountLocal > 0
+                              ? ` · ${ps.currency} ${ps.amountLocal.toFixed(2)} (≈ $${(ps.amountUsd ?? 0).toFixed(2)})`
+                              : ''}
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {safeUrl && !isVerified && (
+                            <a
+                              href={safeUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-3 py-1.5 text-[11px] font-semibold border border-[#D6D1C7] dark:border-[#3A3732] text-[#141413] dark:text-[#F5F3EE] hover:bg-[#F5F2EB] dark:hover:bg-[#1C1B19] rounded-sm"
+                            >
+                              Open Paystack Checkout
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            disabled={verifyingPaystackRef === ps.reference}
+                            onClick={() => void handleVerifyTrackedPaystack(ps.reference)}
+                            className="px-3 py-1.5 text-[11px] font-semibold text-white bg-[#14532D] hover:bg-[#166534] rounded-sm disabled:opacity-50"
+                          >
+                            {verifyingPaystackRef === ps.reference
+                              ? 'Checking Paystack…'
+                              : isVerified
+                                ? 'Re-Verify Status'
+                                : 'Verify & Credit'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <form
+                onSubmit={handleRegisterPaystackTransaction}
+                className="p-4 bg-[#FBF9F5] dark:bg-[#171715] border-t border-[#E5E2DC] dark:border-[#2C2A26] grid grid-cols-1 sm:grid-cols-4 gap-2.5 text-xs items-end"
+              >
+                <div>
+                  <label htmlFor="ps-reg-ref" className="block text-[11px] font-medium text-[#57534E] dark:text-[#A8A29E] mb-1">
+                    Reference
+                  </label>
+                  <input
+                    id="ps-reg-ref"
+                    type="text"
+                    value={registerPaystackRef}
+                    onChange={(e) => setRegisterPaystackRef(e.target.value)}
+                    placeholder="T669186304362093"
+                    className="w-full px-2.5 py-1.5 bg-white dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm font-mono text-[#141413] dark:text-[#F5F3EE]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="ps-reg-access" className="block text-[11px] font-medium text-[#57534E] dark:text-[#A8A29E] mb-1">
+                    Access Code
+                  </label>
+                  <input
+                    id="ps-reg-access"
+                    type="text"
+                    value={registerPaystackAccessCode}
+                    onChange={(e) => setRegisterPaystackAccessCode(e.target.value)}
+                    placeholder="y25hfabm4r4grrn"
+                    className="w-full px-2.5 py-1.5 bg-white dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm font-mono text-[#141413] dark:text-[#F5F3EE]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="ps-reg-url" className="block text-[11px] font-medium text-[#57534E] dark:text-[#A8A29E] mb-1">
+                    Authorization URL
+                  </label>
+                  <input
+                    id="ps-reg-url"
+                    type="url"
+                    value={registerPaystackUrl}
+                    onChange={(e) => setRegisterPaystackUrl(e.target.value)}
+                    placeholder="https://checkout.paystack.com/..."
+                    className="w-full px-2.5 py-1.5 bg-white dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm font-mono text-[#141413] dark:text-[#F5F3EE]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={registeringPaystack}
+                  className="px-3 py-1.5 text-xs font-semibold text-white bg-[#141413] dark:bg-[#F5F3EE] dark:text-[#141413] rounded-sm hover:opacity-90 disabled:opacity-50"
+                >
+                  {registeringPaystack ? 'Saving…' : 'Add Paystack TX'}
+                </button>
+              </form>
             </div>
 
             {/* Verified-Only Ledger */}

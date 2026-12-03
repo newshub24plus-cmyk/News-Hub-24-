@@ -74,6 +74,7 @@ function computeEstimatedWithdrawalFeeUsd(rail: OwnerWithdrawalRail, amountUsd: 
   } else if (
     rail === 'ghana_momo' ||
     rail === 'ghanapay_transfer' ||
+    rail === 'paystack_merchant' ||
     rail === 'flutterwave_payout' ||
     rail === 'mobile_money'
   ) {
@@ -85,6 +86,7 @@ function computeEstimatedWithdrawalFeeUsd(rail: OwnerWithdrawalRail, amountUsd: 
 }
 
 export type OwnerWithdrawalRail =
+  | 'paystack_merchant'
   | 'ghana_momo'
   | 'ghanapay_transfer'
   | 'flutterwave_payout'
@@ -605,6 +607,10 @@ export function OwnerWithdrawalSection({
       setNewCurrency('GHS');
       setCountry('Ghana');
       setRoutingOrCode('GCB');
+    } else if (newRail === 'paystack_merchant') {
+      setNewCurrency('GHS');
+      setCountry('Ghana');
+      setRoutingOrCode('MTN');
     } else if (newRail === 'flutterwave_payout') {
       setNewCurrency('GHS');
       setCountry('Ghana / Africa');
@@ -2165,7 +2171,9 @@ export function OwnerWithdrawalSection({
                       ? 'Mobile Money Network'
                       : newRail === 'ghanapay_transfer'
                         ? 'Ghana Bank Institution (GhIPSS)'
-                        : 'Routing / SWIFT / Network Code (Optional)'}
+                        : newRail === 'paystack_merchant'
+                          ? 'Paystack Destination (MoMo Network or Bank)'
+                          : 'Routing / SWIFT / Network Code (Optional)'}
                 </label>
                 {newRail === 'ghana_momo' ? (
                   <select
@@ -2205,6 +2213,28 @@ export function OwnerWithdrawalSection({
                         {bank.label}
                       </option>
                     ))}
+                  </select>
+                ) : newRail === 'paystack_merchant' && newCurrency === 'GHS' ? (
+                  <select
+                    id="owner-routing"
+                    value={routingOrCode || 'MTN'}
+                    onChange={(e) => setRoutingOrCode(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
+                  >
+                    <optgroup label="Ghana Mobile Money (Paystack MoMo)">
+                      {GHANA_MOMO_NETWORK_OPTIONS.map((net) => (
+                        <option key={net.code} value={net.code}>
+                          {net.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                    <optgroup label="Ghana Banks (Paystack GhIPSS)">
+                      {GHANA_BANK_OPTIONS.map((bank) => (
+                        <option key={bank.code} value={bank.code}>
+                          {bank.label}
+                        </option>
+                      ))}
+                    </optgroup>
                   </select>
                 ) : (
                   <input

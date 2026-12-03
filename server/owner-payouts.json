@@ -1,6 +1,24 @@
 {
   "methods": [
     {
+      "id": "own-method-paystack-merchant",
+      "rail": "paystack_merchant",
+      "railLabel": "Paystack Merchant App (Bank & Mobile Money · GHS · NGN · KES)",
+      "accountHolderName": "News Hub 24+ Media Owner",
+      "destinationLabel": "Paystack Merchant App",
+      "maskedAccount": "•••• 1975",
+      "routingOrCode": "MTN",
+      "currency": "GHS",
+      "country": "Ghana",
+      "isDefault": true,
+      "momoPhoneOrAccount": "0557711975",
+      "bankOrNetworkCode": "MTN",
+      "payoutType": "mobile_money",
+      "expirationPolicy": "unlimited",
+      "expiresAt": null,
+      "addedAt": "2026-12-02T04:56:00.000Z"
+    },
+    {
       "id": "own-method-mwjh6yxy-zzo",
       "rail": "ghana_momo",
       "railLabel": "Ghana Mobile Money (MTN MoMo / Telecel Cash / AT Money)",
@@ -10,7 +28,7 @@
       "routingOrCode": "MTN",
       "currency": "GHS",
       "country": "Ghana",
-      "isDefault": true,
+      "isDefault": false,
       "momoPhoneOrAccount": "0557711975",
       "bankOrNetworkCode": "MTN",
       "payoutType": "mobile_money",
