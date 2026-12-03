@@ -19,6 +19,7 @@ import {
   syncUssdReceiptToFirestore
 } from '../lib/firebase';
 import type { AfricaFxRates } from './PaymentModal';
+import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 type ContinentKey = 'Africa' | 'Europe' | 'North America' | 'Asia & Middle East';
 
@@ -316,7 +317,7 @@ export function GlobalFinancialPlatformSection({
       ]);
 
       if (kycRes.ok) {
-        const kj = (await kycRes.json()) as { profiles?: CustomerKycProfile[] };
+        const kj = await safeReadJson<{ profiles?: CustomerKycProfile[] }>(kycRes);
         if (Array.isArray(kj.profiles)) {
           setKycProfiles(kj.profiles);
           if (kj.profiles[0] && !selectedKycId) {
@@ -330,32 +331,32 @@ export function GlobalFinancialPlatformSection({
       }
 
       if (corrRes.ok) {
-        const cj = (await corrRes.json()) as {
+        const cj = await safeReadJson<{
           corridors?: CorridorConfig[];
           countries?: RemittanceCountry[];
           recentTransfers?: RemittanceTransferRecord[];
-        };
+        }>(corrRes);
         if (Array.isArray(cj.corridors)) setCorridors(cj.corridors);
         if (Array.isArray(cj.countries)) setRemitCountries(cj.countries);
         if (Array.isArray(cj.recentTransfers)) setTransfers(cj.recentTransfers);
       }
 
       if (airRes.ok) {
-        const aj = (await airRes.json()) as {
+        const aj = await safeReadJson<{
           countries?: AirtimeCountry[];
           orders?: AirtimeOrderRecord[];
-        };
+        }>(airRes);
         if (Array.isArray(aj.countries)) setAirtimeCatalog(aj.countries);
         if (Array.isArray(aj.orders)) setAirtimeOrders(aj.orders);
       }
 
       if (ussdRes.ok) {
-        const uj = (await ussdRes.json()) as { receipts?: UssdReceipt[] };
+        const uj = await safeReadJson<{ receipts?: UssdReceipt[] }>(ussdRes);
         if (Array.isArray(uj.receipts)) setUssdReceipts(uj.receipts);
       }
 
       if (ussdStatusRes.ok) {
-        const stj = (await ussdStatusRes.json()) as UssdGatewayStatus;
+        const stj = await safeReadJson<UssdGatewayStatus>(ussdStatusRes);
         setUssdGatewayStatus(stj);
       }
     } catch {
@@ -385,7 +386,7 @@ export function GlobalFinancialPlatformSection({
         paymentRail: remitPaymentRail
       })
     })
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => safeReadJsonOrNull<{ quote?: RemittanceQuote }>(res))
       .then((json: { quote?: RemittanceQuote } | null) => {
         if (json?.quote) setRemitQuote(json.quote);
       })
@@ -426,7 +427,7 @@ export function GlobalFinancialPlatformSection({
         paymentRail: airtimePaymentRail
       })
     })
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => safeReadJsonOrNull<{ quote?: AirtimeQuote }>(res))
       .then((json: { quote?: AirtimeQuote } | null) => {
         if (json?.quote) setAirtimeQuote(json.quote);
       })
@@ -476,7 +477,7 @@ export function GlobalFinancialPlatformSection({
           purpose: remitPurpose.trim()
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not dispatch cross-border remittance.');
       }
@@ -514,7 +515,7 @@ export function GlobalFinancialPlatformSection({
     }
     try {
       const res = await fetch(`/api/remittance/track/${encodeURIComponent(clean)}`);
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'MTCN record not found.');
       }
@@ -533,7 +534,7 @@ export function GlobalFinancialPlatformSection({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mtcn, pickupCode })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) throw new Error(payload.error || 'Pickup confirmation failed.');
       const updated = payload.transfer as RemittanceTransferRecord;
       setTrackedTransfer(updated);
@@ -573,7 +574,7 @@ export function GlobalFinancialPlatformSection({
           paymentRail: airtimePaymentRail
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) throw new Error(payload.error || 'Universal airtime purchase failed.');
       const order = payload.order as AirtimeOrderRecord;
       if (Array.isArray(payload.orders)) {
@@ -609,7 +610,7 @@ export function GlobalFinancialPlatformSection({
           reset: resetSession
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) throw new Error(payload.error || 'USSD session failed.');
 
       if (payload.session?.id) {
@@ -624,7 +625,7 @@ export function GlobalFinancialPlatformSection({
         onFinancialActivitySettled?.();
         const sessRes = await fetch('/api/ussd/sessions');
         if (sessRes.ok) {
-          const sj = (await sessRes.json()) as { receipts?: UssdReceipt[] };
+          const sj = await safeReadJson<{ receipts?: UssdReceipt[] }>(sessRes);
           if (Array.isArray(sj.receipts)) {
             setUssdReceipts(sj.receipts);
             const fbUser = auth.currentUser;
@@ -670,7 +671,7 @@ export function GlobalFinancialPlatformSection({
           purposeOfTransaction: kycPurpose.trim()
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) throw new Error(payload.error || 'KYC profile submission failed.');
       const created = payload.profile as CustomerKycProfile;
       if (Array.isArray(payload.profiles)) {
@@ -1186,7 +1187,7 @@ export function GlobalFinancialPlatformSection({
                 <h4 className="font-serif text-base font-bold text-[#141413] dark:text-[#F5F3EE]">
                   Track MTCN &amp; Collect Cash / Payout
                 </h4>
-                <form onSubmit={handleTrackMtcn} className="flex gap-2">
+                <form onSubmit={handleTrackMtcn} noValidate className="flex gap-2">
                   <input
                     type="text"
                     aria-label="Track Money Transfer Control Number (MTCN)"
@@ -1632,6 +1633,7 @@ export function GlobalFinancialPlatformSection({
                     if (!ussdInput.trim()) return;
                     void sendUssdCommand(ussdInput, ussdInput.trim().startsWith('*789'));
                   }}
+                  noValidate
                   className="flex gap-2 pt-2 border-t border-[#2C2A26]"
                 >
                   <input

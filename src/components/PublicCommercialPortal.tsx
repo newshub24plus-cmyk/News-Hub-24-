@@ -13,6 +13,7 @@ import {
   type NewsArticle,
   type VideoReelItem
 } from '../data/newsData';
+import { safeReadJson } from '../lib/safeJson';
 
 export interface PublicCommercialPackage {
   id: string;
@@ -180,14 +181,14 @@ export function PublicCommercialPortal({
           paymentMethod
         })
       });
-      const json = (await res.json()) as {
+      const json = await safeReadJson<{
         error?: string;
         requiresRedirect?: boolean;
         checkoutUrl?: string;
         requiresSolanaVerification?: boolean;
         solanaPay?: { recipientAddress: string; amountSol: number; amountUsd: number };
         order?: { id: string };
-      };
+      }>(res);
       if (!res.ok) {
         setOrderFeedback({ type: 'error', text: json.error || 'Unable to launch commercial checkout.' });
         return;
@@ -231,7 +232,7 @@ export function PublicCommercialPortal({
           solanaSignature: solanaSigInput.trim()
         })
       });
-      const json = (await res.json()) as { error?: string; message?: string };
+      const json = await safeReadJson<{ error?: string; message?: string }>(res);
       if (!res.ok) {
         setOrderFeedback({ type: 'error', text: json.error || 'Solana transaction could not be verified yet.' });
         return;
@@ -466,7 +467,7 @@ export function PublicCommercialPortal({
                 )}
               </div>
 
-              <form onSubmit={handleBookCommercial} className="space-y-4">
+              <form noValidate onSubmit={handleBookCommercial} className="space-y-4">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] mb-1">

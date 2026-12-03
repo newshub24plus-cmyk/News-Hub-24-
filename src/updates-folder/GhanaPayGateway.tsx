@@ -27,6 +27,7 @@ import {
   type GhanaPayRail,
   type TransactionLogRecord
 } from '../lib/firebase';
+import { safeReadJson } from '../lib/safeJson';
 import type {
   AfricaFxRates,
   MonetizationPlan,
@@ -235,7 +236,7 @@ export function GhanaPayGateway({
     try {
       const res = await fetch('/api/monetization/ghanapay/logs');
       if (res.ok) {
-        const data = (await res.json()) as { logs?: TransactionLogRecord[] };
+        const data = await safeReadJson<{ logs?: TransactionLogRecord[] }>(res);
         if (Array.isArray(data.logs)) {
           setServerLogs(data.logs);
         }
@@ -421,7 +422,7 @@ export function GhanaPayGateway({
         })
       });
 
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'GhanaPay payment processing failed.');
       }
@@ -488,7 +489,7 @@ export function GhanaPayGateway({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason: 'Reversed from GhanaPay Gateway Console' })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not reverse GhanaPay log.');
       }
@@ -583,6 +584,7 @@ export function GhanaPayGateway({
         {firebaseUser && editingWallet && (
           <form
             onSubmit={handleSaveWalletProfile}
+            noValidate
             className="p-3.5 bg-white dark:bg-[#141413] border border-[#DFDBD2] dark:border-[#2C2A26] rounded-md grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs"
           >
             <div>

@@ -6,6 +6,7 @@ import {
   saveSeoSettingsToFirestore,
   type GlobalSeoSettings
 } from '../lib/firebase';
+import { safeReadJson } from '../lib/safeJson';
 
 export const DEFAULT_GLOBAL_SEO_SETTINGS: GlobalSeoSettings = {
   title: 'News Hub 24+ – Global Breaking News & World Wire',
@@ -113,7 +114,7 @@ export function SeoSettingsModal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payloadBody)
       });
-      const json = await res.json();
+      const json = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(json.error || 'Could not update SEO settings.');
       }

@@ -1,5 +1,6 @@
 import { Check, Copy, Download, ExternalLink, Globe, RefreshCw, ShieldCheck } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
+import { safeReadJson } from '../lib/safeJson';
 
 export interface DomainConfigState {
   primaryDomain: string;
@@ -74,7 +75,7 @@ export function OfficialDomainSection({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ domain: domainInput.trim() })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not update .com domain configuration.');
       }
@@ -94,7 +95,7 @@ export function OfficialDomainSection({
     setVerifyingDns(true);
     try {
       const res = await fetch('/api/domain-config/verify-dns', { method: 'POST' });
-      const payload = (await res.json()) as DnsVerificationResult;
+      const payload = await safeReadJson<DnsVerificationResult>(res);
       setDnsResult(payload);
     } catch {
       setDnsResult(null);
@@ -196,7 +197,7 @@ export function OfficialDomainSection({
           )}
 
           {/* Custom .com Domain Updater */}
-          <form onSubmit={handleSaveDomain} className="pt-4 border-t border-[#E5E2DC] dark:border-[#2C2A26] space-y-2">
+          <form onSubmit={handleSaveDomain} noValidate className="pt-4 border-t border-[#E5E2DC] dark:border-[#2C2A26] space-y-2">
             <label htmlFor="standalone-domain-input" className="block text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]">
               Official Standalone .com Domain Name
             </label>

@@ -17,6 +17,7 @@ import {
   syncSystemAnnualUpdateToFirestore,
   type SystemAnnualUpdateFirestore
 } from '../lib/firebase';
+import { safeReadJson } from '../lib/safeJson';
 
 export type AutoUpdateChannel = 'production_stable' | 'rapid_security' | 'hydrogen_preview';
 export type AutoUpdateTriggerSource =
@@ -150,11 +151,11 @@ export function AutoUpdateSystemSection({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(patch)
       });
-      const payload = (await res.json()) as {
+      const payload = await safeReadJson<{
         autoUpdate?: AutoUpdateStatusResponse;
         message?: string;
         error?: string;
-      };
+      }>(res);
       if (!res.ok || !payload.autoUpdate) {
         throw new Error(payload.error || 'Unable to update schedule settings.');
       }
@@ -175,11 +176,11 @@ export function AutoUpdateSystemSection({
     setNotice(null);
     try {
       const res = await fetch('/api/auto-update/check', { method: 'POST' });
-      const payload = (await res.json()) as {
+      const payload = await safeReadJson<{
         autoUpdate?: AutoUpdateStatusResponse;
         message?: string;
         error?: string;
-      };
+      }>(res);
       if (!res.ok || !payload.autoUpdate) {
         throw new Error(payload.error || 'OTA update check failed.');
       }
@@ -205,12 +206,12 @@ export function AutoUpdateSystemSection({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode })
       });
-      const payload = (await res.json()) as {
+      const payload = await safeReadJson<{
         autoUpdate?: AutoUpdateStatusResponse;
         release?: SystemUpdateReleaseRecord;
         message?: string;
         error?: string;
-      };
+      }>(res);
       if (!res.ok || !payload.autoUpdate) {
         throw new Error(payload.error || 'Failed to install OTA update.');
       }
@@ -255,11 +256,11 @@ export function AutoUpdateSystemSection({
     setNotice(null);
     try {
       const res = await fetch('/api/auto-update/hydrogen-audit', { method: 'POST' });
-      const payload = (await res.json()) as {
+      const payload = await safeReadJson<{
         autoUpdate?: AutoUpdateStatusResponse;
         audit?: { ok: boolean; status: string; detail: string };
         message?: string;
-      };
+      }>(res);
       if (payload.autoUpdate) {
         onUpdated(payload.autoUpdate);
       }

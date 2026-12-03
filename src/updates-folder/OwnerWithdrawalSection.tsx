@@ -52,14 +52,42 @@ const PAN_AFRICA_MOMO_NETWORK_OPTIONS = [
 ];
 
 const GHANA_BANK_OPTIONS = [
-  { code: 'GCB', label: 'GCB Bank PLC (Ghana)' },
-  { code: 'ECO', label: 'Ecobank Ghana PLC' },
-  { code: 'FID', label: 'Fidelity Bank Ghana' },
-  { code: 'STB', label: 'Stanbic Bank Ghana' },
-  { code: 'CAL', label: 'CalBank PLC (Ghana)' },
-  { code: 'CBG', label: 'Consolidated Bank Ghana (CBG)' },
-  { code: 'ABG', label: 'Absa Bank Ghana' }
+  { code: 'GCB', label: 'GCB Bank Limited (Ghana · 040100)' },
+  { code: 'ECO', label: 'Ecobank Ghana Limited (130100)' },
+  { code: 'FID', label: 'Fidelity Bank Ghana Limited (240100)' },
+  { code: 'STB', label: 'Stanbic Bank Ghana Limited (190100)' },
+  { code: 'CAL', label: 'CAL Bank Limited (140100)' },
+  { code: 'CBG', label: 'Consolidated Bank Ghana (CBG · 340100)' },
+  { code: 'ABG', label: 'Absa Bank Ghana Limited (030100)' },
+  { code: 'SCB', label: 'Standard Chartered Bank Ghana (020100)' },
+  { code: 'ZEN', label: 'Zenith Bank Ghana Limited (120100)' },
+  { code: 'UBA', label: 'United Bank for Africa (UBA Ghana · 060100)' },
+  { code: 'ACC', label: 'Access Bank (Ghana) PLC (280100)' },
+  { code: 'ADB', label: 'ADB Bank Limited (080100)' },
+  { code: 'SGB', label: 'Société Générale Ghana Limited (090100)' },
+  { code: 'REP', label: 'Republic Bank (GH) Limited (110100)' },
+  { code: 'PRU', label: 'Prudential Bank Limited (180100)' },
+  { code: 'FAB', label: 'First Atlantic Bank Limited (170100)' },
+  { code: 'FNB', label: 'First National Bank Ghana (330100)' },
+  { code: 'GTB', label: 'Guaranty Trust Bank (GTBank Ghana · 230100)' },
+  { code: 'BOA', label: 'Bank of Africa Ghana (210100)' },
+  { code: 'FBN', label: 'FBNBank Ghana Limited (200100)' },
+  { code: 'OMN', label: 'OmniBSCI Bank Ghana (360100)' },
+  { code: 'UMB', label: 'Universal Merchant Bank Ghana (100100)' },
+  { code: 'NIB', label: 'National Investment Bank Limited (050100)' }
 ];
+
+async function safeReadJson<T = ReturnType<typeof JSON.parse>>(res: Response): Promise<T> {
+  const text = await res.text();
+  if (!text.trim()) {
+    throw new Error(`Server returned an empty response (HTTP ${res.status}).`);
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error(`Unexpected response format from server (HTTP ${res.status}).`);
+  }
+}
 
 function computeEstimatedWithdrawalFeeUsd(rail: OwnerWithdrawalRail, amountUsd: number): number {
   const withdrawCents = Math.max(0, Math.round((Number.isFinite(amountUsd) ? amountUsd : 0) * 100));
@@ -174,6 +202,17 @@ export interface SolPriceInfo {
   updatedAt: string;
 }
 
+export interface PaystackKeyDiagnosticsInfo {
+  configured: boolean;
+  keyMode: 'live' | 'test' | 'public_key_error' | 'invalid_pattern' | 'missing';
+  patternValid: boolean;
+  publicKeyConfigured?: boolean;
+  publicKeyMode?: 'live' | 'test' | 'secret_key_error' | 'invalid_pattern' | 'missing';
+  publicKeyPatternValid?: boolean;
+  modeMismatch?: boolean;
+  hint: string;
+}
+
 export interface SettlementStatusInfo {
   settlementMode: 'live_configured' | 'live_treasury_ledger';
   anyFiatGatewayLive?: boolean;
@@ -181,6 +220,7 @@ export interface SettlementStatusInfo {
   ghanaPayConfigured?: boolean;
   flutterwaveConfigured?: boolean;
   paypalConfigured?: boolean;
+  paystackDiagnostics?: PaystackKeyDiagnosticsInfo;
   configuredRails: string[];
   solanaRpcUrl: string;
   note: string;
@@ -509,13 +549,52 @@ export function OwnerWithdrawalSection({
   const [dispatchFeedback, setDispatchFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [verifyingWithdrawalId, setVerifyingWithdrawalId] = useState<string | null>(null);
   const [verifyFeedback, setVerifyFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [checkingPaystackDiag, setCheckingPaystackDiag] = useState<boolean>(false);
+  const [paystackDiagResult, setPaystackDiagResult] = useState<{
+    connected: boolean;
+    diagnostics: PaystackKeyDiagnosticsInfo;
+    balanceGhs?: number;
+    ghanaBanksCount?: number;
+    momoSupported?: boolean;
+    message: string;
+  } | null>(null);
+
+  const handleCheckPaystackDiagnostics = async () => {
+    if (checkingPaystackDiag) return;
+    setCheckingPaystackDiag(true);
+    try {
+      const res = await fetch('/api/monetization/paystack/diagnostics', { cache: 'no-store' });
+      const payload = await safeReadJson<{
+        connected: boolean;
+        diagnostics: PaystackKeyDiagnosticsInfo;
+        balanceGhs?: number;
+        ghanaBanksCount?: number;
+        momoSupported?: boolean;
+        message: string;
+      }>(res);
+      setPaystackDiagResult(payload);
+    } catch (err: unknown) {
+      setPaystackDiagResult({
+        connected: false,
+        diagnostics: settlementStatus?.paystackDiagnostics ?? {
+          configured: Boolean(settlementStatus?.ghanaPayConfigured),
+          keyMode: 'invalid_pattern',
+          patternValid: false,
+          hint: 'Unable to check Paystack diagnostics right now.'
+        },
+        message: err instanceof Error ? err.message : 'Unable to check Paystack diagnostics.'
+      });
+    } finally {
+      setCheckingPaystackDiag(false);
+    }
+  };
 
   const fetchVerifiableDatabase = useCallback(async () => {
     setLoadingVerifiableDb(true);
     try {
       const res = await fetch('/api/database/verify', { cache: 'no-store' });
       if (!res.ok) return;
-      const report = (await res.json()) as VerifiableDatabaseReport;
+      const report = await safeReadJson<VerifiableDatabaseReport>(res);
       setVerifiableDb(report);
       if (!hasInitializedMomoWalletRef.current && report.momoDefaultWallet) {
         hasInitializedMomoWalletRef.current = true;
@@ -687,7 +766,7 @@ export function OwnerWithdrawalSection({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(bodyPayload)
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not convert rewards right now.');
       }
@@ -725,7 +804,7 @@ export function OwnerWithdrawalSection({
           note: withdrawNote.trim() || undefined
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not convert all watch hours and clicks right now.');
       }
@@ -783,7 +862,7 @@ export function OwnerWithdrawalSection({
           setAsDefault
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not save withdrawal method.');
       }
@@ -795,7 +874,16 @@ export function OwnerWithdrawalSection({
       setSelectedMethodId(payload.method.id);
       setDestinationLabel('');
       setAccountNumberOrHandle('');
-      setRoutingOrCode('');
+      setRoutingOrCode(
+        newRail === 'ghanapay_transfer'
+          ? 'GCB'
+          : newRail === 'ghana_momo' ||
+              newRail === 'mobile_money' ||
+              newRail === 'paystack_merchant' ||
+              newRail === 'flutterwave_payout'
+            ? 'MTN'
+            : ''
+      );
       setShowAddForm(false);
       setMethodFeedback({ type: 'success', text: payload.message as string });
     } catch (err: unknown) {
@@ -816,7 +904,7 @@ export function OwnerWithdrawalSection({
       const res = await fetch(`/api/owner/withdrawal-methods/${encodeURIComponent(methodId)}/default`, {
         method: 'PATCH'
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Unable to set default method.');
       }
@@ -844,7 +932,7 @@ export function OwnerWithdrawalSection({
       const res = await fetch(`/api/owner/withdrawal-methods/${encodeURIComponent(methodId)}`, {
         method: 'DELETE'
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Unable to remove withdrawal method.');
       }
@@ -905,7 +993,7 @@ export function OwnerWithdrawalSection({
           idempotencyKey
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Owner withdrawal could not be processed.');
       }
@@ -977,7 +1065,7 @@ export function OwnerWithdrawalSection({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' }
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not dispatch withdrawal to external payment rail.');
       }
@@ -1006,7 +1094,7 @@ export function OwnerWithdrawalSection({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' }
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not query external gateway transfer status.');
       }
@@ -1043,7 +1131,7 @@ export function OwnerWithdrawalSection({
           reason: reversalReason.trim() || 'Wrong withdrawal transaction reversed by owner'
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not reverse withdrawal transaction.');
       }
@@ -1090,7 +1178,7 @@ export function OwnerWithdrawalSection({
     setReVerifyingDb(true);
     try {
       const res = await fetch('/api/database/verify', { method: 'POST' });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Failed to re-verify SHA-256 database.');
       }
@@ -1269,7 +1357,7 @@ export function OwnerWithdrawalSection({
           idempotencyKey
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Express MTN MoMo withdrawal could not be processed.');
       }
@@ -1520,9 +1608,20 @@ export function OwnerWithdrawalSection({
             {/* Left 5 Cols: Live Provider Connection Checklist */}
             <div className="lg:col-span-5 space-y-4">
               <div className="p-4 bg-[#FBF9F5] dark:bg-[#10100F] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-3">
-                <p className="text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]">
-                  External Disbursement Rail Readiness
-                </p>
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]">
+                    External Disbursement Rail Readiness
+                  </p>
+                  <button
+                    type="button"
+                    disabled={checkingPaystackDiag}
+                    onClick={() => void handleCheckPaystackDiagnostics()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#171715] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm hover:border-[#141413] dark:hover:border-[#F5F3EE] disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${checkingPaystackDiag ? 'animate-spin' : ''}`} />
+                    <span>{checkingPaystackDiag ? 'Checking…' : 'Verify Paystack Key & Patterns'}</span>
+                  </button>
+                </div>
                 <div className="space-y-2 text-xs">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[#44403C] dark:text-[#D6D3CD]">MTN MoMo OpenAPI</span>
@@ -1532,8 +1631,24 @@ export function OwnerWithdrawalSection({
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[#44403C] dark:text-[#D6D3CD]">Paystack / GhanaPay GhIPSS</span>
-                    <span className={`font-mono text-[11px] font-semibold ${settlementStatus?.ghanaPayConfigured ? 'text-[#14532D] dark:text-[#4ADE80]' : 'text-[#92400E] dark:text-[#FCD34D]'}`}>
-                      {settlementStatus?.ghanaPayConfigured ? 'Live Connected' : 'Keys Not Set'}
+                    <span
+                      className={`font-mono text-[11px] font-semibold ${
+                        settlementStatus?.paystackDiagnostics?.keyMode === 'live'
+                          ? 'text-[#14532D] dark:text-[#4ADE80]'
+                          : 'text-[#92400E] dark:text-[#FCD34D]'
+                      }`}
+                    >
+                      {settlementStatus?.paystackDiagnostics?.keyMode === 'live'
+                        ? 'Live Connected (sk_live_)'
+                        : settlementStatus?.paystackDiagnostics?.keyMode === 'test'
+                          ? 'Test Mode Only (sk_test_)'
+                          : settlementStatus?.paystackDiagnostics?.keyMode === 'public_key_error'
+                            ? 'Wrong Key Type (pk_)'
+                            : settlementStatus?.paystackDiagnostics?.keyMode === 'invalid_pattern'
+                              ? 'Invalid Key Pattern'
+                              : settlementStatus?.ghanaPayConfigured
+                                ? 'Live Connected'
+                                : 'Keys Not Set'}
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
@@ -1549,6 +1664,24 @@ export function OwnerWithdrawalSection({
                     </span>
                   </div>
                 </div>
+                {paystackDiagResult && (
+                  <p
+                    role="status"
+                    className={`text-[11px] font-mono px-2.5 py-2 rounded-sm border ${
+                      paystackDiagResult.connected && paystackDiagResult.diagnostics.keyMode === 'live' && !paystackDiagResult.diagnostics.modeMismatch
+                        ? 'text-[#14532D] dark:text-[#86EFAC] bg-[#F0FDF4] dark:bg-[#0E2416] border-[#BBF7D0] dark:border-[#166534]'
+                        : 'text-[#92400E] dark:text-[#FCD34D] bg-[#FFFBEB] dark:bg-[#271F0E] border-[#FDE68A] dark:border-[#78350F]'
+                    }`}
+                  >
+                    {paystackDiagResult.message}
+                    {paystackDiagResult.diagnostics.modeMismatch || !paystackDiagResult.diagnostics.publicKeyPatternValid
+                      ? ` · ${paystackDiagResult.diagnostics.hint}`
+                      : ''}
+                    {paystackDiagResult.connected && typeof paystackDiagResult.ghanaBanksCount === 'number'
+                      ? ` · Active Paystack Ghana MoMo/GhIPSS rails: ${paystackDiagResult.ghanaBanksCount}`
+                      : ''}
+                  </p>
+                )}
               </div>
 
               <div className="p-4 bg-[#F5F2EB] dark:bg-[#1C1B19] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-2 text-xs text-[#44403C] dark:text-[#D6D3CD] leading-relaxed">
@@ -1557,7 +1690,9 @@ export function OwnerWithdrawalSection({
                 </p>
                 <p>
                   {settlementStatus?.anyFiatGatewayLive
-                    ? 'Live disbursement credentials are active. Submitting a withdrawal now sends an external transfer request directly to your chosen provider.'
+                    ? settlementStatus?.paystackDiagnostics?.keyMode === 'test'
+                      ? 'Your PAYSTACK_SECRET_KEY is a Test Key (sk_test_...). Test keys never move real cedis or match live Paystack references — replace PAYSTACK_SECRET_KEY with your sk_live_... key in AI Studio Settings → Secrets.'
+                      : 'Live disbursement credentials are active. Submitting a withdrawal now sends an external transfer request directly to your chosen provider.'
                     : 'No external payment provider API keys are configured in AI Studio Settings → Secrets yet. Withdrawals submitted now queue safely as "Processing" so you can transmit them live with one click ("Dispatch Live") as soon as you add MTN MoMo, Paystack, or Flutterwave secrets.'}
                 </p>
               </div>

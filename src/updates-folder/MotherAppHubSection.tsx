@@ -25,6 +25,7 @@ import {
   syncMotherAppRevenueEventToFirestore
 } from '../lib/firebase';
 import type { OwnerWithdrawalMethod } from './OwnerWithdrawalSection';
+import { safeReadJson } from '../lib/safeJson';
 
 export type MotherAppStreamType =
   | 'sponsored_story_slot'
@@ -300,7 +301,7 @@ export function MotherAppHubSection({
     try {
       const res = await fetch('/api/mother-app/summary');
       if (!res.ok) throw new Error('Unable to load Master Treasury & Base44 Mother App summary.');
-      const data = (await res.json()) as MotherAppSummaryResponse;
+      const data = await safeReadJson<MotherAppSummaryResponse>(res);
       setSummary(data);
       setUrlInput(data.connection.motherAppUrl);
     } catch (err: unknown) {
@@ -430,7 +431,7 @@ export function MotherAppHubSection({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ motherAppUrl: urlInput.trim() })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not verify Base44 Mother App link.');
       }
@@ -508,7 +509,7 @@ export function MotherAppHubSection({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payloadBody)
       });
-      const data = await res.json();
+      const data = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(data.error || 'Could not transfer funds from Mother App.');
       }
@@ -555,7 +556,7 @@ export function MotherAppHubSection({
           methodId: selectedMethodId || undefined
         })
       });
-      const data = await res.json();
+      const data = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(data.error || 'Unable to consolidate connected accounts into Master Treasury.');
       }
@@ -592,7 +593,7 @@ export function MotherAppHubSection({
           amountUsd: summary?.availableOwnerBalanceUsd
         })
       });
-      const data = await res.json();
+      const data = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(data.error || 'Unable to withdraw Master Treasury balance.');
       }
@@ -1187,7 +1188,7 @@ export function MotherAppHubSection({
 
           {/* Right Column: URL Handshake Form, Master Treasury Endpoints & Webhook Snippet */}
           <div className="lg:col-span-5 p-6 sm:p-8 bg-[#FBF9F5] dark:bg-[#191816] border border-[#DFDBD2] dark:border-[#2E2C28] rounded-lg space-y-5">
-            <form onSubmit={handleVerifyHandshake} className="space-y-2.5 pb-5 border-b border-[#E5E2DC] dark:border-[#2C2A26]">
+            <form onSubmit={handleVerifyHandshake} noValidate className="space-y-2.5 pb-5 border-b border-[#E5E2DC] dark:border-[#2C2A26]">
               <label
                 htmlFor="mother-app-url-input"
                 className="flex items-center gap-1.5 text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]"

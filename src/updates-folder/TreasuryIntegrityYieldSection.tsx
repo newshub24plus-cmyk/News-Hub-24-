@@ -11,6 +11,7 @@ import {
   TrendingUp
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
+import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 interface TreasuryAccountItem {
   id: string;
@@ -190,15 +191,17 @@ export function TreasuryIntegrityYieldSection({
     try {
       const res = await fetch('/api/treasury/overview');
       if (res.ok) {
-        const data = (await res.json()) as TreasuryOverviewResponse;
-        setOverview(data);
-        setOpPct(data.policy.operatingBufferPct);
-        setTbillPct(data.policy.usdYieldPoolPct);
-        setSolPct(data.policy.solanaVaultPct);
-        setGhsPct(data.policy.ghsLiquidityPct);
-        setReservePct(data.policy.reserveRatioTargetPct);
-        setAutoSweepEnabled(data.policy.autoSweepEnabled);
-        setAutoSweepThreshold(data.policy.autoSweepThresholdUsd);
+        const data = await safeReadJsonOrNull<TreasuryOverviewResponse>(res);
+        if (data) {
+          setOverview(data);
+          setOpPct(data.policy.operatingBufferPct);
+          setTbillPct(data.policy.usdYieldPoolPct);
+          setSolPct(data.policy.solanaVaultPct);
+          setGhsPct(data.policy.ghsLiquidityPct);
+          setReservePct(data.policy.reserveRatioTargetPct);
+          setAutoSweepEnabled(data.policy.autoSweepEnabled);
+          setAutoSweepThreshold(data.policy.autoSweepThresholdUsd);
+        }
       }
     } catch {
       // Keep last known treasury snapshot cleanly
@@ -221,8 +224,8 @@ export function TreasuryIntegrityYieldSection({
           })
         });
         if (res.ok) {
-          const json = (await res.json()) as { optimization: RouteOptimizationPayload };
-          setRouteResult(json.optimization);
+          const json = await safeReadJsonOrNull<{ optimization: RouteOptimizationPayload }>(res);
+          if (json?.optimization) setRouteResult(json.optimization);
         }
       } catch {
         // Non-fatal optimizer retry error
@@ -248,7 +251,7 @@ export function TreasuryIntegrityYieldSection({
     setAuditBusy(true);
     try {
       const res = await fetch('/api/treasury/reconcile', { method: 'POST' });
-      const data = await res.json();
+      const data = await safeReadJson<{ error?: string; overview?: TreasuryOverviewResponse; message?: string }>(res);
       if (!res.ok) throw new Error(data.error || 'Audit failed.');
       if (data.overview) setOverview(data.overview as TreasuryOverviewResponse);
       setFeedback({ type: 'success', text: data.message as string });
@@ -287,7 +290,7 @@ export function TreasuryIntegrityYieldSection({
           autoSweepThresholdUsd: autoSweepThreshold
         })
       });
-      const data = await res.json();
+      const data = await safeReadJson<{ error?: string; overview?: TreasuryOverviewResponse; message?: string }>(res);
       if (!res.ok) throw new Error(data.error || 'Could not rebalance treasury capital.');
       if (data.overview) setOverview(data.overview as TreasuryOverviewResponse);
       setFeedback({ type: 'success', text: data.message as string });
@@ -307,7 +310,7 @@ export function TreasuryIntegrityYieldSection({
     setHarvestBusy(true);
     try {
       const res = await fetch('/api/treasury/harvest-yield', { method: 'POST' });
-      const data = await res.json();
+      const data = await safeReadJson<{ error?: string; overview?: TreasuryOverviewResponse; message?: string }>(res);
       if (!res.ok) throw new Error(data.error || 'Could not harvest yield.');
       if (data.overview) setOverview(data.overview as TreasuryOverviewResponse);
       setFeedback({ type: 'success', text: data.message as string });

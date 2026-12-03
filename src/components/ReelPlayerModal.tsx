@@ -17,6 +17,7 @@ import {
   type NewsArticle,
   type VideoReelItem
 } from '../data/newsData';
+import { safeReadJsonOrNull } from '../lib/safeJson';
 
 export interface ActiveCommercialSlot {
   id?: string;
@@ -144,11 +145,11 @@ export function ReelPlayerModal({
             watchSecondsDelta
           })
         });
-        if (!res.ok) return;
-        const json = (await res.json()) as {
+        const json = await safeReadJsonOrNull<{
           releasedCreatorUsd?: number;
           isEscrowFunded?: boolean;
-        };
+        }>(res);
+        if (!json) return;
         const released = Number(json.releasedCreatorUsd || 0);
         if (released > 0) {
           setMeteredEarnedUsd((prev) => Number((prev + released).toFixed(2)));

@@ -20,6 +20,7 @@ import {
   syncMomoWithdrawalOrderToFirestore,
   syncVerifiableRecordToFirestore
 } from '../lib/firebase';
+import { safeReadJson } from '../lib/safeJson';
 import type { CommunityFollowerRecord, CommunitySnapshotResponse } from './CommunityEngagementSection';
 import type { MonetizationSummary } from './PaymentModal';
 import type {
@@ -463,7 +464,7 @@ export function CreatorProfileDashboardSection({
           note: transferNoteInput.trim() || undefined
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not transfer connected funds into Creator Wallet.');
       }
@@ -512,7 +513,7 @@ export function CreatorProfileDashboardSection({
           idempotencyKey: generateIdempotencyKey()
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(
           payload.error || `Unable to withdraw ${src.accountName}. Creator Wallet was not debited.`
@@ -621,7 +622,7 @@ export function CreatorProfileDashboardSection({
           requireLiveGateway
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(
           payload.error || 'External withdrawal could not be processed. Creator Wallet was not debited.'
@@ -700,7 +701,7 @@ export function CreatorProfileDashboardSection({
           headers: { 'Content-Type': 'application/json' }
         }
       );
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not dispatch queued payout live.');
       }
@@ -735,7 +736,7 @@ export function CreatorProfileDashboardSection({
           })
         }
       );
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not reverse withdrawal back to Creator Wallet.');
       }
@@ -1212,7 +1213,7 @@ export function CreatorProfileDashboardSection({
               </div>
             )}
 
-            <form onSubmit={handleWithdrawExternal} className="p-4 sm:p-5 space-y-3.5">
+            <form onSubmit={handleWithdrawExternal} noValidate className="p-4 sm:p-5 space-y-3.5">
               <label className="block space-y-1">
                 <span className="text-xs font-medium text-[#141413] dark:text-[#F5F3EE]">
                   Preferred External Account

@@ -7,6 +7,7 @@ import {
   type VideoReelItem
 } from '../data/newsData';
 import type { RevenueEngineResponse } from './VideoReelsHubSection';
+import { safeReadJson } from '../lib/safeJson';
 
 interface UploadVideoModalProps {
   isOpen: boolean;
@@ -146,7 +147,7 @@ export function UploadVideoModal({ isOpen, onClose, onUploaded }: UploadVideoMod
         })
       });
 
-      const initPayload = await initRes.json();
+      const initPayload = await safeReadJson<any>(initRes);
       if (!initRes.ok) {
         throw new Error(initPayload.error || 'Failed to initialize video upload session.');
       }
@@ -171,7 +172,7 @@ export function UploadVideoModal({ isOpen, onClose, onUploaded }: UploadVideoMod
           }
         );
 
-        const chunkPayload = await chunkRes.json();
+        const chunkPayload = await safeReadJson<any>(chunkRes);
         if (!chunkRes.ok) {
           throw new Error(chunkPayload.error || 'Chunk transfer interrupted.');
         }
@@ -193,7 +194,7 @@ export function UploadVideoModal({ isOpen, onClose, onUploaded }: UploadVideoMod
         }
       );
 
-      const completePayload = await completeRes.json();
+      const completePayload = await safeReadJson<any>(completeRes);
       if (!completeRes.ok) {
         throw new Error(completePayload.error || 'Failed to finalize uploaded video.');
       }

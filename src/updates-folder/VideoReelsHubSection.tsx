@@ -27,6 +27,7 @@ import {
   type VideoReelItem
 } from '../data/newsData';
 import type { PayoutConfig } from './MonetizationSection';
+import { safeReadJson } from '../lib/safeJson';
 
 export type RevenueChannel = 'website' | 'android_apk' | 'base44_app';
 
@@ -501,7 +502,7 @@ export function VideoReelsHubSection({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ idempotencyKey })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson<any>(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Unable to process creator withdrawal.');
       }

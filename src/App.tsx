@@ -91,6 +91,7 @@ import {
   syncPostReactionToFirestore,
   type GlobalSeoSettings
 } from './lib/firebase';
+import { safeReadJson, safeReadJsonOrNull } from './lib/safeJson';
 import {
   APK_RELEASE_HISTORY,
   ARTICLE_CATALOGS,
@@ -327,7 +328,7 @@ export default function App() {
   const refreshAnalytics = () => {
     setTrendsRefreshKey((k) => k + 1);
     fetch('/api/analytics')
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Failed to load analytics'))))
+      .then((res) => (res.ok ? safeReadJson<AnalyticsResponse>(res) : Promise.reject(new Error('Failed to load analytics'))))
       .then((data: AnalyticsResponse) => {
         setAnalytics(data);
         setAnalyticsLoading(false);
@@ -339,7 +340,7 @@ export default function App() {
 
   const refreshOwnerPayouts = useCallback(() => {
     fetch('/api/owner/payouts')
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? safeReadJsonOrNull<OwnerPayoutsResponse>(res) : null))
       .then((data: OwnerPayoutsResponse | null) => {
         if (data) setOwnerPayouts(data);
       })
@@ -350,7 +351,7 @@ export default function App() {
 
   const refreshRewardsSummary = useCallback(() => {
     fetch('/api/rewards/summary')
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? safeReadJsonOrNull<RewardsSummaryResponse>(res) : null))
       .then((data: RewardsSummaryResponse | null) => {
         if (data) setRewardsData(data);
       })
@@ -361,7 +362,7 @@ export default function App() {
 
   const refreshNotifications = useCallback(() => {
     fetch('/api/notifications')
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? safeReadJsonOrNull<NotificationsStateResponse>(res) : null))
       .then((data: NotificationsStateResponse | null) => {
         if (data) setNotificationsState(data);
       })
@@ -374,8 +375,8 @@ export default function App() {
     try {
       const res = await fetch('/api/search-visibility-audit');
       if (!res.ok) return;
-      const data = (await res.json()) as SearchVisibilityAuditResponse;
-      setSearchVisibilityAudit(data);
+      const data = await safeReadJsonOrNull<SearchVisibilityAuditResponse>(res);
+      if (data) setSearchVisibilityAudit(data);
     } catch {
       // Ignore non-fatal fetch error
     }
@@ -385,8 +386,8 @@ export default function App() {
     try {
       const res = await fetch('/api/community/state');
       if (!res.ok) return;
-      const data = (await res.json()) as CommunitySnapshotResponse;
-      setCommunityState(data);
+      const data = await safeReadJsonOrNull<CommunitySnapshotResponse>(res);
+      if (data) setCommunityState(data);
     } catch {
       // Ignore non-fatal fetch error
     }
@@ -396,8 +397,8 @@ export default function App() {
     try {
       const res = await fetch('/api/continental-network/status');
       if (!res.ok) return;
-      const data = (await res.json()) as ContinentalNetworkStatusResponse;
-      setContinentalNetwork(data);
+      const data = await safeReadJsonOrNull<ContinentalNetworkStatusResponse>(res);
+      if (data) setContinentalNetwork(data);
     } catch {
       // Ignore non-fatal fetch error
     }
@@ -407,8 +408,8 @@ export default function App() {
     try {
       const res = await fetch('/api/deploy/status');
       if (!res.ok) return;
-      const data = (await res.json()) as DeployStatusResponse;
-      setDeployStatus(data);
+      const data = await safeReadJsonOrNull<DeployStatusResponse>(res);
+      if (data) setDeployStatus(data);
     } catch {
       // Ignore non-fatal fetch error
     }
@@ -416,7 +417,7 @@ export default function App() {
 
   const refreshEmailAlertsOverview = useCallback(() => {
     fetch('/api/alerts/status')
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? safeReadJsonOrNull<EmailAlertsOverview>(res) : null))
       .then((data: EmailAlertsOverview | null) => {
         if (data) setEmailAlertsOverview(data);
       })
@@ -427,7 +428,7 @@ export default function App() {
 
   const refreshCreatorProfile = useCallback(() => {
     fetch('/api/creator/profile-dashboard')
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? safeReadJsonOrNull<CreatorProfileDashboardResponse>(res) : null))
       .then((data: CreatorProfileDashboardResponse | null) => {
         if (data) setCreatorProfile(data);
         setCreatorProfileLoading(false);
@@ -441,8 +442,8 @@ export default function App() {
     try {
       const res = await fetch('/api/commercials/public');
       if (!res.ok) return;
-      const data = (await res.json()) as PublicCommercialData;
-      setCommercialData(data);
+      const data = await safeReadJsonOrNull<PublicCommercialData>(res);
+      if (data) setCommercialData(data);
     } catch {
       // Ignore non-fatal fetch error
     }
@@ -480,7 +481,7 @@ export default function App() {
 
   useEffect(() => {
     fetch('/api/notifications')
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? safeReadJsonOrNull<NotificationsStateResponse>(res) : null))
       .then((data: NotificationsStateResponse | null) => {
         if (data) setNotificationsState(data);
       })
@@ -589,23 +590,27 @@ export default function App() {
       body: JSON.stringify({ read })
     });
     if (res.ok) {
-      const payload = (await res.json()) as NotificationsStateResponse & {
-        notification?: CreatorNotificationItem;
-      };
-      setNotificationsState(payload);
-      if (payload.notification && auth.currentUser?.emailVerified) {
-        void syncCreatorNotificationToFirestore(auth.currentUser, {
-          id: payload.notification.id,
-          type: payload.notification.type,
-          title: payload.notification.title,
-          message: payload.notification.message,
-          metricDate: payload.notification.metricDate,
-          actualAmountUsd: payload.notification.actualAmountUsd,
-          thresholdUsd: payload.notification.thresholdUsd,
-          verifiedRealFunds: payload.notification.verifiedRealFunds,
-          referenceId: payload.notification.referenceId,
-          read: payload.notification.read
-        }).catch(() => {});
+      const payload = await safeReadJsonOrNull<
+        NotificationsStateResponse & {
+          notification?: CreatorNotificationItem;
+        }
+      >(res);
+      if (payload) {
+        setNotificationsState(payload);
+        if (payload.notification && auth.currentUser?.emailVerified) {
+          void syncCreatorNotificationToFirestore(auth.currentUser, {
+            id: payload.notification.id,
+            type: payload.notification.type,
+            title: payload.notification.title,
+            message: payload.notification.message,
+            metricDate: payload.notification.metricDate,
+            actualAmountUsd: payload.notification.actualAmountUsd,
+            thresholdUsd: payload.notification.thresholdUsd,
+            verifiedRealFunds: payload.notification.verifiedRealFunds,
+            referenceId: payload.notification.referenceId,
+            read: payload.notification.read
+          }).catch(() => {});
+        }
       }
     }
   }, []);
@@ -613,16 +618,16 @@ export default function App() {
   const handleMarkAllNotificationsRead = useCallback(async () => {
     const res = await fetch('/api/notifications/mark-all-read', { method: 'POST' });
     if (res.ok) {
-      const payload = (await res.json()) as NotificationsStateResponse;
-      setNotificationsState(payload);
+      const payload = await safeReadJsonOrNull<NotificationsStateResponse>(res);
+      if (payload) setNotificationsState(payload);
     }
   }, []);
 
   const handleClearReadNotifications = useCallback(async () => {
     const res = await fetch('/api/notifications/clear', { method: 'DELETE' });
     if (res.ok) {
-      const payload = (await res.json()) as NotificationsStateResponse;
-      setNotificationsState(payload);
+      const payload = await safeReadJsonOrNull<NotificationsStateResponse>(res);
+      if (payload) setNotificationsState(payload);
     }
   }, []);
 
@@ -638,7 +643,9 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(next)
       });
-      const payload = (await res.json()) as NotificationsStateResponse & { message?: string; error?: string };
+      const payload = await safeReadJson<
+        NotificationsStateResponse & { message?: string; error?: string }
+      >(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Failed to save notification settings.');
       }
@@ -816,7 +823,7 @@ export default function App() {
                   : `${mappedAttribution} Referral${storySlug ? `: ${storySlug}` : ''}`
             })
           })
-            .then((res) => (res.ok ? res.json() : null))
+            .then((res) => (res.ok ? safeReadJsonOrNull(res) : null))
             .then(
               (
                 payload: {
@@ -887,7 +894,7 @@ export default function App() {
     );
 
     fetch('/api/articles')
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Failed to load articles'))))
+      .then((res) => (res.ok ? safeReadJson<{ articles?: NewsArticle[] }>(res) : Promise.reject(new Error('Failed to load articles'))))
       .then((data: { articles?: NewsArticle[] }) => {
         if (Array.isArray(data.articles) && data.articles.length > 0) {
           setArticles(data.articles);
@@ -904,7 +911,7 @@ export default function App() {
       });
 
     fetch('/api/apk-info')
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Failed to load APK info'))))
+      .then((res) => (res.ok ? safeReadJson<ApkInfoResponse>(res) : Promise.reject(new Error('Failed to load APK info'))))
       .then((data: ApkInfoResponse) => {
         setApkInfo(data);
         setApkInfoLoading(false);
@@ -914,7 +921,7 @@ export default function App() {
       });
 
     fetch('/api/search-index-status')
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Failed to load index status'))))
+      .then((res) => (res.ok ? safeReadJson<SearchIndexStatusResponse>(res) : Promise.reject(new Error('Failed to load index status'))))
       .then((data: SearchIndexStatusResponse) => {
         setSearchStatus(data);
       })
@@ -923,7 +930,7 @@ export default function App() {
       });
 
     fetch('/api/base44-link')
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Failed to load Base44 link'))))
+      .then((res) => (res.ok ? safeReadJson<Base44LinkResponse>(res) : Promise.reject(new Error('Failed to load Base44 link'))))
       .then((data: Base44LinkResponse) => {
         setBase44Link(data);
       })
@@ -934,7 +941,7 @@ export default function App() {
     refreshAnalytics();
 
     fetch('/api/monetization')
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Failed to load monetization state'))))
+      .then((res) => (res.ok ? safeReadJson<MonetizationStateResponse>(res) : Promise.reject(new Error('Failed to load monetization state'))))
       .then((data: MonetizationStateResponse) => {
         setMonetization(data);
       })
@@ -943,7 +950,7 @@ export default function App() {
       });
 
     fetch('/api/revenue-engine')
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Failed to load revenue engine'))))
+      .then((res) => (res.ok ? safeReadJson<RevenueEngineResponse>(res) : Promise.reject(new Error('Failed to load revenue engine'))))
       .then((data: RevenueEngineResponse) => {
         setRevenueEngine(data);
       })
@@ -952,7 +959,7 @@ export default function App() {
       });
 
     fetch('/api/platform-thresholds')
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Failed to load platform thresholds'))))
+      .then((res) => (res.ok ? safeReadJson<PlatformThresholdsResponse>(res) : Promise.reject(new Error('Failed to load platform thresholds'))))
       .then((data: PlatformThresholdsResponse) => {
         setPlatformThresholds(data);
       })
@@ -961,7 +968,7 @@ export default function App() {
       });
 
     fetch('/api/domain-config')
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Failed to load domain config'))))
+      .then((res) => (res.ok ? safeReadJson<DomainConfigResponse>(res) : Promise.reject(new Error('Failed to load domain config'))))
       .then((data: DomainConfigResponse) => {
         setDomainConfig(data);
       })
@@ -980,7 +987,7 @@ export default function App() {
     void refreshDeployStatus();
 
     fetch('/api/auto-update/status')
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? safeReadJsonOrNull<AutoUpdateStatusResponse>(res) : null))
       .then((data: AutoUpdateStatusResponse | null) => {
         if (data?.currentRelease) setAutoUpdateStatus(data);
       })
@@ -990,7 +997,7 @@ export default function App() {
 
     // Load Dynamic Global SEO Settings (Server + Firestore override if present)
     fetch('/api/seo-settings')
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? safeReadJsonOrNull<{ settings?: GlobalSeoSettings }>(res) : null))
       .then((data: { settings?: GlobalSeoSettings } | null) => {
         if (data?.settings) {
           setSeoSettings(data.settings);
@@ -1012,7 +1019,7 @@ export default function App() {
 
     // Load Front-Page Updates Database summary (Express + Firestore)
     fetch('/api/frontpage-updates')
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? safeReadJsonOrNull<{ count?: number }>(res) : null))
       .then((data: { count?: number } | null) => {
         if (typeof data?.count === 'number') {
           setFrontPageDbInfo((prev) => ({ ...prev, count: data.count! }));
@@ -1053,7 +1060,7 @@ export default function App() {
         })
       })
         .then(async (res) => {
-          const payload = (await res.json()) as { message?: string; error?: string };
+          const payload = await safeReadJson<{ message?: string; error?: string }>(res);
           if (!res.ok) {
             throw new Error(payload.error || 'Commercial payment verification failed.');
           }
@@ -1081,7 +1088,11 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId: stripeSessionId })
       })
-        .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Stripe verification failed'))))
+        .then((res) =>
+          res.ok
+            ? safeReadJson<{ summary: MonetizationSummary; recentTransactions: MonetizationTransaction[]; message: string }>(res)
+            : Promise.reject(new Error('Stripe verification failed'))
+        )
         .then((payload: { summary: MonetizationSummary; recentTransactions: MonetizationTransaction[]; message: string }) => {
           setMonetization((prev) =>
             prev
@@ -1109,7 +1120,11 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ transactionId: flwTxId })
       })
-        .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Flutterwave verification failed'))))
+        .then((res) =>
+          res.ok
+            ? safeReadJson<{ summary: MonetizationSummary; recentTransactions: MonetizationTransaction[]; message: string }>(res)
+            : Promise.reject(new Error('Flutterwave verification failed'))
+        )
         .then((payload: { summary: MonetizationSummary; recentTransactions: MonetizationTransaction[]; message: string }) => {
           setMonetization((prev) =>
             prev
@@ -1138,7 +1153,16 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reference: psRef })
       })
-        .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Paystack verification failed'))))
+        .then((res) =>
+          res.ok
+            ? safeReadJson<{
+                paid?: boolean;
+                summary?: MonetizationSummary;
+                recentTransactions?: MonetizationTransaction[];
+                message?: string;
+              }>(res)
+            : Promise.reject(new Error('Paystack verification failed'))
+        )
         .then(
           (payload: {
             paid?: boolean;
@@ -1176,7 +1200,7 @@ export default function App() {
     const unsubscribeToken = urlParams.get('unsubscribe');
     if (unsubscribeToken && unsubscribeToken !== 'manage') {
       fetch(`/api/alerts/unsubscribe?token=${encodeURIComponent(unsubscribeToken)}`)
-        .then((res) => res.json())
+        .then((res) => safeReadJson<{ message?: string; error?: string }>(res))
         .then((payload: { message?: string; error?: string }) => {
           setUnsubscribeBanner(payload.message || payload.error || 'Updated email alert preferences.');
           refreshEmailAlertsOverview();
@@ -1208,7 +1232,7 @@ export default function App() {
     const slug = selectedContinent.toLowerCase();
     let cancelled = false;
     fetch(`/api/continental-network/feed/${encodeURIComponent(slug)}?track=1`)
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? safeReadJsonOrNull<{ stories?: ContinentalRankedStory[] }>(res) : null))
       .then((data: { stories?: ContinentalRankedStory[] } | null) => {
         if (!cancelled && Array.isArray(data?.stories)) {
           setContinentRankedStories(data.stories);
@@ -1296,12 +1320,13 @@ export default function App() {
           })
         });
         if (!res.ok) return null;
-        const payload = (await res.json()) as {
+        const payload = await safeReadJsonOrNull<{
           event: RevenueEventItem;
           monetizationSummary: MonetizationSummary;
           revenueEngine: RevenueEngineResponse;
           platformThresholds?: PlatformThresholdsResponse;
-        };
+        }>(res);
+        if (!payload) return null;
         setRevenueEngine(payload.revenueEngine);
         setMonetization((prev) => (prev ? { ...prev, summary: payload.monetizationSummary } : prev));
         if (payload.platformThresholds) {
@@ -1337,12 +1362,13 @@ export default function App() {
           })
         });
         if (!res.ok) return null;
-        const payload = (await res.json()) as {
+        const payload = await safeReadJsonOrNull<{
           event: RevenueEventItem;
           monetizationSummary: MonetizationSummary;
           revenueEngine: RevenueEngineResponse;
           platformThresholds?: PlatformThresholdsResponse;
-        };
+        }>(res);
+        if (!payload) return null;
         setRevenueEngine(payload.revenueEngine);
         setMonetization((prev) => (prev ? { ...prev, summary: payload.monetizationSummary } : prev));
         if (payload.platformThresholds) {
@@ -1367,7 +1393,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ type: 'article_read', articleId, seconds })
       })
-        .then((res) => (res.ok ? res.json() : null))
+        .then((res) => (res.ok ? safeReadJsonOrNull<{ rewards?: RewardsSummaryResponse }>(res) : null))
         .then((payload: { rewards?: RewardsSummaryResponse } | null) => {
           if (payload?.rewards) {
             setRewardsData(payload.rewards);
@@ -1395,7 +1421,7 @@ export default function App() {
     document.title = `${article.title} – News Hub 24+.com`;
 
     fetch(`/api/articles/${encodeURIComponent(article.id)}/view`, { method: 'POST' })
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? safeReadJsonOrNull<{ id?: string; views?: number }>(res) : null))
       .then((data: { id?: string; views?: number } | null) => {
         if (data && typeof data.views === 'number') {
           setArticles((prev) =>
@@ -1422,7 +1448,11 @@ export default function App() {
           channel: 'Front-Page Story Feed'
         })
       })
-        .then((res) => (res.ok ? res.json() : null))
+        .then((res) =>
+          res.ok
+            ? safeReadJsonOrNull<{ network?: ContinentalNetworkStatusResponse; stories?: ContinentalRankedStory[] }>(res)
+            : null
+        )
         .then((payload: { network?: ContinentalNetworkStatusResponse; stories?: ContinentalRankedStory[] } | null) => {
           if (payload?.network) setContinentalNetwork(payload.network);
           if (Array.isArray(payload?.stories)) setContinentRankedStories(payload.stories);
@@ -1433,7 +1463,7 @@ export default function App() {
     const activeBoost = activeBoostByArticleId.get(article.id);
     if (activeBoost) {
       fetch(`/api/trending-boosts/${encodeURIComponent(activeBoost.id)}/click`, { method: 'POST' })
-        .then((res) => (res.ok ? res.json() : null))
+        .then((res) => (res.ok ? safeReadJsonOrNull<{ trendingBoosts?: TrendingAdBoost[] }>(res) : null))
         .then((data: { trendingBoosts?: TrendingAdBoost[] } | null) => {
           if (data?.trendingBoosts) {
             setMonetization((prev) => (prev ? { ...prev, trendingBoosts: data.trendingBoosts } : prev));
@@ -1530,15 +1560,18 @@ export default function App() {
         })
       });
       if (!res.ok) return;
-      const payload = (await res.json()) as CommunitySnapshotResponse & {
-        reaction?: {
-          id: string;
-          articleId: string;
-          reactionType: PostReactionKind;
-          sourcePlatform: string;
-          reactorLabel: string;
-        };
-      };
+      const payload = await safeReadJsonOrNull<
+        CommunitySnapshotResponse & {
+          reaction?: {
+            id: string;
+            articleId: string;
+            reactionType: PostReactionKind;
+            sourcePlatform: string;
+            reactorLabel: string;
+          };
+        }
+      >(res);
+      if (!payload) return;
       setCommunityState(payload);
       refreshCreatorProfile();
       if (currentUser?.emailVerified && payload.reaction) {
@@ -1560,19 +1593,22 @@ export default function App() {
         })
       });
       if (!res.ok) return;
-      const payload = (await res.json()) as CommunitySnapshotResponse & {
-        message?: string;
-        syndication?: {
-          id: string;
-          articleId: string;
-          articleTitle: string;
-          category: string;
-          platforms: string[];
-          canonicalUrl: string;
-          summaryNote: string;
-          status: 'published' | 'partial';
-        };
-      };
+      const payload = await safeReadJsonOrNull<
+        CommunitySnapshotResponse & {
+          message?: string;
+          syndication?: {
+            id: string;
+            articleId: string;
+            articleTitle: string;
+            category: string;
+            platforms: string[];
+            canonicalUrl: string;
+            summaryNote: string;
+            status: 'published' | 'partial';
+          };
+        }
+      >(res);
+      if (!payload) return;
       setCommunityState(payload);
       if (currentUser && isAgencyAdminUser(currentUser) && payload.syndication) {
         void syncCrossPlatformSyndicationToFirestore(currentUser, payload.syndication).catch(() => {});
@@ -1701,7 +1737,8 @@ export default function App() {
         method: 'DELETE'
       });
       if (!res.ok) return;
-      const payload = (await res.json()) as { revenueEngine: RevenueEngineResponse };
+      const payload = await safeReadJsonOrNull<{ revenueEngine: RevenueEngineResponse }>(res);
+      if (!payload) return;
       setRevenueEngine(payload.revenueEngine);
       setFeaturedReelId((prev) => (prev === videoId ? 'reel-001' : prev));
     } catch {
@@ -1869,7 +1906,7 @@ export default function App() {
     setSearchSubmitError(null);
     try {
       const res = await fetch('/api/submit-search-engines', { method: 'POST' });
-      const data = (await res.json()) as SearchSubmitResponse;
+      const data = await safeReadJson<SearchSubmitResponse>(res);
       if (!res.ok) {
         throw new Error('Failed to submit search engine broadcast.');
       }
@@ -1914,7 +1951,7 @@ export default function App() {
           message: formMessage
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson<{ error?: string; referenceId: string; message: string }>(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Submission failed');
       }
@@ -1947,7 +1984,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: alertEmail.trim(), catalog: alertCatalog })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson<{ error?: string; message?: string }>(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not activate breaking alerts.');
       }
@@ -2361,7 +2398,7 @@ export default function App() {
             onDomainUpdated={(nextConfig) => {
               setDomainConfig((prev) => (prev ? { ...prev, config: nextConfig } : null));
               fetch('/api/domain-config')
-                .then((res) => (res.ok ? res.json() : null))
+                .then((res) => (res.ok ? safeReadJsonOrNull<DomainConfigResponse>(res) : null))
                 .then((fresh: DomainConfigResponse | null) => {
                   if (fresh) setDomainConfig(fresh);
                 })
@@ -3142,7 +3179,7 @@ export default function App() {
           refreshOwnerPayouts();
           refreshCreatorProfile();
           fetch('/api/revenue-engine')
-            .then((r) => (r.ok ? r.json() : null))
+            .then((r) => (r.ok ? safeReadJsonOrNull<RevenueEngineResponse>(r) : null))
             .then((d: RevenueEngineResponse | null) => {
               if (d) setRevenueEngine(d);
             })

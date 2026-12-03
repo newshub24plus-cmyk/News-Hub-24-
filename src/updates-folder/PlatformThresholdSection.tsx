@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import type { NewsArticle, VideoReelItem } from '../data/newsData';
+import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 export type ConnectedVideoPlatform =
   | 'website'
@@ -315,7 +316,7 @@ export function PlatformThresholdSection({
           }
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) throw new Error(payload.error || 'Failed to save global thresholds.');
       onDataUpdated({ platformThresholds: payload as PlatformThresholdsResponse });
       setShowGlobalEditor(false);
@@ -359,7 +360,7 @@ export function PlatformThresholdSection({
           }
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) throw new Error(payload.error || 'Failed to update platform threshold.');
       onDataUpdated({ platformThresholds: payload as PlatformThresholdsResponse });
       setEditingPlatform(null);
@@ -403,7 +404,7 @@ export function PlatformThresholdSection({
           sourceLabel: ingestNote.trim() || undefined
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) throw new Error(payload.error || 'Telemetry ingestion failed.');
       onDataUpdated({
         platformThresholds: payload.platformThresholds,
@@ -428,7 +429,7 @@ export function PlatformThresholdSection({
     setSyncingMeta(true);
     try {
       const res = await fetch('/api/platform-thresholds/sync-meta', { method: 'POST' });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Meta Graph API credentials not configured.');
       }
@@ -457,7 +458,7 @@ export function PlatformThresholdSection({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({})
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not collect connected-platform revenue.');
       }
@@ -495,7 +496,7 @@ export function PlatformThresholdSection({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ facebookUrl: trimmed })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) throw new Error(payload.error || 'Could not link Facebook account.');
       if (payload.platformThresholds) {
         onDataUpdated({ platformThresholds: payload.platformThresholds });
@@ -516,7 +517,7 @@ export function PlatformThresholdSection({
     setConnectingFbOAuth(true);
     try {
       const res = await fetch('/api/auth/facebook/url');
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Meta OAuth credentials are not configured yet.');
       }
@@ -526,9 +527,9 @@ export function PlatformThresholdSection({
           if (evt.data && evt.data.type === 'OAUTH_AUTH_SUCCESS' && evt.data.provider === 'facebook') {
             window.removeEventListener('message', onMsg);
             fetch('/api/platform-thresholds')
-              .then((r) => (r.ok ? r.json() : null))
+              .then((r) => safeReadJsonOrNull<PlatformThresholdsResponse>(r))
               .then((fresh) => {
-                if (fresh) onDataUpdated({ platformThresholds: fresh as PlatformThresholdsResponse });
+                if (fresh) onDataUpdated({ platformThresholds: fresh });
               })
               .catch(() => {});
             setFeedback({
@@ -569,7 +570,7 @@ export function PlatformThresholdSection({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ accountKey, idempotencyKey })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson<any>(res);
       if (!res.ok) {
         throw new Error(payload.error || `Unable to withdraw ${label} creator account.`);
       }
@@ -712,6 +713,7 @@ export function PlatformThresholdSection({
         {showGlobalEditor && (
           <form
             onSubmit={handleSaveGlobalThresholds}
+            noValidate
             className="p-5 bg-[#FBF9F5] dark:bg-[#171715] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-4"
           >
             <div className="flex items-center justify-between gap-2">
@@ -869,7 +871,7 @@ export function PlatformThresholdSection({
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
             {/* Left: Update / Re-link Facebook Account URL */}
-            <form onSubmit={handleLinkFacebookAccount} className="space-y-2.5">
+            <form onSubmit={handleLinkFacebookAccount} noValidate className="space-y-2.5">
               <label
                 htmlFor="fb-account-link-input"
                 className="block text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]"
@@ -1246,6 +1248,7 @@ export function PlatformThresholdSection({
           {editingPlatform && (
             <form
               onSubmit={handleSavePlatformRule}
+              noValidate
               className="p-4 sm:p-5 bg-[#F5F2EB] dark:bg-[#1C1B19] border-t border-[#E5E2DC] dark:border-[#2C2A26] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end"
             >
               <div>
@@ -1337,7 +1340,7 @@ export function PlatformThresholdSection({
               </p>
             </div>
 
-            <form onSubmit={handleIngestTelemetry} className="space-y-3.5">
+            <form onSubmit={handleIngestTelemetry} noValidate className="space-y-3.5">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label

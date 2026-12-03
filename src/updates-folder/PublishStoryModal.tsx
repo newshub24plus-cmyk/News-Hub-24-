@@ -1,6 +1,7 @@
 import { Eye, Globe, PenSquare, X } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { ARTICLE_CATALOGS, type NewsArticle, type NewsCategory } from '../data/newsData';
+import { safeReadJson } from '../lib/safeJson';
 
 const CROSS_PUBLISH_OPTIONS = [
   { id: 'website', label: 'Website & RSS' },
@@ -124,7 +125,7 @@ export function PublishStoryModal({
         })
       });
 
-      const payload = await res.json();
+      const payload = await safeReadJson<any>(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not publish story.');
       }

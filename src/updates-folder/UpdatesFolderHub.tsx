@@ -13,6 +13,7 @@ import {
 import { useEffect, useState, type FormEvent } from 'react';
 import type { NewsArticle, VideoReelItem } from '../data/newsData';
 import { VIDEO_REELS } from '../data/newsData';
+import { safeReadJsonOrNull } from '../lib/safeJson';
 import { AirtimeBundleRevenueSection } from './AirtimeBundleRevenueSection';
 import {
   AutoUpdateSystemSection,
@@ -548,7 +549,7 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
                 setPlatformThresholds(nextPlatformThresholds as PlatformThresholdsResponse);
               }
               fetch('/api/monetization')
-                .then((res) => (res.ok ? res.json() : null))
+                .then((res) => (res.ok ? safeReadJsonOrNull<MonetizationStateResponse>(res) : null))
                 .then((freshMon: MonetizationStateResponse | null) => {
                   if (freshMon) setMonetization(freshMon);
                 })
@@ -614,7 +615,7 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
                 );
               }
               fetch('/api/monetization')
-                .then((res) => (res.ok ? res.json() : null))
+                .then((res) => (res.ok ? safeReadJsonOrNull<MonetizationStateResponse>(res) : null))
                 .then((freshMon: MonetizationStateResponse | null) => {
                   if (freshMon) setMonetization(freshMon);
                 })
@@ -631,7 +632,7 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
               refreshRewardsSummary();
               onRefreshCreatorProfile();
               fetch('/api/monetization')
-                .then((res) => (res.ok ? res.json() : null))
+                .then((res) => (res.ok ? safeReadJsonOrNull<MonetizationStateResponse>(res) : null))
                 .then((freshMon: MonetizationStateResponse | null) => {
                   if (freshMon) setMonetization(freshMon);
                 })
@@ -681,7 +682,7 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
               onRefreshCreatorProfile();
               bumpTrendsRefreshKey();
               fetch('/api/revenue-engine')
-                .then((res) => (res.ok ? res.json() : null))
+                .then((res) => (res.ok ? safeReadJsonOrNull<RevenueEngineResponse>(res) : null))
                 .then((rev: RevenueEngineResponse | null) => {
                   if (rev) setRevenueEngine(rev);
                 })
@@ -743,13 +744,13 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
             fxRates={monetization?.fxRates}
             onFinancialActivitySettled={() => {
               fetch('/api/monetization')
-                .then((res) => (res.ok ? res.json() : null))
+                .then((res) => (res.ok ? safeReadJsonOrNull<MonetizationStateResponse>(res) : null))
                 .then((freshMon: MonetizationStateResponse | null) => {
                   if (freshMon) setMonetization(freshMon);
                 })
                 .catch(() => {});
               fetch('/api/notifications')
-                .then((res) => (res.ok ? res.json() : null))
+                .then((res) => (res.ok ? safeReadJsonOrNull<NotificationsStateResponse>(res) : null))
                 .then((freshNotifs: NotificationsStateResponse | null) => {
                   if (freshNotifs) setNotificationsState(freshNotifs);
                 })
@@ -801,7 +802,7 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
                 );
               }
               fetch('/api/monetization')
-                .then((res) => (res.ok ? res.json() : null))
+                .then((res) => (res.ok ? safeReadJsonOrNull<MonetizationStateResponse>(res) : null))
                 .then((freshMon: MonetizationStateResponse | null) => {
                   if (freshMon) setMonetization(freshMon);
                 })
@@ -853,7 +854,7 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
               refreshRewardsSummary();
               onRefreshCreatorProfile();
               fetch('/api/notifications')
-                .then((res) => (res.ok ? res.json() : null))
+                .then((res) => (res.ok ? safeReadJsonOrNull<NotificationsStateResponse>(res) : null))
                 .then((freshNotifs: NotificationsStateResponse | null) => {
                   if (freshNotifs) setNotificationsState(freshNotifs);
                 })

@@ -1,5 +1,6 @@
 import { AlertTriangle, CheckCircle2, ExternalLink, Globe, RefreshCw, SearchCheck, Send, ShieldAlert } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
+import { safeReadJson } from '../lib/safeJson';
 
 export interface SearchVisibilityCheck {
   id: string;
@@ -79,7 +80,7 @@ export function SearchVisibilityDiagnostics({
     setPingingChannels(true);
     try {
       const res = await fetch('/api/distribution/ping', { method: 'POST' });
-      const data = await res.json();
+      const data = await safeReadJson(res);
       if (res.ok && Array.isArray(data.results)) {
         setPingResult({
           pingedAt: data.pingedAt,
@@ -107,7 +108,7 @@ export function SearchVisibilityDiagnostics({
           googlePlayUrl: playUrl.trim()
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not save search console tokens.');
       }
@@ -288,6 +289,7 @@ export function SearchVisibilityDiagnostics({
       {/* Google Search Console, Bing Webmaster & Play Store Verification Form */}
       <form
         onSubmit={handleSaveVerification}
+        noValidate
         className="px-4 py-4 bg-[#FBF9F5] dark:bg-[#10100F] border-t border-[#E5E2DC] dark:border-[#2C2A26] space-y-3"
       >
         <p className="text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]">

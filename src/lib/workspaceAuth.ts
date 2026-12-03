@@ -7,6 +7,7 @@ import {
   type User
 } from 'firebase/auth';
 import { auth } from './firebase';
+import { safeReadJson, safeReadJsonOrNull } from './safeJson';
 
 export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/gmail.readonly',
@@ -149,9 +150,9 @@ export async function listGmailMessages(accessToken: string, maxResults = 8): Pr
     );
   }
 
-  const listJson = (await listRes.json()) as {
+  const listJson = await safeReadJson<{
     messages?: Array<{ id: string; threadId: string }>;
-  };
+  }>(listRes);
   const items = listJson.messages ?? [];
   if (items.length === 0) return [];
 
@@ -163,8 +164,7 @@ export async function listGmailMessages(accessToken: string, maxResults = 8): Pr
           headers: { Authorization: `Bearer ${accessToken}` }
         }
       );
-      if (!msgRes.ok) return null;
-      const raw = (await msgRes.json()) as {
+      const raw = await safeReadJsonOrNull<{
         id: string;
         threadId: string;
         snippet?: string;
@@ -172,7 +172,8 @@ export async function listGmailMessages(accessToken: string, maxResults = 8): Pr
         payload?: GmailPayloadPart & {
           headers?: Array<{ name?: string; value?: string }>;
         };
-      };
+      }>(msgRes);
+      if (!raw) return null;
       const headers = raw.payload?.headers ?? [];
       const getHeader = (name: string) =>
         headers.find((h) => (h.name ?? '').toLowerCase() === name.toLowerCase())?.value ?? '';
@@ -218,7 +219,7 @@ export async function sendGmailMessage(
     },
     body: JSON.stringify({ raw })
   });
-  const json = (await res.json()) as { id?: string; threadId?: string; error?: { message?: string } };
+  const json = await safeReadJson<{ id?: string; threadId?: string; error?: { message?: string } }>(res);
   if (!res.ok) {
     throw new Error(json.error?.message || `Failed to send Gmail message (${res.status}).`);
   }
@@ -296,7 +297,7 @@ export async function createGooglePresentation(
     },
     body: JSON.stringify({ title: title.trim() || 'News Hub 24+ Briefing Deck' })
   });
-  const json = await res.json();
+  const json = await safeReadJson(res);
   if (!res.ok) {
     throw new Error(json.error?.message || `Failed to create Google Slides deck (${res.status}).`);
   }
@@ -318,7 +319,7 @@ export async function getGooglePresentation(
       headers: { Authorization: `Bearer ${accessToken}` }
     }
   );
-  const json = await res.json();
+  const json = await safeReadJson(res);
   if (!res.ok) {
     throw new Error(json.error?.message || `Could not open Google Slides deck (${res.status}).`);
   }
@@ -382,7 +383,7 @@ export async function appendEditorialSlide(
       })
     }
   );
-  const json = await res.json();
+  const json = await safeReadJson(res);
   if (!res.ok) {
     throw new Error(json.error?.message || `Failed to add slide to Google Slides (${res.status}).`);
   }

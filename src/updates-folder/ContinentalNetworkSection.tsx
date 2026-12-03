@@ -21,6 +21,7 @@ import {
   type ContinentalFollowerFirestore,
   type ContinentalTrendWaveFirestore
 } from '../lib/firebase';
+import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 export type TargetContinent = 'Europe' | 'Africa' | 'America' | 'Asia';
 export type ContinentalSlug = 'europe' | 'africa' | 'america' | 'asia';
@@ -286,12 +287,12 @@ export function ContinentalNetworkSection({
           ownerUid: auth.currentUser?.uid
         })
       });
-      const payload = (await res.json()) as {
+      const payload = await safeReadJson<{
         wave?: ContinentalTrendWaveRecord;
         network?: ContinentalNetworkStatusResponse;
         message?: string;
         error?: string;
-      };
+      }>(res);
       if (!res.ok || !payload.network || !payload.wave) {
         throw new Error(payload.error || 'Could not launch continental story wave.');
       }
@@ -361,12 +362,12 @@ export function ContinentalNetworkSection({
           verifiedMember: Boolean(auth.currentUser?.emailVerified)
         })
       });
-      const payload = (await res.json()) as {
+      const payload = await safeReadJson<{
         follower?: ContinentalFollowerProfile;
         network?: ContinentalNetworkStatusResponse;
         message?: string;
         error?: string;
-      };
+      }>(res);
       if (!res.ok || !payload.network || !payload.follower) {
         throw new Error(payload.error || 'Could not join continental follower network.');
       }
@@ -430,10 +431,10 @@ export function ContinentalNetworkSection({
           actorHandle: auth.currentUser?.email ? `@${auth.currentUser.email.split('@')[0]}` : '@reader'
         })
       });
-      const payload = (await res.json()) as {
+      const payload = await safeReadJsonOrNull<{
         network?: ContinentalNetworkStatusResponse;
-      };
-      if (res.ok && payload.network) {
+      }>(res);
+      if (res.ok && payload?.network) {
         onNetworkUpdated(payload.network);
       }
     } catch {
@@ -460,7 +461,7 @@ export function ContinentalNetworkSection({
           channel: 'Updates Network Preview'
         })
       })
-        .then((r) => (r.ok ? r.json() : null))
+        .then((r) => (r.ok ? safeReadJsonOrNull<{ network?: ContinentalNetworkStatusResponse }>(r) : null))
         .then((p: { network?: ContinentalNetworkStatusResponse } | null) => {
           if (p?.network) onNetworkUpdated(p.network);
         })
@@ -616,6 +617,7 @@ export function ContinentalNetworkSection({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left: Trend a Story Into Continental Feeds */}
           <form
+            noValidate
             onSubmit={handleLaunchTrendWave}
             className="lg:col-span-7 bg-white dark:bg-[#1C1B19] border border-[#DFDBD2] dark:border-[#2E2C28] rounded-lg p-5 sm:p-6 space-y-4"
           >
@@ -797,6 +799,7 @@ export function ContinentalNetworkSection({
 
           {/* Right: Register / Onboard Follower into 4-Continent Network */}
           <form
+            noValidate
             onSubmit={handleJoinNetwork}
             className="lg:col-span-5 bg-white dark:bg-[#1C1B19] border border-[#DFDBD2] dark:border-[#2E2C28] rounded-lg p-5 sm:p-6 space-y-3.5"
           >

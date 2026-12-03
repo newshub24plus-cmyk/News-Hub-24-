@@ -14,6 +14,7 @@ import {
   X
 } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
+import { safeReadJsonOrNull } from '../lib/safeJson';
 
 export type CreatorNotificationType =
   | 'daily_verified_milestone'
@@ -183,8 +184,8 @@ export function CreatorNotificationCenter({
     try {
       const res = await fetch('/api/health');
       if (res.ok) {
-        const data = (await res.json()) as HealthCheckPayload;
-        setHealthData(data);
+        const data = await safeReadJsonOrNull<HealthCheckPayload>(res);
+        if (data) setHealthData(data);
       }
     } catch {
       // Ignore transient network errors
@@ -596,7 +597,7 @@ export function CreatorNotificationCenter({
           )}
 
           {activeTab === 'settings' && (
-            <form onSubmit={handleSettingsSubmit} className="space-y-4">
+            <form noValidate onSubmit={handleSettingsSubmit} className="space-y-4">
               <div className="p-4 bg-white dark:bg-[#171715] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-4">
                 <div>
                   <label

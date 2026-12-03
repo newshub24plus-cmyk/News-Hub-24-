@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { ARTICLE_CATALOGS, type NewsArticle } from '../data/newsData';
+import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 export type AiRegionFocus = 'Global' | 'Europe & Asia' | 'Europe' | 'Asia';
 
@@ -131,7 +132,7 @@ export function AiNewsroomModal({
     setSelectedCatalog(defaultCatalog === 'All' ? 'auto' : defaultCatalog);
 
     fetch('/api/ai-assistant/status')
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? safeReadJsonOrNull<AiDeskStatusResponse>(res) : null))
       .then((data: AiDeskStatusResponse | null) => {
         if (!data) return;
         setStatus(data);
@@ -173,7 +174,7 @@ export function AiNewsroomModal({
           markBreaking
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson<{ error?: string; articles?: NewsArticle[]; status?: AiDeskStatusResponse; message?: string }>(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not publish trending dispatches.');
       }
@@ -213,7 +214,7 @@ export function AiNewsroomModal({
           catalog: selectedCatalog
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson<{ error?: string; topics?: AiTrendingTopic[] }>(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not scan live global trends.');
       }
@@ -240,7 +241,7 @@ export function AiNewsroomModal({
           markBreaking: true
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson<{ error?: string; articles?: NewsArticle[]; status?: AiDeskStatusResponse; message?: string }>(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not publish topic.');
       }
@@ -278,7 +279,7 @@ export function AiNewsroomModal({
           catalog: schedCatalog
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson<{ error?: string; status?: AiDeskStatusResponse; message?: string }>(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Unable to update scheduler.');
       }
@@ -390,7 +391,7 @@ export function AiNewsroomModal({
           )}
 
           {activeTab === 'publish' && (
-            <form onSubmit={handlePublishTrending} className="space-y-5">
+            <form noValidate onSubmit={handlePublishTrending} className="space-y-5">
               {/* Region Focus Selector */}
               <div className="space-y-2">
                 <span className="block text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]">
@@ -649,7 +650,7 @@ export function AiNewsroomModal({
           )}
 
           {activeTab === 'scheduler' && (
-            <form onSubmit={handleSaveScheduler} className="space-y-5">
+            <form noValidate onSubmit={handleSaveScheduler} className="space-y-5">
               <div className="p-4 bg-white dark:bg-[#171715] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-4">
                 <div className="flex items-center justify-between gap-4">
                   <div>

@@ -31,6 +31,7 @@ import {
   type GmailMessageSummary,
   type GoogleSlidesPresentationSummary
 } from '../lib/workspaceAuth';
+import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 export interface WorkspaceEditorialNote {
   id: string;
@@ -133,8 +134,8 @@ export function WorkspaceHubSection({
     try {
       const res = await fetch('/api/workspace/notes');
       if (res.ok) {
-        const json = (await res.json()) as { notes?: WorkspaceEditorialNote[] };
-        if (Array.isArray(json.notes)) {
+        const json = await safeReadJsonOrNull<{ notes?: WorkspaceEditorialNote[] }>(res);
+        if (json && Array.isArray(json.notes)) {
           setNotes(json.notes);
         }
       }
@@ -317,7 +318,7 @@ export function WorkspaceHubSection({
           tag: noteTag.trim() || 'Editorial Wire'
         })
       });
-      const json = await res.json();
+      const json = await safeReadJson<{ error?: string; notes?: WorkspaceEditorialNote[] }>(res);
       if (!res.ok) throw new Error(json.error || 'Could not save editorial note.');
       if (Array.isArray(json.notes)) {
         setNotes(json.notes);
@@ -375,7 +376,7 @@ export function WorkspaceHubSection({
         const res = await fetch(`/api/workspace/notes/${encodeURIComponent(confirmState.payload.noteId)}`, {
           method: 'DELETE'
         });
-        const json = await res.json();
+        const json = await safeReadJson<{ error?: string; notes?: WorkspaceEditorialNote[] }>(res);
         if (!res.ok) throw new Error(json.error || 'Could not delete note.');
         if (Array.isArray(json.notes)) {
           setNotes(json.notes);
@@ -631,6 +632,7 @@ export function WorkspaceHubSection({
 
             {/* Right 6 Cols: Compose & Send via Gmail (Confirmation Gated) */}
             <form
+              noValidate
               onSubmit={(e) => {
                 e.preventDefault();
                 setGmailFeedback(null);
@@ -803,7 +805,7 @@ export function WorkspaceHubSection({
                   </div>
                 </div>
 
-                <form onSubmit={handleOpenDeckSubmit} className="space-y-2 pt-3 border-t border-[#E5E2DC] dark:border-[#2C2A26]">
+                <form noValidate onSubmit={handleOpenDeckSubmit} className="space-y-2 pt-3 border-t border-[#E5E2DC] dark:border-[#2C2A26]">
                   <label htmlFor="slides-open-id" className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD]">
                     Open Existing Presentation by ID or Google Slides URL
                   </label>
@@ -895,6 +897,7 @@ export function WorkspaceHubSection({
 
             {/* Right 6 Cols: Add Story / Dashboard Slide (Confirmation Gated) */}
             <form
+              noValidate
               onSubmit={(e) => {
                 e.preventDefault();
                 setSlidesFeedback(null);
@@ -1018,6 +1021,7 @@ export function WorkspaceHubSection({
 
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
               <form
+                noValidate
                 onSubmit={handleSaveNote}
                 className="lg:col-span-5 p-6 bg-[#FBF9F5] dark:bg-[#171715] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-lg space-y-4"
               >

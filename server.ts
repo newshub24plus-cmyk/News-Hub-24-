@@ -46,6 +46,7 @@ import {
   fetchAfricaFxRates,
   getGatewayCapabilities,
   getNormalizedPaystackSecretKey,
+  getPaystackKeyDiagnostics,
   isBase58SolanaPubkey,
   loadGhanaPayLogs,
   loadPaystackTrackedTransactions,
@@ -68,6 +69,7 @@ import {
   verifyPaystackTransaction,
   verifyPaystackTransferStatus,
   verifyPaystackWebhookSignature,
+  verifyPaystackLiveConnection,
   verifySolanaTransactionOnChain,
   verifyStripeWebhookSignature,
   writeJsonAtomic,
@@ -1358,12 +1360,17 @@ async function fetchSolUsdRate(): Promise<SolPriceCache> {
 
 function getSettlementStatus() {
   const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
+  const paystackDiagnostics = getPaystackKeyDiagnostics();
   const configuredRails: string[] = [];
   if (caps.mtnMomoConfigured) {
     configuredRails.push(`MTN MoMo OpenAPI Disbursement (${caps.ghanaMomoDefaultNumber})`);
   }
   if (caps.ghanaPayConfigured) {
-    configuredRails.push('Paystack / GhanaPay GhIPSS Live Transfer');
+    configuredRails.push(
+      paystackDiagnostics.keyMode === 'test'
+        ? 'Paystack / GhanaPay GhIPSS (Test Key Mode — sk_test_)'
+        : 'Paystack / GhanaPay GhIPSS Live Transfer'
+    );
   }
   if (caps.flutterwaveConfigured) {
     configuredRails.push('Flutterwave Pan-Africa Transfers');
@@ -1379,6 +1386,16 @@ function getSettlementStatus() {
     ? 'live_configured'
     : 'live_treasury_ledger';
 
+  let note = caps.anyFiatGatewayLive
+    ? `Live Preferred-Account Settlement Active: ${configuredRails.join(', ')}. Withdrawals transmit directly to your selected account without ledger gates.`
+    : `Preferred-Account Payout Queue Ready (No External Provider Keys Configured): Add MTN MoMo Disbursement (MTN_MOMO_DISBURSEMENT_SUBSCRIPTION_KEY, MTN_MOMO_API_USER, MTN_MOMO_API_KEY), PAYSTACK_SECRET_KEY, FLW_SECRET_KEY, or PAYPAL_CLIENT_ID + PAYPAL_CLIENT_SECRET in AI Studio Settings → Secrets so withdrawals actually hit your external wallet.`;
+
+  if (paystackDiagnostics.configured && paystackDiagnostics.keyMode === 'test') {
+    note = `Paystack Test Mode Active (sk_test_...): ${paystackDiagnostics.hint}`;
+  } else if (paystackDiagnostics.configured && !paystackDiagnostics.patternValid) {
+    note = `Paystack Key Pattern Mismatch: ${paystackDiagnostics.hint}`;
+  }
+
   return {
     settlementMode,
     anyFiatGatewayLive: caps.anyFiatGatewayLive,
@@ -1386,11 +1403,10 @@ function getSettlementStatus() {
     ghanaPayConfigured: caps.ghanaPayConfigured,
     flutterwaveConfigured: caps.flutterwaveConfigured,
     paypalConfigured: caps.paypalConfigured,
+    paystackDiagnostics,
     configuredRails,
     solanaRpcUrl: caps.solanaRpcUrl,
-    note: caps.anyFiatGatewayLive
-      ? `Live Preferred-Account Settlement Active: ${configuredRails.join(', ')}. Withdrawals transmit directly to your selected account without ledger gates.`
-      : `Preferred-Account Payout Queue Ready (No External Provider Keys Configured): Add MTN MoMo Disbursement (MTN_MOMO_DISBURSEMENT_SUBSCRIPTION_KEY, MTN_MOMO_API_USER, MTN_MOMO_API_KEY), PAYSTACK_SECRET_KEY, FLW_SECRET_KEY, or PAYPAL_CLIENT_ID + PAYPAL_CLIENT_SECRET in AI Studio Settings → Secrets so withdrawals actually hit your external wallet.`
+    note
   };
 }
 
@@ -7316,11 +7332,19 @@ async function startServer() {
   // 9e-5b. Paystack API Checkout Session Initialize, Register & Verify Endpoints
   app.get('/api/monetization/paystack/transactions', (_req: Request, res: Response) => {
     const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
+    const paystackDiagnostics = getPaystackKeyDiagnostics();
     res.json({
       paystackConfigured: caps.ghanaPayConfigured,
-      publicKeyConfigured: Boolean(process.env.PAYSTACK_PUBLIC_KEY?.trim()),
+      publicKeyConfigured: paystackDiagnostics.publicKeyConfigured,
+      paystackDiagnostics,
       transactions: paystackTrackedTransactions.slice(0, 50)
     });
+  });
+
+  app.get('/api/monetization/paystack/diagnostics', async (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const result = await verifyPaystackLiveConnection();
+    res.json(result);
   });
 
   app.post('/api/monetization/paystack/register', async (req: Request, res: Response) => {
@@ -8771,17 +8795,37 @@ async function startServer() {
     const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
 
     if (isMobileMoneyOrAfricaRail) {
-      const payoutAccountOrPhone = targetMethod.momoPhoneOrAccount?.trim() || '';
+      const rawAccountOrPhone = targetMethod.momoPhoneOrAccount?.trim() || '';
       const isPaystackMerchant = targetMethod.rail === 'paystack_merchant';
-      const isMomoRail =
-        targetMethod.rail === 'ghana_momo' ||
-        targetMethod.rail === 'mobile_money' ||
-        (isPaystackMerchant &&
-          (targetMethod.payoutType === 'mobile_money' || /^0[235]\d{8}$/.test(payoutAccountOrPhone)));
+      const normalizedMomoCandidate = normalizeGhanaAccountOrPhone(rawAccountOrPhone, true);
       const bankOrNetCode =
         targetMethod.bankOrNetworkCode ||
         targetMethod.routingOrCode ||
         (targetMethod.rail === 'ghanapay_transfer' ? 'GCB' : 'MTN');
+      const netUpperHint = bankOrNetCode.trim().toUpperCase();
+      const momoNetHint = [
+        'MTN',
+        'TELECEL',
+        'VOD',
+        'VODAFONE',
+        'AT',
+        'ATL',
+        'AIRTELTIGO',
+        'TIGO',
+        'GHANAPAY',
+        'GHP',
+        'MPS',
+        'MPESA',
+        'AIRTEL'
+      ].includes(netUpperHint);
+      const isMomoRail =
+        targetMethod.rail === 'ghana_momo' ||
+        targetMethod.rail === 'mobile_money' ||
+        (isPaystackMerchant &&
+          (targetMethod.payoutType === 'mobile_money' ||
+            momoNetHint ||
+            /^0[235]\d{8}$/.test(normalizedMomoCandidate)));
+      const payoutAccountOrPhone = normalizeGhanaAccountOrPhone(rawAccountOrPhone, isMomoRail);
 
       if (!payoutAccountOrPhone) {
         return {
@@ -9801,13 +9845,6 @@ async function startServer() {
         return;
       }
 
-      const shouldBeDefault = Boolean(setAsDefault) || ownerPayoutsState.methods.length === 0;
-      if (shouldBeDefault) {
-        ownerPayoutsState.methods.forEach((m) => {
-          m.isDefault = false;
-        });
-      }
-
       const isGhanaMomo = railMeta.rail === 'ghana_momo';
       const isAnyMomo = isGhanaMomo || railMeta.rail === 'mobile_money';
       const isPaystackMerchant = railMeta.rail === 'paystack_merchant';
@@ -9837,17 +9874,82 @@ async function startServer() {
               ? 'GCB'
               : railMeta.label;
 
+      const momoCodesSet = new Set([
+        'MTN',
+        'TELECEL',
+        'VOD',
+        'VODAFONE',
+        'AT',
+        'ATL',
+        'AIRTELTIGO',
+        'TIGO',
+        'GHANAPAY',
+        'GHP',
+        'MPESA',
+        'MPS',
+        'AIRTEL'
+      ]);
+      const normalizedMomoCandidate = normalizeGhanaAccountOrPhone(rawHandle, true);
       const paystackLooksLikeMomo =
         isPaystackMerchant &&
-        (['MTN', 'TELECEL', 'VOD', 'VODAFONE', 'AT', 'ATL', 'AIRTELTIGO', 'TIGO', 'GHANAPAY', 'GHP', 'MPESA', 'AIRTEL'].includes(
-          rawRouting
-        ) ||
-          /^0[235]\d{8}$/.test(normalizeGhanaAccountOrPhone(rawHandle, true)));
+        (momoCodesSet.has(rawRouting) || /^0[235]\d{8}$/.test(normalizedMomoCandidate));
+
+      if (isPaystackMerchant) {
+        if (/^https?:\/\//i.test(rawHandle) || rawHandle.includes('@')) {
+          res.status(400).json({
+            error:
+              'Enter a valid 10-digit Ghana Mobile Money number (e.g. 0557711975) or bank account number — do not paste a Paystack checkout URL or email into the account number field.'
+          });
+          return;
+        }
+        if (paystackLooksLikeMomo) {
+          if (resolvedCurrency === 'GHS' && !/^0[235]\d{8}$/.test(normalizedMomoCandidate)) {
+            res.status(400).json({
+              error: 'Enter a valid 10-digit Ghana Mobile Money number for Paystack MoMo (e.g. 0557711975 or +233557711975).'
+            });
+            return;
+          }
+          const digitsOnly = normalizedMomoCandidate.replace(/\D/g, '');
+          if (digitsOnly.length < 9 || digitsOnly.length > 15) {
+            res.status(400).json({
+              error: 'Enter a valid Mobile Money phone number (9–15 digits) for Paystack Merchant.'
+            });
+            return;
+          }
+        } else {
+          const compactBankAcc = rawHandle.replace(/[\s-]/g, '');
+          if (!/^[A-Za-z0-9]{6,20}$/.test(compactBankAcc)) {
+            res.status(400).json({
+              error: 'Enter a valid 6–20 character bank account number for Paystack GhIPSS / NUBAN bank transfers.'
+            });
+            return;
+          }
+        }
+      }
+
+      if (railMeta.rail === 'ghanapay_transfer') {
+        const compactBankAcc = rawHandle.replace(/[\s-]/g, '');
+        if (/^https?:\/\//i.test(rawHandle) || rawHandle.includes('@') || !/^[A-Za-z0-9]{6,20}$/.test(compactBankAcc)) {
+          res.status(400).json({
+            error: 'Enter a valid 6–20 character Ghana bank account number or GhanaPay wallet ID.'
+          });
+          return;
+        }
+      }
+
+      const shouldBeDefault = Boolean(setAsDefault) || ownerPayoutsState.methods.length === 0;
+      if (shouldBeDefault) {
+        ownerPayoutsState.methods.forEach((m) => {
+          m.isDefault = false;
+        });
+      }
 
       const cleanHandle =
         isAnyMomo || paystackLooksLikeMomo
-          ? normalizeGhanaAccountOrPhone(rawHandle, true)
-          : rawHandle;
+          ? normalizedMomoCandidate
+          : isPaystackMerchant || railMeta.rail === 'ghanapay_transfer'
+            ? rawHandle.replace(/[\s-]/g, '')
+            : rawHandle;
       const inferredPayoutType: 'mobile_money' | 'ghipss' | 'nuban' | undefined =
         isAnyMomo || paystackLooksLikeMomo
           ? 'mobile_money'
@@ -10131,12 +10233,36 @@ async function startServer() {
           : Number((netSettledUsd * payoutFxRate).toFixed(2));
 
       const isPaystackMerchant = targetMethod.rail === 'paystack_merchant';
-      const account = targetMethod.momoPhoneOrAccount?.trim() || '';
+      const rawAccount = targetMethod.momoPhoneOrAccount?.trim() || '';
+      const normalizedMomoCandidate = normalizeGhanaAccountOrPhone(rawAccount, true);
+      const bankOrNetCode =
+        targetMethod.bankOrNetworkCode ||
+        targetMethod.routingOrCode ||
+        (targetMethod.rail === 'ghanapay_transfer' ? 'GCB' : 'MTN');
+      const netUpperHint = bankOrNetCode.trim().toUpperCase();
+      const momoNetHint = [
+        'MTN',
+        'TELECEL',
+        'VOD',
+        'VODAFONE',
+        'AT',
+        'ATL',
+        'AIRTELTIGO',
+        'TIGO',
+        'GHANAPAY',
+        'GHP',
+        'MPS',
+        'MPESA',
+        'AIRTEL'
+      ].includes(netUpperHint);
       const isMomoRail =
         targetMethod.rail === 'ghana_momo' ||
         targetMethod.rail === 'mobile_money' ||
         (isPaystackMerchant &&
-          (targetMethod.payoutType === 'mobile_money' || /^0[235]\d{8}$/.test(account)));
+          (targetMethod.payoutType === 'mobile_money' ||
+            momoNetHint ||
+            /^0[235]\d{8}$/.test(normalizedMomoCandidate)));
+      const account = normalizeGhanaAccountOrPhone(rawAccount, isMomoRail);
       const isAfricaRail =
         isMomoRail ||
         isPaystackMerchant ||
@@ -10144,10 +10270,6 @@ async function startServer() {
         targetMethod.rail === 'flutterwave_payout';
 
       if (isAfricaRail) {
-        const bankOrNetCode =
-          targetMethod.bankOrNetworkCode ||
-          targetMethod.routingOrCode ||
-          (targetMethod.rail === 'ghanapay_transfer' ? 'GCB' : 'MTN');
         const paystackTransferType: 'mobile_money' | 'ghipss' | 'nuban' = isPaystackMerchant
           ? targetMethod.payoutType ??
             (payoutCurrency === 'NGN' ? 'nuban' : isMomoRail ? 'mobile_money' : 'ghipss')
@@ -11168,7 +11290,14 @@ async function startServer() {
 
       let momoMethod =
         ownerPayoutsState.methods.find(
-          (m) => m.isDefault && (m.rail === 'ghana_momo' || m.rail === 'mobile_money')
+          (m) =>
+            m.isDefault &&
+            (m.rail === 'ghana_momo' ||
+              m.rail === 'mobile_money' ||
+              (m.rail === 'paystack_merchant' && m.payoutType === 'mobile_money'))
+        ) ??
+        ownerPayoutsState.methods.find(
+          (m) => m.rail === 'paystack_merchant' && m.payoutType === 'mobile_money'
         ) ??
         ownerPayoutsState.methods.find((m) => m.id === 'own-method-mtn-momo') ??
         ownerPayoutsState.methods.find((m) => m.rail === 'ghana_momo' || m.rail === 'mobile_money');
@@ -11218,9 +11347,11 @@ async function startServer() {
           momoMethod.maskedAccount = maskOwnerAccount(resolvedPhone);
           momoMethod.bankOrNetworkCode = requestedNetwork;
           momoMethod.routingOrCode = requestedNetwork;
-          momoMethod.destinationLabel = destLabel;
+          if (momoMethod.rail !== 'paystack_merchant') {
+            momoMethod.destinationLabel = destLabel;
+            momoMethod.rail = isGhanaNet ? 'ghana_momo' : 'mobile_money';
+          }
           momoMethod.accountHolderName = holder;
-          momoMethod.rail = isGhanaNet ? 'ghana_momo' : 'mobile_money';
           momoMethod.currency = 'GHS';
           for (const m of ownerPayoutsState.methods) {
             m.isDefault = m.id === momoMethod.id;

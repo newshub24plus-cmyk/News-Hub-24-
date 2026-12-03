@@ -1,6 +1,7 @@
 import { CheckCircle2, Coins, CreditCard, ExternalLink, Lock, Smartphone, UserCheck, X } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { GhanaPayGateway } from './GhanaPayGateway';
+import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 export interface AfricaFxRates {
   USD: 1;
@@ -307,7 +308,7 @@ export function PaymentModal({
     setCorridorType('domestic');
 
     fetch('/api/kyc/profiles')
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => safeReadJsonOrNull<{ profiles?: CustomerKycProfileOption[] }>(res))
       .then((json: { profiles?: CustomerKycProfileOption[] } | null) => {
         if (json && Array.isArray(json.profiles)) {
           setKycProfiles(json.profiles);
@@ -358,7 +359,7 @@ export function PaymentModal({
       `/api/monetization/quote?methodId=${encodeURIComponent(selectedMethodId)}&amountUsd=${encodeURIComponent(String(priceUsd))}&currencyLocal=${encodeURIComponent(targetCurrency)}&corridorType=${encodeURIComponent(corridorType)}`,
       { signal: controller.signal }
     )
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => safeReadJsonOrNull<{ quote?: TransactionFeeQuote }>(res))
       .then((payload: { quote?: TransactionFeeQuote } | null) => {
         if (payload?.quote) {
           setLiveQuote(payload.quote);
@@ -463,11 +464,11 @@ export function PaymentModal({
           customAmountUsd: priceUsd
         })
       });
-      const data = await res.json();
+      const data = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(data.error || 'Unable to prepare Solana Pay request.');
       }
-      setSolanaQuote(data);
+      setSolanaQuote(data as typeof solanaQuote);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to generate Solana Pay quote.');
     } finally {
@@ -499,12 +500,12 @@ export function PaymentModal({
           customerKycId: selectedKycId || undefined
         })
       });
-      const data = await res.json();
+      const data = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(data.error || 'Solana Mainnet verification failed.');
       }
       setReceipt({ transaction: data.transaction, message: data.message });
-      onSuccess(data);
+      onSuccess(data as Parameters<typeof onSuccess>[0]);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to verify Solana payment.');
     } finally {
@@ -560,13 +561,13 @@ export function PaymentModal({
           customerKycId: selectedKycId || undefined
         })
       });
-      const data = await res.json();
+      const data = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(data.error || 'Checkout could not be completed.');
       }
 
       setReceipt({ transaction: data.transaction, message: data.message });
-      onSuccess(data);
+      onSuccess(data as Parameters<typeof onSuccess>[0]);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to process checkout.');
     } finally {
@@ -686,11 +687,7 @@ export function PaymentModal({
             </div>
           </div>
         ) : (
-          <form
-            onSubmit={handleSubmit}
-            noValidate
-            className="p-6 space-y-5 max-h-[78vh] overflow-y-auto"
-          >
+          <div className="p-6 space-y-5 max-h-[78vh] overflow-y-auto">
             {/* Order Summary Bar */}
             <div className="p-4 bg-white dark:bg-[#191816] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md flex items-center justify-between gap-4">
               <div>
@@ -940,7 +937,7 @@ export function PaymentModal({
             )}
 
             {/* Integrated GhanaPay & MTN MoMo (0557711975) Gateway + Third-Party Support */}
-            {isGhanaPayMethod && (
+            {isGhanaPayMethod ? (
               <GhanaPayGateway
                 initialPlan={plan}
                 billingCycle={effectiveCycle}
@@ -955,7 +952,8 @@ export function PaymentModal({
                   onSuccess(payload);
                 }}
               />
-            )}
+            ) : (
+            <form onSubmit={handleSubmit} noValidate className="space-y-5">
 
             {/* Universal *789# Shortcode Payment Rail */}
             {isUssd789Method && (
@@ -1139,8 +1137,6 @@ export function PaymentModal({
             )}
 
             {/* Billing Contact (for non-GhanaPay rails; GhanaPayGateway has its own compliant form & receipt) */}
-            {!isGhanaPayMethod && (
-              <>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
                     <label
@@ -1251,9 +1247,9 @@ export function PaymentModal({
                     )}
                   </div>
                 </div>
-              </>
+            </form>
             )}
-          </form>
+          </div>
         )}
       </div>
     </div>

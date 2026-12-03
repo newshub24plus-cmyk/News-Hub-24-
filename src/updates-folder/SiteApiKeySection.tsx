@@ -12,6 +12,7 @@ import {
   Unlock
 } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { safeReadJson } from '../lib/safeJson';
 
 type SiteApiScopeId = 'articles:read' | 'reels:read' | 'analytics:read' | 'articles:write';
 
@@ -108,7 +109,7 @@ export function SiteApiKeySection() {
         headers.Authorization = `Bearer ${effectiveToken}`;
       }
       const res = await fetch('/api/developer/keys', { headers });
-      const json = (await res.json()) as DeveloperKeysResponse & { error?: string };
+      const json = await safeReadJson<DeveloperKeysResponse & { error?: string }>(res);
       if (!res.ok) {
         throw new Error(json.error || 'Failed to load site API key configuration.');
       }
@@ -146,12 +147,12 @@ export function SiteApiKeySection() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passcode: trimmed })
       });
-      const json = (await res.json()) as {
+      const json = await safeReadJson<{
         token?: string;
         adminAuth?: DeveloperKeysResponse['adminAuth'];
         message?: string;
         error?: string;
-      };
+      }>(res);
       if (!res.ok || !json.token) {
         throw new Error(json.error || 'Unable to authenticate Developer API admin session.');
       }
@@ -203,13 +204,13 @@ export function SiteApiKeySection() {
           rateLimitPerMinute: Number(newRpm) || 120
         })
       });
-      const json = (await res.json()) as {
+      const json = await safeReadJson<{
         apiKey?: string;
         keyRecord?: MaskedSiteApiKey;
         keys?: MaskedSiteApiKey[];
         message?: string;
         error?: string;
-      };
+      }>(res);
       if (!res.ok || !json.apiKey) {
         throw new Error(json.error || 'Could not generate API key.');
       }
@@ -244,13 +245,13 @@ export function SiteApiKeySection() {
           Authorization: `Bearer ${adminToken}`
         }
       });
-      const json = (await res.json()) as {
+      const json = await safeReadJson<{
         apiKey?: string;
         keyRecord?: MaskedSiteApiKey;
         keys?: MaskedSiteApiKey[];
         message?: string;
         error?: string;
-      };
+      }>(res);
       if (!res.ok || !json.apiKey) {
         throw new Error(json.error || 'Failed to rotate key.');
       }
@@ -285,11 +286,11 @@ export function SiteApiKeySection() {
           Authorization: `Bearer ${adminToken}`
         }
       });
-      const json = (await res.json()) as {
+      const json = await safeReadJson<{
         keys?: MaskedSiteApiKey[];
         message?: string;
         error?: string;
-      };
+      }>(res);
       if (!res.ok) {
         throw new Error(json.error || 'Failed to revoke key.');
       }
@@ -424,6 +425,7 @@ export function SiteApiKeySection() {
             {!isAuthenticated ? (
               <form
                 onSubmit={handleAuthSubmit}
+                noValidate
                 className="p-6 bg-white dark:bg-[#171715] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-4"
               >
                 <div className="flex items-start gap-3">
@@ -508,6 +510,7 @@ export function SiteApiKeySection() {
                 {/* Generate API Key Form */}
                 <form
                   onSubmit={handleCreateKey}
+                  noValidate
                   className="p-6 bg-white dark:bg-[#171715] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-5"
                 >
                   <div className="flex items-center justify-between gap-2 border-b border-[#F0EDE6] dark:border-[#2C2A26] pb-3">
@@ -687,6 +690,7 @@ export function SiteApiKeySection() {
           <div className="lg:col-span-5 space-y-6">
             <form
               onSubmit={handleRunApiTest}
+              noValidate
               className="p-6 bg-white dark:bg-[#171715] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-4"
             >
               <div className="flex items-center gap-2 text-xs font-semibold text-[#991B1B] dark:text-[#F87171]">

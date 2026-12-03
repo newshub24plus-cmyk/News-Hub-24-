@@ -2,6 +2,7 @@ import { CheckCircle2, Eye, Mail, Send, Users, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { NewsArticle } from '../data/newsData';
 import { auth, isAgencyAdminUser, syncStoryEmailDispatchToFirestore } from '../lib/firebase';
+import { safeReadJson } from '../lib/safeJson';
 
 export interface StoryEmailDispatchItem {
   id: string;
@@ -75,11 +76,11 @@ export function FollowerEmailAlertsSection({
           slug: targetArticle.slug
         })
       });
-      const payload = (await res.json()) as {
+      const payload = await safeReadJson<{
         dispatch?: StoryEmailDispatchItem;
         message?: string;
         error?: string;
-      };
+      }>(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not dispatch story email alert.');
       }

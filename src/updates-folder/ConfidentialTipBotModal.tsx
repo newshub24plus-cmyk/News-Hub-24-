@@ -17,6 +17,7 @@ import {
   X
 } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 interface ChatMessage {
   id: string;
@@ -175,8 +176,8 @@ export function ConfidentialTipBotModal({ isOpen, onClose }: ConfidentialTipBotM
   useEffect(() => {
     if (!isOpen) return;
     fetch('/api/confidential-tips/status')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: VaultStatusResponse | null) => {
+      .then((res) => safeReadJsonOrNull<VaultStatusResponse>(res))
+      .then((data) => {
         if (data) setVaultStatus(data);
       })
       .catch(() => {
@@ -250,7 +251,7 @@ export function ConfidentialTipBotModal({ isOpen, onClose }: ConfidentialTipBotM
           redactPii
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Unable to reach confidential intake assistant.');
       }
@@ -330,7 +331,7 @@ export function ConfidentialTipBotModal({ isOpen, onClose }: ConfidentialTipBotM
           redactPii
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not seal confidential report.');
       }
@@ -409,7 +410,7 @@ export function ConfidentialTipBotModal({ isOpen, onClose }: ConfidentialTipBotM
           passkey: lookupPasskey.trim()
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not unlock sealed dossier.');
       }
@@ -440,7 +441,7 @@ export function ConfidentialTipBotModal({ isOpen, onClose }: ConfidentialTipBotM
           redactPii
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Failed to append follow-up.');
       }
@@ -762,7 +763,7 @@ export function ConfidentialTipBotModal({ isOpen, onClose }: ConfidentialTipBotM
                   )}
 
                   {/* Chat Composer + Toggle Seal Form */}
-                  <form onSubmit={handleChatSubmit} className="flex flex-col sm:flex-row gap-2">
+                  <form noValidate onSubmit={handleChatSubmit} className="flex flex-col sm:flex-row gap-2">
                     <input
                       type="text"
                       value={inputText}
@@ -794,6 +795,7 @@ export function ConfidentialTipBotModal({ isOpen, onClose }: ConfidentialTipBotM
                   {/* Finalize & AES-256-GCM Seal Dossier Form */}
                   {showSealDrawer && (
                     <form
+                      noValidate
                       onSubmit={handleSealSubmit}
                       className="p-4 sm:p-5 bg-white dark:bg-[#171715] border-2 border-[#991B1B]/40 dark:border-[#DC2626]/40 rounded-md space-y-4"
                     >
@@ -973,7 +975,7 @@ export function ConfidentialTipBotModal({ isOpen, onClose }: ConfidentialTipBotM
                   Enter the anonymous Case ID and one-time Secret Passkey issued when you sealed your report to verify receipt or add protected follow-up facts.
                 </p>
 
-                <form onSubmit={handleUnlockCase} className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                <form noValidate onSubmit={handleUnlockCase} className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
                   <div className="sm:col-span-4">
                     <label htmlFor="unlock-case-id" className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD] mb-1">
                       Anonymous Case ID
@@ -1092,7 +1094,7 @@ export function ConfidentialTipBotModal({ isOpen, onClose }: ConfidentialTipBotM
                     </div>
                   )}
 
-                  <form onSubmit={handleAppendFollowUp} className="pt-3 border-t border-[#E5E2DC] dark:border-[#2C2A26] space-y-2.5">
+                  <form noValidate onSubmit={handleAppendFollowUp} className="pt-3 border-t border-[#E5E2DC] dark:border-[#2C2A26] space-y-2.5">
                     <label htmlFor="followup-input" className="block text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]">
                       Add Anonymous Follow-Up Fact or Evidence Note
                     </label>

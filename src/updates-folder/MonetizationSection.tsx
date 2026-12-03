@@ -156,6 +156,18 @@ const STATUS_BADGE_STYLES: Record<
   }
 };
 
+async function safeReadJson<T = ReturnType<typeof JSON.parse>>(res: Response): Promise<T> {
+  const text = await res.text();
+  if (!text.trim()) {
+    throw new Error(`Server returned an empty response (HTTP ${res.status}).`);
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error(`Unexpected response format from server (HTTP ${res.status}).`);
+  }
+}
+
 export function MonetizationSection({
   data,
   articles = [],
@@ -284,14 +296,14 @@ export function MonetizationSection({
         fetch('/api/monetization/paystack/transactions')
       ]);
       if (res.ok) {
-        const json = (await res.json()) as RealVerifiedSessionResponse;
+        const json = await safeReadJson<RealVerifiedSessionResponse>(res);
         setRealSession(json);
       }
       if (psRes.ok) {
-        const psJson = (await psRes.json()) as {
+        const psJson = await safeReadJson<{
           paystackConfigured?: boolean;
           transactions?: typeof paystackTransactions;
-        };
+        }>(psRes);
         setPaystackConfiguredFlag(Boolean(psJson.paystackConfigured));
         if (Array.isArray(psJson.transactions)) {
           setPaystackTransactions(psJson.transactions);
@@ -312,12 +324,12 @@ export function MonetizationSection({
         fetch('/api/monetization/ads-live')
       ]);
       if (subsRes.ok) {
-        const subsJson = (await subsRes.json()) as {
+        const subsJson = await safeReadJson<{
           subscriptions?: typeof liveSubscriptions;
           activeCount?: number;
           totalCount?: number;
           activeMrrUsd?: number;
-        };
+        }>(subsRes);
         setLiveSubscriptions(subsJson.subscriptions ?? []);
         setSubsSummary({
           activeCount: subsJson.activeCount ?? 0,
@@ -326,7 +338,7 @@ export function MonetizationSection({
         });
       }
       if (adsRes.ok) {
-        const adsJson = (await adsRes.json()) as typeof adsLiveData;
+        const adsJson = await safeReadJson<typeof adsLiveData>(adsRes);
         setAdsLiveData(adsJson);
       }
     } catch {
@@ -348,7 +360,7 @@ export function MonetizationSection({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) throw new Error(payload.error || 'Could not update subscription.');
       setLiveSubscriptions(payload.subscriptions ?? []);
       setSubsAdsFeedback({ type: 'success', text: payload.message as string });
@@ -371,7 +383,7 @@ export function MonetizationSection({
         `/api/monetization/sponsored-campaigns/${encodeURIComponent(campaignId)}/click`,
         { method: 'POST' }
       );
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) throw new Error(payload.error || 'Could not record sponsor click.');
       if (payload.summary) {
         onRealSessionUpdated?.({ summary: payload.summary as MonetizationSummary });
@@ -407,7 +419,7 @@ export function MonetizationSection({
       const res = await fetch('/api/monetization/real-session/clear-simulated', {
         method: 'POST'
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not clear simulated balances.');
       }
@@ -452,7 +464,7 @@ export function MonetizationSection({
           reference: verifyReference.trim()
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Verification failed.');
       }
@@ -488,7 +500,7 @@ export function MonetizationSection({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reference })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Unable to verify Paystack transaction.');
       }
@@ -529,6 +541,9 @@ export function MonetizationSection({
       });
       return;
     }
+    const rawUrlInput = registerPaystackUrl.trim().replace(/^["']+|["',]+$/g, '');
+    const normalizedUrl =
+      rawUrlInput && !/^https?:\/\//i.test(rawUrlInput) ? `https://${rawUrlInput}` : rawUrlInput;
     setRegisteringPaystack(true);
     try {
       const res = await fetch('/api/monetization/paystack/register', {
@@ -537,10 +552,10 @@ export function MonetizationSection({
         body: JSON.stringify({
           reference: registerPaystackRef.trim(),
           access_code: registerPaystackAccessCode.trim(),
-          authorization_url: registerPaystackUrl.trim()
+          authorization_url: normalizedUrl
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not register Paystack transaction.');
       }
@@ -572,7 +587,7 @@ export function MonetizationSection({
     try {
       const res = await fetch('/api/owner/payouts');
       if (res.ok) {
-        const json = (await res.json()) as { withdrawals?: OwnerWithdrawalRecord[] };
+        const json = await safeReadJson<{ withdrawals?: OwnerWithdrawalRecord[] }>(res);
         if (Array.isArray(json.withdrawals)) {
           setFallbackWithdrawals(json.withdrawals);
         }
@@ -727,7 +742,7 @@ export function MonetizationSection({
           ctaLabel: 'Promoted Trending'
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not activate ad boost.');
       }
@@ -753,7 +768,7 @@ export function MonetizationSection({
       const res = await fetch(`/api/trending-boosts/${encodeURIComponent(boostId)}/toggle`, {
         method: 'PATCH'
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) throw new Error(payload.error || 'Could not update boost status.');
       setBoostFeedback({ type: 'success', text: payload.message as string });
       onBoostsUpdated?.({
@@ -776,7 +791,7 @@ export function MonetizationSection({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason: 'Wrong ad boost reversed from publisher studio' })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) throw new Error(payload.error || 'Unable to reverse ad boost.');
       setBoostFeedback({ type: 'success', text: payload.message as string });
       onBoostsUpdated?.({
@@ -819,7 +834,7 @@ export function MonetizationSection({
           currency
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not update payout destination.');
       }
@@ -844,7 +859,7 @@ export function MonetizationSection({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason: reverseTxReason.trim() || 'Wrong transaction reversed' })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Unable to reverse transaction.');
       }
@@ -1424,7 +1439,7 @@ export function MonetizationSection({
                   </p>
                 </div>
 
-                <form onSubmit={handleVerifyExternalReference} className="space-y-3.5 text-xs">
+                <form onSubmit={handleVerifyExternalReference} noValidate className="space-y-3.5 text-xs">
                   <div>
                     <label htmlFor="verify-provider" className="block font-medium text-[#292524] dark:text-[#D6D3CD] mb-1">
                       External Verification Provider
@@ -1571,6 +1586,7 @@ export function MonetizationSection({
 
               <form
                 onSubmit={handleRegisterPaystackTransaction}
+                noValidate
                 className="p-4 bg-[#FBF9F5] dark:bg-[#171715] border-t border-[#E5E2DC] dark:border-[#2C2A26] grid grid-cols-1 sm:grid-cols-4 gap-2.5 text-xs items-end"
               >
                 <div>

@@ -8,6 +8,7 @@ import {
   Upload
 } from 'lucide-react';
 import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
+import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 export interface SecurityIncidentItem {
   id: string;
@@ -102,7 +103,8 @@ export function SecurityShieldSection() {
     try {
       const res = await fetch('/api/security/status');
       if (!res.ok) return;
-      const json = (await res.json()) as SecurityStatusResponse;
+      const json = await safeReadJsonOrNull<SecurityStatusResponse>(res);
+      if (!json) return;
       setStatusData(json);
       if (json.lastApkAudit) {
         setApkReport(json.lastApkAudit);
@@ -122,11 +124,11 @@ export function SecurityShieldSection() {
     setVerifyingApk(true);
     try {
       const res = await fetch('/api/security/verify-apk', { method: 'POST' });
-      const payload = (await res.json()) as {
+      const payload = await safeReadJsonOrNull<{
         report: ApkIntegrityReport;
         status: SecurityStatusResponse;
-      };
-      if (res.ok) {
+      }>(res);
+      if (res.ok && payload) {
         setApkReport(payload.report);
         setStatusData(payload.status);
       }
@@ -178,7 +180,7 @@ export function SecurityShieldSection() {
           textPayload: targetText || undefined
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson<{ error?: string; scan?: PayloadScanResult; status?: SecurityStatusResponse }>(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Security scan could not be completed.');
       }

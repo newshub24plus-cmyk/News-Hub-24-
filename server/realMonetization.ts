@@ -180,13 +180,29 @@ export const GHANA_MOMO_NETWORKS = [
 ] as const;
 
 export const GHANA_BANKS = [
-  { code: 'GCB', ghipssCode: 'GH040100', name: 'GCB Bank PLC (Ghana)' },
-  { code: 'ECO', ghipssCode: 'GH130100', name: 'Ecobank Ghana PLC' },
-  { code: 'FID', ghipssCode: 'GH240100', name: 'Fidelity Bank Ghana' },
-  { code: 'STB', ghipssCode: 'GH190100', name: 'Stanbic Bank Ghana' },
-  { code: 'CAL', ghipssCode: 'GH140100', name: 'CalBank PLC' },
-  { code: 'CBG', ghipssCode: 'GH340100', name: 'Consolidated Bank Ghana (CBG)' },
-  { code: 'ABG', ghipssCode: 'GH030100', name: 'Absa Bank Ghana' }
+  { code: 'GCB', ghipssCode: '040100', name: 'GCB Bank Limited (Ghana)' },
+  { code: 'ECO', ghipssCode: '130100', name: 'Ecobank Ghana Limited' },
+  { code: 'FID', ghipssCode: '240100', name: 'Fidelity Bank Ghana Limited' },
+  { code: 'STB', ghipssCode: '190100', name: 'Stanbic Bank Ghana Limited' },
+  { code: 'CAL', ghipssCode: '140100', name: 'CAL Bank Limited (Ghana)' },
+  { code: 'CBG', ghipssCode: '340100', name: 'Consolidated Bank Ghana Limited (CBG)' },
+  { code: 'ABG', ghipssCode: '030100', name: 'Absa Bank Ghana Limited' },
+  { code: 'SCB', ghipssCode: '020100', name: 'Standard Chartered Bank Ghana Limited' },
+  { code: 'ZEN', ghipssCode: '120100', name: 'Zenith Bank (Ghana) Limited' },
+  { code: 'UBA', ghipssCode: '060100', name: 'United Bank for Africa (Ghana) Limited' },
+  { code: 'ACC', ghipssCode: '280100', name: 'Access Bank (Ghana) PLC' },
+  { code: 'ADB', ghipssCode: '080100', name: 'ADB Bank Limited (Agricultural Development Bank)' },
+  { code: 'SGB', ghipssCode: '090100', name: 'Société Générale Ghana Limited' },
+  { code: 'REP', ghipssCode: '110100', name: 'Republic Bank (GH) Limited' },
+  { code: 'PRU', ghipssCode: '180100', name: 'Prudential Bank Limited' },
+  { code: 'FAB', ghipssCode: '170100', name: 'First Atlantic Bank Limited' },
+  { code: 'FNB', ghipssCode: '330100', name: 'First National Bank (Ghana) Limited' },
+  { code: 'GTB', ghipssCode: '230100', name: 'Guaranty Trust Bank (Ghana) Limited' },
+  { code: 'BOA', ghipssCode: '210100', name: 'Bank of Africa Ghana' },
+  { code: 'FBN', ghipssCode: '200100', name: 'FBNBank (Ghana) Limited' },
+  { code: 'OMN', ghipssCode: '360100', name: 'OmniBSCI Bank Ghana' },
+  { code: 'UMB', ghipssCode: '100100', name: 'Universal Merchant Bank Ghana Limited' },
+  { code: 'NIB', ghipssCode: '050100', name: 'National Investment Bank Limited' }
 ] as const;
 
 export function normalizeGhanaAccountOrPhone(raw: string, isMobileMoney: boolean): string {
@@ -223,9 +239,23 @@ export function resolveGhanaPayBankCode(rawCode: string, type: 'mobile_money' | 
   if (type === 'mobile_money') {
     if (upper === 'TELECEL' || upper === 'VOD' || upper === 'VODAFONE') return 'VOD';
     if (upper === 'AT' || upper === 'ATL' || upper === 'AIRTELTIGO' || upper === 'TIGO') return 'ATL';
-    if (upper === 'GHANAPAY' || upper === 'GHP') return 'GHP';
+    if (upper === 'MPESA' || upper === 'MPS' || upper === 'SAFARICOM') return 'MPS';
+    if (upper === 'AIRTEL') return 'AIRTEL';
+    // Paystack Ghana mobile_money transferrecipient expects MTN, VOD, or ATL
+    if (upper === 'GHANAPAY' || upper === 'GHP' || upper === 'MTN') return 'MTN';
     const match = GHANA_MOMO_NETWORKS.find((n) => n.code === upper || n.ghipssCode === upper);
-    return match ? match.ghipssCode : upper || 'MTN';
+    return match ? (match.ghipssCode === 'GHP' ? 'MTN' : match.ghipssCode) : upper || 'MTN';
+  }
+  if (type === 'nuban') {
+    return upper.replace(/\s+/g, '');
+  }
+  // Paystack Ghana GhIPSS expects exact 6-digit numeric bank codes (e.g., "040100"), not "GH040100"
+  if (/^\d{6}$/.test(upper)) {
+    return upper;
+  }
+  const ghPrefixed = upper.match(/^GH(\d{6})$/);
+  if (ghPrefixed) {
+    return ghPrefixed[1];
   }
   const bankMatch = GHANA_BANKS.find(
     (b) => b.code === upper || b.ghipssCode === upper || b.name.toUpperCase().includes(upper)
@@ -242,7 +272,115 @@ export function getNormalizedPaystackSecretKey(): string {
   const raw = (process.env.PAYSTACK_SECRET_KEY || process.env.GHANAPAY_SECRET_KEY || '').trim();
   const unquoted = raw.replace(/^["']+|["']+$/g, '').trim();
   const withoutBearer = unquoted.replace(/^authorization:\s*/i, '').replace(/^bearer\s+/i, '').trim();
-  return withoutBearer;
+  return withoutBearer.replace(/[\r\n\t]+/g, '').trim();
+}
+
+export function getNormalizedPaystackPublicKey(): string {
+  const raw = (process.env.PAYSTACK_PUBLIC_KEY || '').trim();
+  const unquoted = raw.replace(/^["']+|["']+$/g, '').trim();
+  return unquoted.replace(/[\r\n\t]+/g, '').trim();
+}
+
+export interface PaystackKeyDiagnostics {
+  configured: boolean;
+  keyMode: 'live' | 'test' | 'public_key_error' | 'invalid_pattern' | 'missing';
+  patternValid: boolean;
+  publicKeyConfigured: boolean;
+  publicKeyMode: 'live' | 'test' | 'secret_key_error' | 'invalid_pattern' | 'missing';
+  publicKeyPatternValid: boolean;
+  modeMismatch: boolean;
+  hint: string;
+}
+
+export function getPaystackKeyDiagnostics(): PaystackKeyDiagnostics {
+  const key = getNormalizedPaystackSecretKey();
+  const pub = getNormalizedPaystackPublicKey();
+
+  const publicKeyConfigured = Boolean(pub);
+  let publicKeyMode: PaystackKeyDiagnostics['publicKeyMode'] = 'missing';
+  let publicKeyPatternValid = false;
+  if (pub) {
+    if (/^sk_(live|test)_/i.test(pub)) {
+      publicKeyMode = 'secret_key_error';
+    } else if (/^pk_live_[A-Za-z0-9]+$/.test(pub)) {
+      publicKeyMode = 'live';
+      publicKeyPatternValid = true;
+    } else if (/^pk_test_[A-Za-z0-9]+$/.test(pub)) {
+      publicKeyMode = 'test';
+      publicKeyPatternValid = true;
+    } else {
+      publicKeyMode = 'invalid_pattern';
+    }
+  }
+
+  if (!key) {
+    return {
+      configured: false,
+      keyMode: 'missing',
+      patternValid: false,
+      publicKeyConfigured,
+      publicKeyMode,
+      publicKeyPatternValid,
+      modeMismatch: false,
+      hint: 'PAYSTACK_SECRET_KEY is not set in AI Studio Settings → Secrets.'
+    };
+  }
+  if (/^pk_(live|test)_/i.test(key)) {
+    return {
+      configured: true,
+      keyMode: 'public_key_error',
+      patternValid: false,
+      publicKeyConfigured,
+      publicKeyMode,
+      publicKeyPatternValid,
+      modeMismatch: false,
+      hint: 'PAYSTACK_SECRET_KEY starts with pk_ (a Public Key). Replace it with your Paystack Secret Key (sk_live_...) in Settings → Secrets.'
+    };
+  }
+  if (/^sk_live_[A-Za-z0-9]+$/.test(key)) {
+    const modeMismatch = publicKeyConfigured && publicKeyMode === 'test';
+    const hint =
+      publicKeyMode === 'secret_key_error'
+        ? 'PAYSTACK_SECRET_KEY is valid (sk_live_...), but PAYSTACK_PUBLIC_KEY starts with sk_ instead of pk_live_....'
+        : publicKeyMode === 'invalid_pattern'
+          ? 'PAYSTACK_SECRET_KEY is valid (sk_live_...), but PAYSTACK_PUBLIC_KEY does not match pk_live_....'
+          : modeMismatch
+            ? 'PAYSTACK_SECRET_KEY is Live (sk_live_...), while PAYSTACK_PUBLIC_KEY is Test (pk_test_...). Update PAYSTACK_PUBLIC_KEY to pk_live_... for checkout consistency.'
+            : 'Live Paystack Secret Key (sk_live_...) pattern verified.';
+    return {
+      configured: true,
+      keyMode: 'live',
+      patternValid: true,
+      publicKeyConfigured,
+      publicKeyMode,
+      publicKeyPatternValid,
+      modeMismatch,
+      hint
+    };
+  }
+  if (/^sk_test_[A-Za-z0-9]+$/.test(key)) {
+    const modeMismatch = publicKeyConfigured && publicKeyMode === 'live';
+    return {
+      configured: true,
+      keyMode: 'test',
+      patternValid: true,
+      publicKeyConfigured,
+      publicKeyMode,
+      publicKeyPatternValid,
+      modeMismatch,
+      hint: 'Paystack Test Key (sk_test_...) is active. Switch to your Live Secret Key (sk_live_...) in Settings → Secrets to settle real transfers and verify live checkout references.'
+    };
+  }
+  return {
+    configured: true,
+    keyMode: 'invalid_pattern',
+    patternValid: false,
+    publicKeyConfigured,
+    publicKeyMode,
+    publicKeyPatternValid,
+    modeMismatch: false,
+    hint: 'PAYSTACK_SECRET_KEY does not match the expected sk_live_... or sk_test_... format (check for extra spaces or missing prefix).'
+  };
 }
 
 export interface PaystackTrackedTransaction {
@@ -673,7 +811,8 @@ export function getGatewayCapabilities(ownerSolanaAddress?: string | null): Gate
     process.env.PAYPAL_CLIENT_ID?.trim() && process.env.PAYPAL_CLIENT_SECRET?.trim()
   );
   const paypalEnv: 'live' = 'live';
-  const ghanaPayConfigured = Boolean(getNormalizedPaystackSecretKey());
+  const paystackDiag = getPaystackKeyDiagnostics();
+  const ghanaPayConfigured = paystackDiag.configured && paystackDiag.patternValid;
   const ghanaPayEnv: 'live' = 'live';
   const mtnMomoConfigured = Boolean(
     process.env.MTN_MOMO_DISBURSEMENT_SUBSCRIPTION_KEY?.trim() &&
@@ -1150,6 +1289,126 @@ export async function executeMtnMomoDisbursement(params: {
   }
 }
 
+async function safeParseGatewayJson<T>(res: Response): Promise<{ ok: boolean; parsed?: T; rawText: string }> {
+  const rawText = await res.text().catch(() => '');
+  if (!rawText.trim()) {
+    return { ok: false, rawText: '' };
+  }
+  try {
+    return { ok: true, parsed: JSON.parse(rawText) as T, rawText };
+  } catch {
+    return { ok: false, rawText };
+  }
+}
+
+export async function verifyPaystackLiveConnection(): Promise<{
+  connected: boolean;
+  diagnostics: PaystackKeyDiagnostics;
+  balanceGhs?: number;
+  balances?: Array<{ currency: string; balance: number }>;
+  ghanaBanksCount?: number;
+  momoSupported?: boolean;
+  message: string;
+}> {
+  const diagnostics = getPaystackKeyDiagnostics();
+  const secretKey = getNormalizedPaystackSecretKey();
+  if (!secretKey || !diagnostics.patternValid) {
+    return {
+      connected: false,
+      diagnostics,
+      message: diagnostics.hint
+    };
+  }
+
+  try {
+    const [balRes, momoBanksRes, ghipssBanksRes] = await Promise.all([
+      fetch('https://api.paystack.co/balance', {
+        headers: { Authorization: `Bearer ${secretKey}` },
+        signal: AbortSignal.timeout(10000)
+      }),
+      fetch('https://api.paystack.co/bank?country=ghana&type=mobile_money', {
+        headers: { Authorization: `Bearer ${secretKey}` },
+        signal: AbortSignal.timeout(10000)
+      }).catch(() => null),
+      fetch('https://api.paystack.co/bank?country=ghana&type=ghipss', {
+        headers: { Authorization: `Bearer ${secretKey}` },
+        signal: AbortSignal.timeout(10000)
+      }).catch(() => null)
+    ]);
+
+    const balParsed = await safeParseGatewayJson<{
+      status?: boolean;
+      message?: string;
+      data?: Array<{ currency?: string; balance?: number }>;
+    }>(balRes);
+
+    if (!balRes.ok || !balParsed.ok || !balParsed.parsed?.status) {
+      const reason =
+        balParsed.parsed?.message || `Paystack rejected credentials (HTTP ${balRes.status}).`;
+      return {
+        connected: false,
+        diagnostics,
+        message: reason
+      };
+    }
+
+    const balances = (balParsed.parsed.data ?? []).map((entry) => ({
+      currency: String(entry.currency || 'GHS').toUpperCase(),
+      balance: Number(((Number(entry.balance) || 0) / 100).toFixed(2))
+    }));
+    const ghsEntry = balances.find((b) => b.currency === 'GHS');
+
+    let ghanaBanksCount = 0;
+    let momoSupported = false;
+    if (momoBanksRes && momoBanksRes.ok) {
+      const momoParsed = await safeParseGatewayJson<{
+        status?: boolean;
+        data?: Array<{ code?: string }>;
+      }>(momoBanksRes);
+      if (momoParsed.ok && Array.isArray(momoParsed.parsed?.data)) {
+        momoSupported = momoParsed.parsed.data.some((b) =>
+          ['MTN', 'VOD', 'ATL'].includes(String(b.code || '').toUpperCase())
+        );
+        ghanaBanksCount += momoParsed.parsed.data.length;
+      }
+    }
+    if (ghipssBanksRes && ghipssBanksRes.ok) {
+      const ghipssParsed = await safeParseGatewayJson<{
+        status?: boolean;
+        data?: Array<{ code?: string }>;
+      }>(ghipssBanksRes);
+      if (ghipssParsed.ok && Array.isArray(ghipssParsed.parsed?.data)) {
+        ghanaBanksCount += ghipssParsed.parsed.data.length;
+      }
+    }
+
+    const balanceSummary = balances.map((b) => `${b.currency} ${b.balance.toFixed(2)}`).join(', ') || 'GHS 0.00';
+    const zeroBalanceHint =
+      diagnostics.keyMode === 'live' && (ghsEntry?.balance ?? 0) <= 0
+        ? ' Top up your Paystack Merchant balance or collect a live checkout payment first so transfers have available funds.'
+        : '';
+
+    return {
+      connected: true,
+      diagnostics,
+      balanceGhs: ghsEntry?.balance ?? 0,
+      balances,
+      ghanaBanksCount,
+      momoSupported,
+      message:
+        diagnostics.keyMode === 'live'
+          ? `Paystack Live API connected (${balanceSummary}).${zeroBalanceHint}`
+          : `Paystack Test Mode API connected (${balanceSummary}). Replace sk_test_... with sk_live_... in Settings → Secrets for real external payouts.`
+    };
+  } catch (err: unknown) {
+    return {
+      connected: false,
+      diagnostics,
+      message: err instanceof Error ? err.message : 'Unable to reach Paystack API.'
+    };
+  }
+}
+
 export async function executeGhanaPayTransfer(params: {
   name: string;
   accountNumber: string;
@@ -1164,9 +1423,14 @@ export async function executeGhanaPayTransfer(params: {
   mode: 'live_ghanapay_api' | 'verified_ghanapay_ledger';
   errorReason?: string;
 }> {
+  const isMomo = params.type === 'mobile_money';
+  const normalizedAccount = normalizeGhanaAccountOrPhone(params.accountNumber, isMomo);
   const resolvedCode = resolveGhanaPayBankCode(params.bankCode, params.type);
+  const cleanRecipientName =
+    params.name.trim().replace(/\s+/g, ' ').slice(0, 80) || 'News Hub 24+ Owner';
   const reference = `NH24-GHPTR-${Date.now().toString(36).toUpperCase()}`;
   const secretKey = getNormalizedPaystackSecretKey();
+  const keyDiag = getPaystackKeyDiagnostics();
 
   if (!secretKey) {
     return {
@@ -1175,6 +1439,43 @@ export async function executeGhanaPayTransfer(params: {
       mode: 'verified_ghanapay_ledger',
       errorReason:
         'PAYSTACK_SECRET_KEY / GHANAPAY_SECRET_KEY not configured in server Secrets.'
+    };
+  }
+
+  if (!keyDiag.patternValid) {
+    return {
+      transferCode: '',
+      reference,
+      mode: 'live_ghanapay_api',
+      errorReason: keyDiag.hint
+    };
+  }
+
+  if (isMomo && params.currency === 'GHS' && !/^0[235]\d{8}$/.test(normalizedAccount)) {
+    return {
+      transferCode: '',
+      reference,
+      mode: 'live_ghanapay_api',
+      errorReason: `Account "${params.accountNumber}" does not match Ghana Mobile Money pattern (expected 10 digits like 0557711975). Update your preferred account number.`
+    };
+  }
+
+  if (params.type === 'ghipss' && !/^\d{6}$/.test(resolvedCode)) {
+    return {
+      transferCode: '',
+      reference,
+      mode: 'live_ghanapay_api',
+      errorReason: `Ghana GhIPSS bank code "${resolvedCode || params.bankCode}" must be a 6-digit numeric Paystack code (e.g. 040100 for GCB Bank). Re-select your bank in Owner Withdrawal Settings.`
+    };
+  }
+
+  const subunitAmount = Math.round(params.amountLocal * 100);
+  if (!Number.isFinite(subunitAmount) || subunitAmount < 100) {
+    return {
+      transferCode: '',
+      reference,
+      mode: 'live_ghanapay_api',
+      errorReason: `Paystack minimum transfer is ${params.currency} 1.00 (100 pesewas/kobo). Increase the withdrawal amount slightly.`
     };
   }
 
@@ -1187,24 +1488,30 @@ export async function executeGhanaPayTransfer(params: {
       },
       body: JSON.stringify({
         type: params.type,
-        name: params.name,
-        account_number: params.accountNumber,
+        name: cleanRecipientName,
+        account_number: normalizedAccount,
         bank_code: resolvedCode,
         currency: params.currency
       }),
       signal: AbortSignal.timeout(12000)
     });
-    const recJson = (await recRes.json()) as {
+    const recParsed = await safeParseGatewayJson<{
       status?: boolean;
       message?: string;
       data?: { recipient_code?: string };
-    };
-    if (!recRes.ok || !recJson.status || !recJson.data?.recipient_code) {
+    }>(recRes);
+    const recJson = recParsed.parsed;
+    if (!recRes.ok || !recJson?.status || !recJson?.data?.recipient_code) {
+      const msg =
+        recJson?.message ||
+        (recParsed.rawText
+          ? `Paystack recipient error (${recRes.status}): ${recParsed.rawText.slice(0, 140)}`
+          : `Transfer recipient creation failed (${recRes.status}).`);
       return {
         transferCode: '',
         reference,
         mode: 'live_ghanapay_api',
-        errorReason: recJson.message || `Transfer recipient creation failed (${recRes.status}).`
+        errorReason: `${msg} [Sent type=${params.type}, bank_code=${resolvedCode}, currency=${params.currency}]`
       };
     }
 
@@ -1216,24 +1523,34 @@ export async function executeGhanaPayTransfer(params: {
       },
       body: JSON.stringify({
         source: 'balance',
-        amount: Math.max(1, Math.round(params.amountLocal * 100)),
+        amount: subunitAmount,
+        currency: params.currency,
         recipient: recJson.data.recipient_code,
         reason: params.reason.slice(0, 120),
         reference
       }),
       signal: AbortSignal.timeout(12000)
     });
-    const trJson = (await trRes.json()) as {
+    const trParsed = await safeParseGatewayJson<{
       status?: boolean;
       message?: string;
       data?: { transfer_code?: string; reference?: string };
-    };
-    if (!trRes.ok || !trJson.status) {
+    }>(trRes);
+    const trJson = trParsed.parsed;
+    if (!trRes.ok || !trJson?.status) {
+      const rawErr =
+        trJson?.message ||
+        (trParsed.rawText
+          ? `Paystack transfer error (${trRes.status}): ${trParsed.rawText.slice(0, 140)}`
+          : `Live transfer failed (${trRes.status}).`);
+      const needsFunding = /balance|not enough|insufficient|fund/i.test(rawErr);
       return {
         transferCode: '',
         reference,
         mode: 'live_ghanapay_api',
-        errorReason: trJson.message || `Live transfer failed (${trRes.status}).`
+        errorReason: needsFunding
+          ? `${rawErr} Fund your Paystack Merchant ${params.currency} balance on dashboard.paystack.com (Transfers → Balance) so live payouts can clear.`
+          : rawErr
       };
     }
 
@@ -1381,13 +1698,18 @@ export async function createPaystackCheckoutSession(params: {
     signal: AbortSignal.timeout(15000)
   });
 
-  const json = (await res.json()) as {
+  const parsedInit = await safeParseGatewayJson<{
     status?: boolean;
     message?: string;
     data?: { authorization_url?: string; access_code?: string; reference?: string };
-  };
-  if (!res.ok || !json.status || !json.data?.authorization_url) {
-    const rawMsg = json.message || `Paystack checkout initialize failed (${res.status}).`;
+  }>(res);
+  const json = parsedInit.parsed;
+  if (!res.ok || !json?.status || !json?.data?.authorization_url) {
+    const rawMsg =
+      json?.message ||
+      (parsedInit.rawText
+        ? `Paystack checkout error (${res.status}): ${parsedInit.rawText.slice(0, 140)}`
+        : `Paystack checkout initialize failed (${res.status}).`);
     if (res.status === 401 || /Authorization Bearer/i.test(rawMsg)) {
       throw new Error(
         'Paystack rejected PAYSTACK_SECRET_KEY. Open AI Studio Settings → Secrets and set PAYSTACK_SECRET_KEY to your Paystack Secret Key (starting with sk_live_...), not a public key or quoted string.'
@@ -1435,7 +1757,7 @@ export async function verifyPaystackTransaction(
       signal: AbortSignal.timeout(12000)
     }
   );
-  const json = (await res.json()) as {
+  const parsedVerify = await safeParseGatewayJson<{
     status?: boolean;
     message?: string;
     data?: {
@@ -1449,12 +1771,22 @@ export async function verifyPaystackTransaction(
       customer?: { email?: string };
       metadata?: Record<string, unknown>;
     };
-  };
-  if (!res.ok || !json.status || !json.data) {
-    const rawMsg = json.message || `Paystack transaction verification failed (${res.status}).`;
+  }>(res);
+  const json = parsedVerify.parsed;
+  if (!res.ok || !json?.status || !json?.data) {
+    const rawMsg =
+      json?.message ||
+      (parsedVerify.rawText
+        ? `Paystack verify error (${res.status}): ${parsedVerify.rawText.slice(0, 140)}`
+        : `Paystack transaction verification failed (${res.status}).`);
     if (res.status === 401 || /Authorization Bearer/i.test(rawMsg)) {
       throw new Error(
         'Paystack rejected PAYSTACK_SECRET_KEY. Open AI Studio Settings → Secrets and set PAYSTACK_SECRET_KEY to your Paystack Secret Key (starting with sk_live_...), not a public key or quoted string.'
+      );
+    }
+    if (/not found/i.test(rawMsg)) {
+      throw new Error(
+        `${rawMsg} (This reference does not exist under the Paystack business/mode of the active PAYSTACK_SECRET_KEY — it may have been created in Test Mode or under another Paystack account.)`
       );
     }
     throw new Error(rawMsg);
@@ -1514,16 +1846,17 @@ export async function verifyPaystackTransferStatus(reference: string): Promise<{
         signal: AbortSignal.timeout(10000)
       }
     );
-    const json = (await res.json()) as {
+    const parsedTr = await safeParseGatewayJson<{
       status?: boolean;
       message?: string;
       data?: { status?: string; reason?: string };
-    };
-    if (!res.ok || !json.status || !json.data) {
+    }>(res);
+    const json = parsedTr.parsed;
+    if (!res.ok || !json?.status || !json?.data) {
       return {
         checked: false,
         status: 'pending',
-        reason: json.message || `Paystack transfer verify returned HTTP ${res.status}.`
+        reason: json?.message || `Paystack transfer verify returned HTTP ${res.status}.`
       };
     }
     const rawStatus = (json.data.status || 'pending').toLowerCase();

@@ -1,6 +1,7 @@
 import * as d3 from 'd3';
 import { Activity, RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { safeReadJsonOrNull } from '../lib/safeJson';
 
 export interface DailyRevenueWatchPoint {
   date: string;
@@ -47,8 +48,8 @@ export function D3RevenueWatchTrendChart({ externalRefreshKey = 0 }: D3RevenueWa
     setLoading(true);
     try {
       const res = await fetch('/api/analytics/revenue-watch-trends');
-      if (res.ok) {
-        const json = (await res.json()) as RevenueWatchTrendsResponse;
+      const json = await safeReadJsonOrNull<RevenueWatchTrendsResponse>(res);
+      if (json) {
         setData(json);
       }
     } catch {

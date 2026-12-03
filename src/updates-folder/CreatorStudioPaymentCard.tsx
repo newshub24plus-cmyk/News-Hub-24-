@@ -15,6 +15,7 @@ import {
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import type { NewsArticle } from '../data/newsData';
 import type { AfricaFxRates, MonetizationSummary, MonetizationTransaction } from './PaymentModal';
+import { safeReadJson } from '../lib/safeJson';
 
 interface CreatorStudioPaymentOption {
   rank: number;
@@ -210,10 +211,10 @@ export function CreatorStudioPaymentCard({
         fetch('/api/creator-earnings/overview')
       ]);
       if (studioRes.ok) {
-        setStudio((await studioRes.json()) as CreatorStudioResponse);
+        setStudio(await safeReadJson<CreatorStudioResponse>(studioRes));
       }
       if (earningsRes.ok) {
-        setEarnings((await earningsRes.json()) as CreatorEarningsOverviewResponse);
+        setEarnings(await safeReadJson<CreatorEarningsOverviewResponse>(earningsRes));
       }
     } catch {
       // Preserve last snapshot cleanly
@@ -254,7 +255,7 @@ export function CreatorStudioPaymentCard({
     setClaiming(true);
     try {
       const res = await fetch('/api/creator-earnings/claim-to-treasury', { method: 'POST' });
-      const data = await res.json();
+      const data = await safeReadJson(res);
       if (!res.ok) throw new Error(data.error || 'Could not claim creator earnings.');
       if (data.creatorEarnings) setEarnings(data.creatorEarnings as CreatorEarningsOverviewResponse);
       setFeedback({ type: 'success', text: data.message as string });
@@ -306,7 +307,7 @@ export function CreatorStudioPaymentCard({
           idempotencyKey
         })
       });
-      const data = await res.json();
+      const data = await safeReadJson(res);
       if (!res.ok) throw new Error(data.error || 'Unable to withdraw Creator Studio account balance.');
       if (data.creatorEarnings) {
         setEarnings(data.creatorEarnings as CreatorEarningsOverviewResponse);
@@ -365,7 +366,7 @@ export function CreatorStudioPaymentCard({
           premiumViewer: engagePremium
         })
       });
-      const data = await res.json();
+      const data = await safeReadJson(res);
       if (!res.ok) throw new Error(data.error || 'Failed to record engagement metrics.');
       if (data.creatorEarnings) setEarnings(data.creatorEarnings as CreatorEarningsOverviewResponse);
       setFeedback({ type: 'success', text: data.message as string });
@@ -403,7 +404,7 @@ export function CreatorStudioPaymentCard({
           messageNote: messageNote.trim() || undefined
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson<any>(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not settle creator support.');
       }
@@ -794,6 +795,7 @@ export function CreatorStudioPaymentCard({
       {activeTab === 'engagement' && (
         <form
           onSubmit={handleRecordEngagement}
+          noValidate
           className="p-5 bg-white dark:bg-[#141413] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-4 text-xs"
         >
           <div className="flex items-center gap-2 pb-3 border-b border-[#E5E2DC] dark:border-[#2C2A26]">

@@ -25,6 +25,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { NewsArticle, VideoReelItem } from '../data/newsData';
 import { calculateEstimatedReadTime } from '../utils/readingTime';
+import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 import { EditorialImage } from './EditorialImage';
 
 export type ModalReactionKind =
@@ -466,7 +467,7 @@ export function ArticleModal({
           frequency: 'instant'
         })
       });
-      const payload = (await res.json()) as { message?: string; error?: string };
+      const payload = await safeReadJson<{ message?: string; error?: string }>(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not subscribe right now.');
       }
@@ -640,7 +641,7 @@ export function ArticleModal({
                     customNote: 'Shared to linked Facebook creator account for monetized referral traffic'
                   })
                 })
-                  .then((res) => (res.ok ? res.json() : null))
+                  .then((res) => safeReadJsonOrNull(res))
                   .then(() => {
                     setSyndicateFeedback('Shared to linked Facebook account with monetized referral tracking.');
                     window.setTimeout(() => setSyndicateFeedback(null), 4000);

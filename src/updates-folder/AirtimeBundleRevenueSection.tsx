@@ -19,6 +19,7 @@ import {
 } from '../lib/firebase';
 import type { OwnerWithdrawalMethod } from './OwnerWithdrawalSection';
 import type { RevenueChannel } from './VideoReelsHubSection';
+import { safeReadJson } from '../lib/safeJson';
 
 export interface CarrierBundleRateProfile {
   code: string;
@@ -205,7 +206,7 @@ export function AirtimeBundleRevenueSection({
       if (!res.ok) {
         throw new Error('Could not load airtime bundle telemetry.');
       }
-      const data = (await res.json()) as AirtimeBundleSummaryResponse;
+      const data = await safeReadJson<AirtimeBundleSummaryResponse>(res);
       setSummary(data);
     } catch (err: unknown) {
       setLoadError(err instanceof Error ? err.message : 'Unable to reach airtime conversion ledger.');
@@ -354,7 +355,7 @@ export function AirtimeBundleRevenueSection({
           methodId: selectedMethodId || undefined
         })
       });
-      const payload = await res.json();
+      const payload = await safeReadJson<any>(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Unable to convert pending publication bundles.');
       }
@@ -411,7 +412,7 @@ export function AirtimeBundleRevenueSection({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payloadBody)
         });
-        const json = await res.json();
+        const json = await safeReadJson<any>(res);
         if (!res.ok) {
           throw new Error(json.error || 'Could not meter publication bundle session.');
         }
@@ -433,7 +434,7 @@ export function AirtimeBundleRevenueSection({
             methodId: selectedMethodId || undefined
           })
         });
-        const json = await res.json();
+        const json = await safeReadJson<any>(res);
         if (!res.ok) {
           throw new Error(json.error || 'Could not convert publication bundle spend.');
         }
@@ -790,7 +791,7 @@ export function AirtimeBundleRevenueSection({
               </div>
             ) : (
               /* Tab B: Direct Publication Watch & Airtime Bundle Converter */
-              <form onSubmit={handleFormSubmit} className="space-y-5">
+              <form noValidate onSubmit={handleFormSubmit} className="space-y-5">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="sm:col-span-2">
                     <label

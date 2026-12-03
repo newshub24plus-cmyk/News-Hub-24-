@@ -4,6 +4,7 @@ import type { NewsArticle } from '../data/newsData';
 import type { CreatorProfileDashboardResponse } from './CreatorProfileDashboardSection';
 import { D3RevenueWatchTrendChart } from './D3RevenueWatchTrendChart';
 import { RechartsRevenueAudienceSection } from './RechartsRevenueAudienceSection';
+import { safeReadJson } from '../lib/safeJson';
 
 export type AnalyticsTimeframe = 'day' | 'week' | 'month' | 'annual';
 
@@ -130,7 +131,7 @@ export function PerformanceDashboardSection({
         throw new Error(`Analytics request failed (HTTP ${response.status}).`);
       }
 
-      const freshAnalytics = (await response.json()) as AnalyticsResponse;
+      const freshAnalytics = await safeReadJson<AnalyticsResponse>(response);
       const seriesPoints = freshAnalytics.series?.[timeframe] ?? [];
       const dateStamp = new Date().toISOString().slice(0, 10);
 

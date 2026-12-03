@@ -27,6 +27,7 @@ import {
   syncCrossPlatformSyndicationToFirestore,
   syncPostReactionToFirestore
 } from '../lib/firebase';
+import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 export type PostReactionKind =
   | 'insightful'
@@ -376,7 +377,7 @@ export function CommunityEngagementSection({
           verifiedMember: Boolean(currentUser?.emailVerified)
         })
       });
-      const data = await res.json();
+      const data = await safeReadJson<CommunitySnapshotResponse & { follower?: CommunityFollowerRecord; message?: string; error?: string }>(res);
       if (!res.ok) {
         throw new Error(data.error || 'Could not join community.');
       }
@@ -414,9 +415,9 @@ export function CommunityEngagementSection({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ followerId })
       });
-      const data = await res.json();
-      if (!res.ok) return;
-      onCommunityUpdated(data as CommunitySnapshotResponse);
+      const data = await safeReadJsonOrNull<CommunitySnapshotResponse & { message?: string }>(res);
+      if (!res.ok || !data) return;
+      onCommunityUpdated(data);
       setFollowMessage({ type: 'success', text: data.message as string });
     } catch {
       // Ignore transient toggle error
@@ -443,7 +444,7 @@ export function CommunityEngagementSection({
           body: commentBody.trim()
         })
       });
-      const data = await res.json();
+      const data = await safeReadJson<CommunitySnapshotResponse & { message?: string; error?: string }>(res);
       if (!res.ok) {
         throw new Error(data.error || 'Comment rejected by healthy discourse moderation.');
       }
@@ -466,8 +467,8 @@ export function CommunityEngagementSection({
         method: 'POST'
       });
       if (!res.ok) return;
-      const data = (await res.json()) as CommunitySnapshotResponse;
-      onCommunityUpdated(data);
+      const data = await safeReadJsonOrNull<CommunitySnapshotResponse>(res);
+      if (data) onCommunityUpdated(data);
     } catch {
       // Ignore transient error
     }
@@ -489,7 +490,7 @@ export function CommunityEngagementSection({
           ownerUid: currentUser?.uid ?? 'reader'
         })
       });
-      const data = await res.json();
+      const data = await safeReadJson<CommunitySnapshotResponse & { reaction?: PostReactionEvent; message?: string; error?: string }>(res);
       if (!res.ok) {
         throw new Error(data.error || 'Could not record post reaction.');
       }
@@ -532,7 +533,7 @@ export function CommunityEngagementSection({
           batchCount: gatherCount
         })
       });
-      const data = await res.json();
+      const data = await safeReadJson<CommunitySnapshotResponse & { message?: string; error?: string }>(res);
       if (!res.ok) {
         throw new Error(data.error || 'Could not generate reactions across platforms.');
       }
@@ -567,7 +568,7 @@ export function CommunityEngagementSection({
           })
         }
       );
-      const data = await res.json();
+      const data = await safeReadJson<CommunitySnapshotResponse & { syndication?: CrossPlatformSyndicationRecord; message?: string; error?: string }>(res);
       if (!res.ok) {
         throw new Error(data.error || 'Cross-platform publication failed.');
       }
@@ -762,6 +763,7 @@ export function CommunityEngagementSection({
             {/* Left Column: Follow Form + Geographic Footprint */}
             <div className="lg:col-span-5 space-y-6">
               <form
+                noValidate
                 onSubmit={handleFollowSubmit}
                 className="p-6 bg-[#FBF9F5] dark:bg-[#191816] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-4"
               >
@@ -1007,7 +1009,7 @@ export function CommunityEngagementSection({
                   </span>
                 </div>
 
-                <form onSubmit={handleCommentSubmit} className="space-y-3">
+                <form noValidate onSubmit={handleCommentSubmit} className="space-y-3">
                   <div>
                     <label
                       htmlFor="nh-comment-article"
@@ -1225,6 +1227,7 @@ export function CommunityEngagementSection({
 
               {/* Generate Cross-Platform Post Reactions Batch */}
               <form
+                noValidate
                 onSubmit={handleGatherBatchReactions}
                 className="p-6 bg-[#FBF9F5] dark:bg-[#191816] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-4"
               >
@@ -1397,6 +1400,7 @@ export function CommunityEngagementSection({
         {activeTab === 'syndicate' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
             <form
+              noValidate
               onSubmit={handleSyndicateStory}
               className="lg:col-span-5 p-6 bg-[#FBF9F5] dark:bg-[#191816] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-4"
             >

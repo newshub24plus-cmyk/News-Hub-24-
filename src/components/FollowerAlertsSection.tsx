@@ -7,6 +7,7 @@ import {
   syncFollowerEmailSubscriptionToFirestore,
   type TargetContinentFirestore
 } from '../lib/firebase';
+import { safeReadJson } from '../lib/safeJson';
 
 export interface AlertStatusSummary {
   subscriberCount: number;
@@ -84,7 +85,7 @@ export function FollowerAlertsSection({
           frequency
         })
       });
-      const payload = (await res.json()) as {
+      const payload = await safeReadJson<{
         message?: string;
         error?: string;
         subscription?: {
@@ -95,7 +96,7 @@ export function FollowerAlertsSection({
           status: 'active' | 'unsubscribed';
         };
         status?: AlertStatusSummary;
-      };
+      }>(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Could not save story alert subscription.');
       }
@@ -139,7 +140,7 @@ export function FollowerAlertsSection({
           })
         });
         if (netRes.ok) {
-          const netPayload = (await netRes.json()) as {
+          const netPayload = await safeReadJson<{
             follower?: {
               id: string;
               displayName: string;
@@ -152,7 +153,7 @@ export function FollowerAlertsSection({
               status: 'following' | 'paused';
               verifiedMember: boolean;
             };
-          };
+          }>(netRes);
           if (auth.currentUser?.emailVerified && netPayload.follower) {
             void syncContinentalFollowerToFirestore(auth.currentUser, netPayload.follower).catch(() => {});
           }
