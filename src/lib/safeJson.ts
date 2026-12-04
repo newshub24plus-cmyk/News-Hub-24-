@@ -42,8 +42,6 @@ export async function purgeApiServiceWorkerCaches(): Promise<void> {
   }
 }
 
-let apiFetchGuardInstalled = false;
-
 function buildSyntheticJsonErrorResponse(
   status: number,
   error: string,
@@ -89,140 +87,210 @@ function appendCacheBuster(urlObj: URL): string {
   return `${next.pathname}${next.search}${next.hash}`;
 }
 
+const nativeWindowFetch: typeof window.fetch | null =
+  typeof window !== 'undefined' && typeof window.fetch === 'function'
+    ? window.fetch.bind(window)
+    : null;
+
+let apiFetchGuardInstalled = false;
+
 /**
- * Normalizes same-origin `/api/*` fetch requests to send `Accept: application/json`,
- * bypass browser/SW HTML cache poisoning, retry idempotent GETs if an HTML page
- * is returned, and surface clean JSON errors instead of raw HTML HTTP 200 payloads.
+ * Core API-safe fetch wrapper:
+ * - Sends `Accept: application/json` and `X-Requested-With: XMLHttpRequest` (signals Cloud Run/IAP proxies never to redirect AJAX calls to HTTP 200 HTML).
+ * - Enforces `cache: 'no-store'` and `credentials: 'same-origin'` on same-origin `/api/*` requests.
+ * - Purges Service Worker `/api/*` caches and automatically retries once if an HTML interstitial is received.
+ * - Diagnoses IAP/session expiry cleanly via `/api/health` and always returns structured JSON on HTML blocks.
+ */
+export async function apiFetch(
+  input: RequestInfo | URL,
+  init?: RequestInit
+): Promise<Response> {
+  if (!nativeWindowFetch) {
+    throw new Error('Fetch API is unavailable in this environment.');
+  }
+
+  let rawUrl: string;
+  if (typeof input === 'string') {
+    rawUrl = input;
+  } else if (input instanceof URL) {
+    rawUrl = input.toString();
+  } else {
+    rawUrl = input.url;
+  }
+
+  // Only intercept same-origin /api/* calls (and normalize accidental //api/... double slashes)
+  let resolvedUrl: URL | null = null;
+  try {
+    const normalizedInput = rawUrl.startsWith('//api')
+      ? rawUrl.replace(/^\/{2,}/, '/')
+      : rawUrl;
+    resolvedUrl = new URL(normalizedInput, window.location.origin);
+  } catch {
+    resolvedUrl = null;
+  }
+
+  const isSameOriginApi =
+    resolvedUrl !== null &&
+    resolvedUrl.origin === window.location.origin &&
+    /^\/+api(?:\/|$)/i.test(resolvedUrl.pathname);
+
+  if (!isSameOriginApi || !resolvedUrl) {
+    return nativeWindowFetch(input, init);
+  }
+
+  resolvedUrl.pathname = resolvedUrl.pathname.replace(/^\/{2,}/, '/');
+
+  // Leave SSE event streams untouched
+  if (resolvedUrl.pathname.toLowerCase() === '/api/notifications/stream') {
+    return nativeWindowFetch(input, init);
+  }
+
+  const method = (
+    init?.method ||
+    (input instanceof Request ? input.method : 'GET')
+  ).toUpperCase();
+
+  const headers = new Headers(
+    init?.headers ?? (input instanceof Request ? input.headers : undefined)
+  );
+  if (!headers.has('accept')) {
+    headers.set('Accept', 'application/json, text/plain;q=0.9');
+  }
+  if (!headers.has('x-requested-with')) {
+    headers.set('X-Requested-With', 'XMLHttpRequest');
+  }
+
+  const normalizedPathAndQuery = `${resolvedUrl.pathname}${resolvedUrl.search}${resolvedUrl.hash}`;
+  const requestInit: RequestInit = {
+    ...init,
+    headers,
+    credentials: init?.credentials ?? (input instanceof Request ? input.credentials : 'same-origin'),
+    cache: init?.cache ?? 'no-store'
+  };
+
+  const requestTarget: RequestInfo | URL =
+    input instanceof Request ? new Request(normalizedPathAndQuery, input) : normalizedPathAndQuery;
+
+  const firstResponse = await nativeWindowFetch(requestTarget, requestInit);
+  const firstWasHtml = await isHtmlResponse(firstResponse);
+
+  if (!firstWasHtml) {
+    return firstResponse;
+  }
+
+  // An HTML page was returned (meaning a proxy, SW cache, or IAP interstitial intercepted the call—Express handler never returned JSON).
+  await purgeApiServiceWorkerCaches();
+
+  const canRetryBodySafely =
+    !(input instanceof Request) &&
+    (method === 'GET' ||
+      method === 'HEAD' ||
+      typeof init?.body === 'undefined' ||
+      typeof init?.body === 'string');
+
+  if (canRetryBodySafely) {
+    const retryHeaders = new Headers(headers);
+    retryHeaders.set('Cache-Control', 'no-cache');
+    retryHeaders.set('Pragma', 'no-cache');
+    retryHeaders.set('X-Requested-With', 'XMLHttpRequest');
+    const retryUrl =
+      method === 'GET' || method === 'HEAD'
+        ? appendCacheBuster(resolvedUrl)
+        : normalizedPathAndQuery;
+
+    const retryResponse = await nativeWindowFetch(retryUrl, {
+      ...requestInit,
+      headers: retryHeaders,
+      credentials: 'include',
+      cache: 'no-store'
+    });
+    if (!(await isHtmlResponse(retryResponse))) {
+      return retryResponse;
+    }
+  }
+
+  // Probe /api/health to distinguish session/IAP expiration vs endpoint-specific HTML response
+  let previewSessionExpired = false;
+  try {
+    const healthProbe = await nativeWindowFetch(`/api/health?_nh_rt=${Date.now()}`, {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store',
+      headers: {
+        Accept: 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+        'Cache-Control': 'no-cache'
+      },
+      signal: AbortSignal.timeout(2500)
+    });
+    if (await isHtmlResponse(healthProbe)) {
+      previewSessionExpired = true;
+    }
+  } catch {
+    // Network probe failed; fall through to clean JSON error
+  }
+
+  if (previewSessionExpired) {
+    return buildSyntheticJsonErrorResponse(
+      401,
+      'Preview session expired and the gateway returned an HTML page instead of JSON. Reload the page to refresh your session.',
+      { sessionExpired: true, httpStatusObserved: firstResponse.status }
+    );
+  }
+
+  return buildSyntheticJsonErrorResponse(
+    502,
+    `Session or endpoint returned an HTML page instead of JSON (HTTP ${firstResponse.status}). Reload the page and try again.`,
+    { htmlResponseBlocked: true, httpStatusObserved: firstResponse.status, path: resolvedUrl.pathname }
+  );
+}
+
+/**
+ * Installs `apiFetch` globally as `window.fetch` using descriptor-safe `Object.defineProperty`
+ * across both `window` and `Window.prototype`, never throwing even when `fetch` is frozen.
  */
 export function installGlobalApiFetchGuard(): void {
-  if (apiFetchGuardInstalled || typeof window === 'undefined' || typeof window.fetch !== 'function') {
+  if (apiFetchGuardInstalled || typeof window === 'undefined' || !nativeWindowFetch) {
     return;
   }
-  apiFetchGuardInstalled = true;
 
-  const nativeFetch = window.fetch.bind(window);
+  const guardedFetch: typeof window.fetch = (input, init) => apiFetch(input, init);
 
-  window.fetch = async function guardedFetch(
-    input: RequestInfo | URL,
-    init?: RequestInit
-  ): Promise<Response> {
-    let rawUrl: string;
-    if (typeof input === 'string') {
-      rawUrl = input;
-    } else if (input instanceof URL) {
-      rawUrl = input.toString();
-    } else {
-      rawUrl = input.url;
+  try {
+    const proto = Object.getPrototypeOf(window);
+    const ownDesc = Object.getOwnPropertyDescriptor(window, 'fetch');
+    const protoDesc = proto ? Object.getOwnPropertyDescriptor(proto, 'fetch') : undefined;
+    const desc = ownDesc ?? protoDesc;
+
+    if (!desc || desc.writable) {
+      window.fetch = guardedFetch;
+      apiFetchGuardInstalled = true;
+      return;
     }
 
-    // Only intercept same-origin /api/* calls (and normalize accidental //api/... double slashes)
-    let resolvedUrl: URL | null = null;
-    try {
-      const normalizedInput = rawUrl.startsWith('//api')
-        ? rawUrl.replace(/^\/{2,}/, '/')
-        : rawUrl;
-      resolvedUrl = new URL(normalizedInput, window.location.origin);
-    } catch {
-      resolvedUrl = null;
-    }
-
-    const isSameOriginApi =
-      resolvedUrl !== null &&
-      resolvedUrl.origin === window.location.origin &&
-      /^\/+api(?:\/|$)/i.test(resolvedUrl.pathname);
-
-    if (!isSameOriginApi || !resolvedUrl) {
-      return nativeFetch(input, init);
-    }
-
-    // Normalize path if accidental leading double slashes were passed
-    resolvedUrl.pathname = resolvedUrl.pathname.replace(/^\/{2,}/, '/');
-
-    // Leave SSE event streams untouched
-    if (resolvedUrl.pathname.toLowerCase() === '/api/notifications/stream') {
-      return nativeFetch(input, init);
-    }
-
-    const method = (
-      init?.method ||
-      (input instanceof Request ? input.method : 'GET')
-    ).toUpperCase();
-
-    const headers = new Headers(
-      init?.headers ?? (input instanceof Request ? input.headers : undefined)
-    );
-    if (!headers.has('accept')) {
-      headers.set('Accept', 'application/json, text/plain;q=0.9');
-    }
-
-    const normalizedPathAndQuery = `${resolvedUrl.pathname}${resolvedUrl.search}${resolvedUrl.hash}`;
-    const requestInit: RequestInit = {
-      ...init,
-      headers,
-      credentials: init?.credentials ?? (input instanceof Request ? input.credentials : 'same-origin'),
-      cache: init?.cache ?? 'no-store'
-    };
-
-    const requestTarget: RequestInfo | URL =
-      input instanceof Request ? new Request(normalizedPathAndQuery, input) : normalizedPathAndQuery;
-
-    const firstResponse = await nativeFetch(requestTarget, requestInit);
-    if (!(await isHtmlResponse(firstResponse))) {
-      return firstResponse;
-    }
-
-    // Purge any stale /api/* entries from Service Worker / Cache Storage
-    await purgeApiServiceWorkerCaches();
-
-    // Retry idempotent GET/HEAD requests once with explicit cache bypass
-    if ((method === 'GET' || method === 'HEAD') && !(input instanceof Request)) {
-      const retryHeaders = new Headers(headers);
-      retryHeaders.set('Cache-Control', 'no-cache');
-      retryHeaders.set('Pragma', 'no-cache');
-      const retryResponse = await nativeFetch(appendCacheBuster(resolvedUrl), {
-        ...requestInit,
-        headers: retryHeaders,
-        cache: 'no-store'
+    if (desc.configurable) {
+      Object.defineProperty(window, 'fetch', {
+        value: guardedFetch,
+        writable: true,
+        configurable: true,
+        enumerable: desc.enumerable ?? true
       });
-      if (!(await isHtmlResponse(retryResponse))) {
-        return retryResponse;
-      }
+      apiFetchGuardInstalled = true;
+      return;
     }
 
-    // Diagnose whether the preview/proxy session itself expired by probing /api/health
-    let previewSessionExpired = false;
-    try {
-      const healthProbe = await nativeFetch(`/api/health?_nh_rt=${Date.now()}`, {
-        method: 'GET',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        headers: {
-          Accept: 'application/json',
-          'Cache-Control': 'no-cache'
-        },
-        signal: AbortSignal.timeout(2500)
+    if (proto && protoDesc?.configurable) {
+      Object.defineProperty(proto, 'fetch', {
+        value: guardedFetch,
+        writable: true,
+        configurable: true,
+        enumerable: protoDesc.enumerable ?? true
       });
-      if (await isHtmlResponse(healthProbe)) {
-        previewSessionExpired = true;
-      }
-    } catch {
-      // Network probe failed; keep generic HTML-instead-of-JSON diagnosis
+      apiFetchGuardInstalled = true;
     }
-
-    if (previewSessionExpired) {
-      return buildSyntheticJsonErrorResponse(
-        401,
-        'Preview session expired and returned an HTML page instead of JSON. Reload the page to refresh your session.',
-        { sessionExpired: true, httpStatusObserved: firstResponse.status }
-      );
-    }
-
-    return buildSyntheticJsonErrorResponse(
-      502,
-      `Session or endpoint returned an HTML page instead of JSON (HTTP ${firstResponse.status}). Reload the page and try again.`,
-      { htmlResponseBlocked: true, httpStatusObserved: firstResponse.status }
-    );
-  };
+  } catch {
+    // Host browser/sandbox froze window.fetch; critical callers still use apiFetch() directly
+  }
 }
 
 export async function safeReadJson<T = Record<string, any>>(res: Response): Promise<T> {

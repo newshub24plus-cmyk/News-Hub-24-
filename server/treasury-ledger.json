@@ -17,7 +17,7 @@
       "category": "liability",
       "currency": "USD",
       "apyPercent": 0,
-      "balanceUsd": 29.91,
+      "balanceUsd": 2136.88,
       "description": "Withdrawable owner, YouTube/TikTok creator, and partner earnings liability."
     },
     "PLATFORM_RESERVE_USD": {
@@ -84,17 +84,17 @@
   "entries": [],
   "lastAudit": {
     "status": "balanced",
-    "checkedAt": "2026-12-04T14:54:20.291Z",
+    "checkedAt": "2026-12-04T15:26:49.732Z",
     "totalDebitsUsd": 2852.01,
-    "totalCreditsUsd": 29.91,
+    "totalCreditsUsd": 2136.88,
     "sandboxEntriesDetected": 0,
-    "unreconciledDeltaUsd": 2822.1,
+    "unreconciledDeltaUsd": 715.13,
     "pendingPayoutMatchDeltaUsd": 0,
     "checksPassed": 4,
     "checksTotal": 4,
     "notes": [
       "Zero sandbox or demo ledger entries detected.",
-      "100%+ creator payout liquidity coverage verified ($2852.01 assets vs $29.91 payable).",
+      "100%+ creator payout liquidity coverage verified ($2852.01 assets vs $2136.88 payable).",
       "Treasury yield allocation weights balanced at exactly 100%.",
       "Live production settlement enforcement active across all payment rails."
     ]

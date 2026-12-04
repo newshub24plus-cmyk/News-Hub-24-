@@ -9,13 +9,19 @@ installGlobalApiFetchGuard();
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     const host = window.location.hostname.toLowerCase();
-    const isDevPreview =
-      host.startsWith('ais-dev-') || host === 'localhost' || host === '127.0.0.1';
+    const isStandalonePwa =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(display-mode: standalone)').matches;
+    const isHostedPreviewOrLocal =
+      host.startsWith('ais-dev-') ||
+      host.startsWith('ais-pre-') ||
+      host === 'localhost' ||
+      host === '127.0.0.1';
 
     void purgeApiServiceWorkerCaches();
 
-    if (isDevPreview) {
-      // Unregister stale SW registrations on dev preview hosts so Vite live modules and /api/* responses are never stale-cached
+    if (isHostedPreviewOrLocal && !isStandalonePwa) {
+      // Unregister stale service workers on Cloud Run / AI Studio preview hosts so IAP/session rotation and Vite modules never serve cached HTML
       navigator.serviceWorker
         .getRegistrations()
         .then((regs) => Promise.all(regs.map((reg) => reg.unregister())))

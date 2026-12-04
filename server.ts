@@ -4007,6 +4007,10 @@ async function startServer() {
   // Allow Base44 app origins & API consumers to fetch live official website feeds, APIs, and APK metadata
   app.use((req, res, next) => {
     const origin = req.headers.origin;
+    const isApiOrRss =
+      req.path === '/api' ||
+      req.path.startsWith('/api/') ||
+      req.path === '/rss.xml';
     if (
       origin &&
       (origin.endsWith('.base44.app') ||
@@ -4015,13 +4019,29 @@ async function startServer() {
         origin === motherAppState.motherOrigin)
     ) {
       res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Vary', 'Origin');
+      res.setHeader('Vary', 'Origin, Accept, X-Requested-With');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-api-key');
-    } else if (req.path === '/api' || req.path.startsWith('/api/') || req.path === '/rss.xml') {
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, x-api-key, X-Requested-With, Cache-Control, Pragma'
+      );
+    } else if (isApiOrRss) {
       res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Vary', 'Origin, Accept, X-Requested-With');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-api-key');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, x-api-key, X-Requested-With, Cache-Control, Pragma'
+      );
+    }
+    if (
+      (req.path === '/api' || req.path.startsWith('/api/')) &&
+      req.path !== '/api/notifications/stream'
+    ) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+      res.setHeader('Surrogate-Control', 'no-store');
     }
     if (req.method === 'OPTIONS') {
       res.sendStatus(204);
@@ -21015,8 +21035,17 @@ async function startServer() {
   });
 
   const isApiRequestPath = (req: Request): boolean => {
-    const p = (req.path || '').replace(/^\/{2,}/, '/').toLowerCase();
-    const orig = (req.originalUrl || req.url || '').split('?')[0].replace(/^\/{2,}/, '/').toLowerCase();
+    const normalize = (raw: string): string => {
+      let decoded = raw;
+      try {
+        decoded = decodeURIComponent(raw);
+      } catch {
+        decoded = raw;
+      }
+      return decoded.split('?')[0].replace(/^\/{2,}/, '/').trim().toLowerCase();
+    };
+    const p = normalize(req.path || '');
+    const orig = normalize(req.originalUrl || req.url || '');
     return p === '/api' || p.startsWith('/api/') || orig === '/api' || orig.startsWith('/api/');
   };
 
@@ -21090,7 +21119,16 @@ async function startServer() {
     });
   } else {
     const distDir = path.join(__dirname, 'dist');
-    app.use(express.static(distDir));
+    const staticMiddleware = express.static(distDir);
+    app.use((req: Request, res: Response, next: express.NextFunction) => {
+      if (isApiRequestPath(req)) {
+        res.status(404).json({
+          error: `API endpoint not found (${req.method} ${req.originalUrl}).`
+        });
+        return;
+      }
+      staticMiddleware(req, res, next);
+    });
     app.get('*', (req: Request, res: Response) => {
       if (isApiRequestPath(req)) {
         res.status(404).json({ error: `API endpoint not found (${req.method} ${req.originalUrl}).` });

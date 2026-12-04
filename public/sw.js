@@ -1,4 +1,4 @@
-const CACHE_NAME = 'nh24-standalone-2026.5';
+const CACHE_NAME = 'nh24-standalone-2026.6';
 const STATIC_ASSETS = [
   '/manifest.webmanifest',
   '/icon.svg',
@@ -8,7 +8,7 @@ const STATIC_ASSETS = [
   '/apple-touch-icon.png'
 ];
 
-// Read-only public news endpoints safe for offline reading cache (JSON only)
+// Read-only public news endpoints safe for offline reading cache (strictly JSON only)
 const OFFLINE_NEWS_API_ALLOWLIST = [
   '/api/articles',
   '/api/analytics',
@@ -17,9 +17,14 @@ const OFFLINE_NEWS_API_ALLOWLIST = [
   '/api/continental-network'
 ];
 
-function isDevPreviewHost() {
+function isPreviewHost() {
   const host = (self.location && self.location.hostname ? self.location.hostname : '').toLowerCase();
-  return host.startsWith('ais-dev-') || host === 'localhost' || host === '127.0.0.1';
+  return (
+    host.startsWith('ais-dev-') ||
+    host.startsWith('ais-pre-') ||
+    host === 'localhost' ||
+    host === '127.0.0.1'
+  );
 }
 
 function isViteDevAsset(pathname) {
@@ -64,7 +69,7 @@ async function purgeNonJsonApiEntriesFromCache() {
 }
 
 self.addEventListener('install', (event) => {
-  if (!isDevPreviewHost()) {
+  if (!isPreviewHost()) {
     event.waitUntil(
       caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS)).catch(() => undefined)
     );
@@ -92,12 +97,12 @@ self.addEventListener('fetch', (event) => {
 
   const normalizedPath = url.pathname.replace(/^\/{2,}/, '/').toLowerCase();
 
-  // Never intercept or cache Vite dev modules or ephemeral dev preview hosts
-  if (isDevPreviewHost() || isViteDevAsset(url.pathname)) {
+  // Never intercept or cache Vite dev modules or Cloud Run / AI Studio preview hosts (prevents IAP/session HTML cache)
+  if (isPreviewHost() || isViteDevAsset(url.pathname)) {
     return;
   }
 
-  // Never cache authenticated developer v1 API, payouts, admin, notifications SSE, or binary APK downloads
+  // Never intercept authenticated developer v1 API, payouts, admin, notifications SSE, or binary APK downloads
   if (
     normalizedPath.startsWith('/api/v1/') ||
     normalizedPath.startsWith('/api/developer/') ||
@@ -144,7 +149,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Never cache other private/dynamic API routes or XML sitemaps
+  // Never cache or fall back to HTML for any API route or XML sitemap
   if (
     normalizedPath === '/api' ||
     normalizedPath.startsWith('/api/') ||
@@ -154,7 +159,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first for HTML navigation & dynamic pages, cache fallback when offline
+  // Network-first for HTML page navigations only (never API requests)
   if (request.mode === 'navigate') {
     event.respondWith(
       fetch(request)
@@ -172,7 +177,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Stale-while-revalidate for static assets & icons (never API)
+  // Stale-while-revalidate for static assets & icons (never API, never HTML)
   event.respondWith(
     caches.match(request).then((cached) => {
       const networkFetch = fetch(request)

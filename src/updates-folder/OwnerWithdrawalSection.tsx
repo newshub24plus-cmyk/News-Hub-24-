@@ -26,7 +26,7 @@ import {
 } from 'lucide-react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { safeReadJson } from '../lib/safeJson';
+import { apiFetch, safeReadJson } from '../lib/safeJson';
 import {
   DEFAULT_WITHDRAWAL_PATTERN_META,
   isPrefixWithdrawalId,
@@ -597,7 +597,7 @@ export function OwnerWithdrawalSection({
     if (checkingPaystackDiag) return;
     setCheckingPaystackDiag(true);
     try {
-      const res = await fetch('/api/monetization/paystack/diagnostics', { cache: 'no-store' });
+      const res = await apiFetch('/api/monetization/paystack/diagnostics', { cache: 'no-store' });
       const payload = await safeReadJson<{
         connected: boolean;
         diagnostics: PaystackKeyDiagnosticsInfo;
@@ -632,7 +632,7 @@ export function OwnerWithdrawalSection({
       if (Number.isFinite(parsedAmount) && parsedAmount >= 0.01) {
         qs.set('amountUsd', parsedAmount.toFixed(2));
       }
-      const res = await fetch(`/api/owner/withdraw/http-200-sample?${qs.toString()}`, {
+      const res = await apiFetch(`/api/owner/withdraw/http-200-sample?${qs.toString()}`, {
         cache: 'no-store'
       });
       const payload = await safeReadJson(res);
@@ -675,7 +675,7 @@ export function OwnerWithdrawalSection({
   const fetchVerifiableDatabase = useCallback(async () => {
     setLoadingVerifiableDb(true);
     try {
-      const res = await fetch('/api/database/verify', { cache: 'no-store' });
+      const res = await apiFetch('/api/database/verify', { cache: 'no-store' });
       if (!res.ok) return;
       const report = await safeReadJson<VerifiableDatabaseReport>(res);
       setVerifiableDb(report);
@@ -844,7 +844,7 @@ export function OwnerWithdrawalSection({
             }
           : { mode: 'accrued', platform: 'website' };
 
-      const res = await fetch('/api/rewards/convert', {
+      const res = await apiFetch('/api/rewards/convert', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(bodyPayload)
@@ -877,7 +877,7 @@ export function OwnerWithdrawalSection({
     setWithdrawFeedback(null);
     setSweepingAndTransferring(true);
     try {
-      const res = await fetch('/api/dashboard/convert-all-and-transfer', {
+      const res = await apiFetch('/api/dashboard/convert-all-and-transfer', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -931,7 +931,7 @@ export function OwnerWithdrawalSection({
 
     setAddingMethod(true);
     try {
-      const res = await fetch('/api/owner/withdrawal-methods', {
+      const res = await apiFetch('/api/owner/withdrawal-methods', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -984,7 +984,7 @@ export function OwnerWithdrawalSection({
     setMethodFeedback(null);
     setMutatingMethodId(methodId);
     try {
-      const res = await fetch(`/api/owner/withdrawal-methods/${encodeURIComponent(methodId)}/default`, {
+      const res = await apiFetch(`/api/owner/withdrawal-methods/${encodeURIComponent(methodId)}/default`, {
         method: 'PATCH'
       });
       const payload = await safeReadJson(res);
@@ -1012,7 +1012,7 @@ export function OwnerWithdrawalSection({
     setMethodFeedback(null);
     setMutatingMethodId(methodId);
     try {
-      const res = await fetch(`/api/owner/withdrawal-methods/${encodeURIComponent(methodId)}`, {
+      const res = await apiFetch(`/api/owner/withdrawal-methods/${encodeURIComponent(methodId)}`, {
         method: 'DELETE'
       });
       const payload = await safeReadJson(res);
@@ -1065,7 +1065,7 @@ export function OwnerWithdrawalSection({
 
     setWithdrawing(true);
     try {
-      const res = await fetch('/api/owner/withdraw', {
+      const res = await apiFetch('/api/owner/withdraw', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1144,7 +1144,7 @@ export function OwnerWithdrawalSection({
     setDispatchFeedback(null);
     setDispatchingWithdrawalId(withdrawalId);
     try {
-      const res = await fetch(`/api/owner/withdrawals/${encodeURIComponent(withdrawalId)}/dispatch-live`, {
+      const res = await apiFetch(`/api/owner/withdrawals/${encodeURIComponent(withdrawalId)}/dispatch-live`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' }
       });
@@ -1173,7 +1173,7 @@ export function OwnerWithdrawalSection({
     setVerifyFeedback(null);
     setVerifyingWithdrawalId(withdrawalId);
     try {
-      const res = await fetch(`/api/owner/withdrawals/${encodeURIComponent(withdrawalId)}/verify-status`, {
+      const res = await apiFetch(`/api/owner/withdrawals/${encodeURIComponent(withdrawalId)}/verify-status`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' }
       });
@@ -1207,7 +1207,7 @@ export function OwnerWithdrawalSection({
     setReversalFeedback(null);
     setSubmittingReversal(true);
     try {
-      const res = await fetch(`/api/owner/withdrawals/${encodeURIComponent(withdrawalId)}/reverse`, {
+      const res = await apiFetch(`/api/owner/withdrawals/${encodeURIComponent(withdrawalId)}/reverse`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1260,7 +1260,7 @@ export function OwnerWithdrawalSection({
     setDbFeedback(null);
     setReVerifyingDb(true);
     try {
-      const res = await fetch('/api/database/verify', { method: 'POST' });
+      const res = await apiFetch('/api/database/verify', { method: 'POST' });
       const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Failed to re-verify SHA-256 database.');
@@ -1285,7 +1285,7 @@ export function OwnerWithdrawalSection({
     setDbFeedback(null);
     setExportingProof(true);
     try {
-      const res = await fetch('/api/database/export');
+      const res = await apiFetch('/api/database/export');
       if (!res.ok) {
         throw new Error('Could not export verifiable database proof.');
       }
@@ -1426,7 +1426,7 @@ export function OwnerWithdrawalSection({
 
     setWithdrawingMomo(true);
     try {
-      const res = await fetch('/api/database/momo-withdraw', {
+      const res = await apiFetch('/api/database/momo-withdraw', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
