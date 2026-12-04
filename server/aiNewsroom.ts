@@ -95,6 +95,17 @@ function extractJsonText(raw: string): string {
   return candidate;
 }
 
+function parseGeminiJson<T>(rawText: string, contextLabel: string): T {
+  try {
+    return JSON.parse(extractJsonText(rawText)) as T;
+  } catch {
+    throw Object.assign(
+      new Error(`AI Trending Desk (${contextLabel}) returned non-JSON formatting. Please retry shortly.`),
+      { status: 502 }
+    );
+  }
+}
+
 function normalizeCatalog(raw: unknown, fallback?: string): Exclude<NewsArticle['category'], 'All'> {
   if (typeof raw === 'string') {
     const clean = raw.trim().toLowerCase();
@@ -211,7 +222,7 @@ export async function discoverTrendingBriefings(params: {
 
     const rawText = response.text ?? '[]';
     const sources = extractGroundingLinks(response);
-    const parsed = JSON.parse(extractJsonText(rawText)) as Array<Record<string, unknown>>;
+    const parsed = parseGeminiJson<Array<Record<string, unknown>>>(rawText, 'briefings');
     const list = Array.isArray(parsed) ? parsed : [];
 
     const topics: TrendingBriefingTopic[] = list.slice(0, 5).map((item, idx) => ({
@@ -312,7 +323,7 @@ export async function generateTrendingDispatches(params: {
 
     const rawText = response.text ?? '[]';
     const sources = extractGroundingLinks(response);
-    const parsedRaw = JSON.parse(extractJsonText(rawText));
+    const parsedRaw = parseGeminiJson<unknown>(rawText, 'dispatches');
     const items: Array<Record<string, unknown>> = Array.isArray(parsedRaw)
       ? parsedRaw
       : parsedRaw && typeof parsedRaw === 'object'

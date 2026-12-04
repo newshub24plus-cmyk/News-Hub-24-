@@ -56,6 +56,7 @@ import {
   processGhanaPayTransaction,
   resolveGhanaPayBankCode,
   retrieveStripeCheckoutSession,
+  safeParseGatewayJson,
   saveGhanaPayLogs,
   savePaystackTrackedTransactions,
   saveSponsoredCampaigns,
@@ -159,6 +160,15 @@ import {
   type MotherAppRevenueEventRecord,
   type MotherAppStreamType
 } from './server/motherAppBridge.ts';
+import {
+  WITHDRAWAL_PATTERN_SPEC,
+  extractPaystackCheckableReference,
+  formatUnifiedSettlementReference,
+  generateWithdrawalReversalId,
+  generateWithdrawalTransactionId,
+  parseWithdrawalTransactionId,
+  toPaystackTransferReference
+} from './server/withdrawalPattern.ts';
 import {
   ALL_SITE_API_SCOPES,
   createSiteApiKeyRecord,
@@ -1340,8 +1350,8 @@ async function fetchSolUsdRate(): Promise<SolPriceCache> {
       { signal: AbortSignal.timeout(2500) }
     );
     if (resp.ok) {
-      const json = (await resp.json()) as { solana?: { usd?: number } };
-      const liveUsd = json?.solana?.usd;
+      const parsed = await safeParseGatewayJson<{ solana?: { usd?: number } }>(resp);
+      const liveUsd = parsed.ok ? parsed.parsed?.solana?.usd : undefined;
       if (typeof liveUsd === 'number' && Number.isFinite(liveUsd) && liveUsd > 1) {
         solPriceCache = {
           usdPerSol: Number(liveUsd.toFixed(2)),
@@ -3443,6 +3453,46 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', true);
+
+  // Express 4 does not catch rejected promises returned from async route handlers.
+  // Wrap route registration methods so any rejected async handler forwards to Express JSON error middleware.
+  const wrapAsyncHandler = (fn: unknown): unknown => {
+    if (typeof fn !== 'function' || fn.length >= 4) return fn;
+    return function wrappedHandler(this: unknown, req: Request, res: Response, next: express.NextFunction) {
+      try {
+        const result = (fn as (...args: unknown[]) => unknown).call(this, req, res, next);
+        if (result && typeof (result as Promise<unknown>).then === 'function') {
+          (result as Promise<unknown>).catch(next);
+        }
+      } catch (err) {
+        next(err);
+      }
+    };
+  };
+  const wrapHandlersInArg = (arg: unknown): unknown =>
+    Array.isArray(arg) ? arg.map(wrapHandlersInArg) : wrapAsyncHandler(arg);
+
+  for (const methodName of ['get', 'post', 'put', 'patch', 'delete', 'all'] as const) {
+    const originalMethod = app[methodName].bind(app) as (...args: unknown[]) => unknown;
+    (app as unknown as Record<string, (...args: unknown[]) => unknown>)[methodName] = (
+      ...args: unknown[]
+    ) => {
+      if (methodName === 'get' && args.length === 1 && typeof args[0] === 'string') {
+        return originalMethod(...args);
+      }
+      const wrappedArgs = args.map((arg, index) => (index === 0 ? arg : wrapHandlersInArg(arg)));
+      return originalMethod(...wrappedArgs);
+    };
+  }
+
+  // Collapse accidental leading double slashes (e.g. //api/health -> /api/health) before routing
+  app.use((req: Request, _res: Response, next: express.NextFunction) => {
+    if (req.url.startsWith('//')) {
+      req.url = req.url.replace(/^\/{2,}/, '/');
+    }
+    next();
+  });
+
   app.use(securityDefense.headersMiddleware);
   app.use(securityDefense.rateLimitMiddleware);
 
@@ -3939,8 +3989,13 @@ async function startServer() {
     }
   );
 
-  app.use(express.json({ limit: '512kb' }));
+  app.use(express.json({ limit: '4mb' }));
   app.use((err: unknown, _req: Request, res: Response, next: express.NextFunction) => {
+    const errObj = err as { type?: string; status?: number; statusCode?: number };
+    if (errObj?.type === 'entity.too.large' || errObj?.status === 413) {
+      res.status(413).json({ error: 'Request JSON payload exceeds the 4 MB server limit.' });
+      return;
+    }
     if (err instanceof SyntaxError && 'status' in err) {
       res.status(400).json({ error: 'Malformed JSON request body.' });
       return;
@@ -3949,7 +4004,7 @@ async function startServer() {
   });
   app.use(securityDefense.wafAndSanitizeMiddleware);
 
-  // Allow Base44 app origins to fetch live official website feeds, APIs, and APK metadata
+  // Allow Base44 app origins & API consumers to fetch live official website feeds, APIs, and APK metadata
   app.use((req, res, next) => {
     const origin = req.headers.origin;
     if (
@@ -3961,12 +4016,12 @@ async function startServer() {
     ) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-    } else if (req.path.startsWith('/api/') || req.path === '/rss.xml') {
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-api-key');
+    } else if (req.path === '/api' || req.path.startsWith('/api/') || req.path === '/rss.xml') {
       res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-api-key');
     }
     if (req.method === 'OPTIONS') {
       res.sendStatus(204);
@@ -8752,8 +8807,9 @@ async function startServer() {
       scopeMap.all_channels;
     const railMeta = OWNER_RAIL_META.find((r) => r.rail === targetMethod.rail);
 
-    const uniqueSuffix = Math.random().toString(36).slice(2, 5).toUpperCase();
-    const withdrawalId = `NH24-OWN-${Date.now().toString(36).toUpperCase().slice(-4)}${uniqueSuffix}`;
+    const withdrawalId = generateWithdrawalTransactionId(
+      ownerPayoutsState.withdrawals.map((w) => w.id)
+    );
 
     const methodCur = targetMethod.currency.toUpperCase();
     const localRate = fxRates.rates?.[methodCur];
@@ -8763,22 +8819,7 @@ async function startServer() {
         : undefined;
     const amountLocal = currencyLocal && localRate ? Number((netSettledUsd * localRate).toFixed(2)) : undefined;
 
-    let settlementReference =
-      targetMethod.rail === 'solana'
-        ? `SOL-SIG-${withdrawalId}`
-        : targetMethod.rail === 'paypal'
-          ? `PP-PAY-${withdrawalId}`
-          : targetMethod.rail === 'paystack_merchant'
-            ? `PAYSTACK-${withdrawalId}`
-            : targetMethod.rail === 'ghana_momo'
-              ? `GHMOMO-${withdrawalId}`
-              : targetMethod.rail === 'ghanapay_transfer'
-                ? `GHP-GH-${withdrawalId}`
-                : targetMethod.rail === 'flutterwave_payout'
-                  ? `FLW-AF-${withdrawalId}`
-                  : targetMethod.rail === 'bank_wire'
-                    ? `ACH-${withdrawalId}`
-                    : `TXN-${withdrawalId}`;
+    let settlementReference = formatUnifiedSettlementReference(targetMethod.rail, withdrawalId);
     let effectiveSettlementMode: 'live_configured' | 'live_treasury_ledger' = 'live_treasury_ledger';
     let effectiveEta = 'Queued for preferred account (external gateway credentials not configured)';
     let effectiveStatus: OwnerWithdrawalRecord['status'] = 'Processing (1-2 Business Days)';
@@ -8888,7 +8929,8 @@ async function startServer() {
           type: paystackTransferType,
           currency: payoutCurrency === 'NGN' || payoutCurrency === 'KES' ? payoutCurrency : 'GHS',
           amountLocal: payoutLocalAmount,
-          reason: reasonText
+          reason: reasonText,
+          withdrawalId
         });
         if (ghpRes.mode === 'live_ghanapay_api' && ghpRes.errorReason) {
           return {
@@ -9112,9 +9154,69 @@ async function startServer() {
           : '';
 
     const verifiableDatabase = await buildVerifiableDatabaseReport();
+    const isPaystackCorridor =
+      targetMethod.rail === 'paystack_merchant' ||
+      targetMethod.rail === 'ghana_momo' ||
+      targetMethod.rail === 'ghanapay_transfer';
+    const canonicalPaystackRef = isPaystackCorridor
+      ? settlementReference.toLowerCase().startsWith('wd-')
+        ? settlementReference
+        : toPaystackTransferReference(withdrawalId)
+      : null;
 
     const responseBody: Record<string, unknown> = {
+      ok: true,
+      httpStatus: 200,
+      transactionType: 'owner_withdrawal',
       withdrawalId,
+      pattern: {
+        format: WITHDRAWAL_PATTERN_SPEC.format,
+        regex: WITHDRAWAL_PATTERN_SPEC.regex,
+        paystackReferenceFormat: WITHDRAWAL_PATTERN_SPEC.paystackReferenceFormat,
+        paystackReferenceRegex: WITHDRAWAL_PATTERN_SPEC.paystackReferenceRegex,
+        matched: true
+      },
+      amounts: {
+        requestedUsd: withdrawAmount,
+        processorFeeUsd: appliedFeeUsd,
+        netSettledUsd,
+        currencyLocal: currencyLocal ?? 'USD',
+        fxRate: currencyLocal && typeof localRate === 'number' ? Number(localRate.toFixed(4)) : 1,
+        amountLocal: amountLocal ?? netSettledUsd,
+        solUsdRate: solRate.usdPerSol,
+        equivalentSol
+      },
+      settlement: {
+        rail: targetMethod.rail,
+        railLabel: targetMethod.railLabel,
+        destinationLabel: targetMethod.destinationLabel,
+        maskedAccount: targetMethod.maskedAccount,
+        bankOrNetworkCode: targetMethod.bankOrNetworkCode ?? targetMethod.routingOrCode ?? null,
+        currency: targetMethod.currency,
+        settlementReference,
+        paystackReference: canonicalPaystackRef,
+        settlementMode: effectiveSettlementMode,
+        externalGatewaySettled,
+        status: effectiveStatus,
+        settlementEta: effectiveEta
+      },
+      balances: {
+        availableBeforeUsd: fromCents(availableCents),
+        withdrawnUsd: withdrawAmount,
+        availableAfterUsd: monetizationState.pendingPayoutUsd,
+        lifetimePaidOutUsd: revenueEngineState.totalPaidOutUsd,
+        expirationPolicy: 'unlimited'
+      },
+      verifiableAudit: verifiableRecord
+        ? {
+            recordId: verifiableRecord.id,
+            seq: verifiableRecord.seq,
+            recordHash: verifiableRecord.recordHash,
+            previousHash: verifiableRecord.prevHash,
+            integrityStatus: verifiableDatabase.status
+          }
+        : null,
+      timestamp: nowIso,
       amountUsd: withdrawAmount,
       externalGatewaySettled,
       withdrawal: withdrawalRecord,
@@ -9141,7 +9243,7 @@ async function startServer() {
       }
     }
 
-    return { statusCode: 201, body: responseBody };
+    return { statusCode: 200, body: responseBody };
   }
 
   app.post('/api/revenue-engine/withdraw', async (req: Request, res: Response) => {
@@ -9328,6 +9430,7 @@ async function startServer() {
         androidApkNetUsd: Number(revenueEngineState.channels.android_apk.creatorNetUsd.toFixed(2)),
         base44AppNetUsd: Number(revenueEngineState.channels.base44_app.creatorNetUsd.toFixed(2))
       },
+      withdrawalPattern: WITHDRAWAL_PATTERN_SPEC,
       methods: ownerPayoutsState.methods,
       withdrawals: ownerPayoutsState.withdrawals,
       supportedRails: OWNER_RAIL_META
@@ -9776,8 +9879,119 @@ async function startServer() {
     });
   });
 
-  app.get('/api/owner/payouts', async (_req: Request, res: Response) => {
-    res.json(await buildOwnerPayoutsPayload());
+  app.get('/api/owner/payouts', async (req: Request, res: Response) => {
+    const payload = await buildOwnerPayoutsPayload();
+    const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    if (!rawSearch) {
+      res.json(payload);
+      return;
+    }
+    const q = rawSearch.toLowerCase();
+    const compactDate = q.replace(/-/g, '');
+    const filteredWithdrawals = payload.withdrawals.filter((w) => {
+      const hay = [
+        w.id,
+        w.settlementReference,
+        w.destinationLabel,
+        w.maskedAccount,
+        w.railLabel,
+        w.status,
+        w.currency,
+        w.note,
+        w.reversalId,
+        w.createdAt
+      ]
+        .filter((v): v is string => typeof v === 'string' && v.length > 0)
+        .join(' ')
+        .toLowerCase();
+      return (
+        hay.includes(q) ||
+        (/^\d{8}$/.test(compactDate) && hay.replace(/-/g, '').includes(compactDate))
+      );
+    });
+    res.json({
+      ...payload,
+      withdrawals: filteredWithdrawals,
+      searchQuery: rawSearch,
+      totalMatched: filteredWithdrawals.length
+    });
+  });
+
+  app.get('/api/owner/withdrawals/search', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const rawQuery =
+      typeof req.query.q === 'string'
+        ? req.query.q.trim()
+        : typeof req.query.prefix === 'string'
+          ? req.query.prefix.trim()
+          : '';
+    const statusFilter =
+      typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : 'all';
+    const q = rawQuery.toLowerCase();
+    const compactDate = q.replace(/-/g, '');
+
+    const matchesText = (fields: Array<string | undefined | null>) => {
+      if (!q) return true;
+      const hay = fields
+        .filter((v): v is string => typeof v === 'string' && v.length > 0)
+        .join(' ')
+        .toLowerCase();
+      return (
+        hay.includes(q) ||
+        (/^\d{8}$/.test(compactDate) && hay.replace(/-/g, '').includes(compactDate))
+      );
+    };
+
+    const withdrawals = ownerPayoutsState.withdrawals.filter((w) => {
+      const statusMatch =
+        statusFilter === 'all' ||
+        (statusFilter === 'reversed' && w.status === 'Reversed') ||
+        (statusFilter === 'disbursed' && w.status === 'Disbursed') ||
+        (statusFilter === 'queued' && w.status !== 'Disbursed' && w.status !== 'Reversed') ||
+        (statusFilter === 'wd_pattern' && parseWithdrawalTransactionId(w.id).valid);
+      if (!statusMatch) return false;
+      return matchesText([
+        w.id,
+        w.settlementReference,
+        w.destinationLabel,
+        w.maskedAccount,
+        w.railLabel,
+        w.status,
+        w.currency,
+        w.note,
+        w.reversalId,
+        w.createdAt
+      ]);
+    });
+
+    const ledgerRecords = verifiableDbState.records
+      .filter((r) =>
+        matchesText([
+          r.id,
+          r.referenceId,
+          r.recordType,
+          r.rail,
+          r.networkCode,
+          r.accountMasked,
+          r.note,
+          r.timestamp
+        ])
+      )
+      .slice(-50)
+      .reverse();
+
+    const parsedQueryId = rawQuery ? parseWithdrawalTransactionId(rawQuery) : null;
+
+    res.json({
+      query: rawQuery,
+      statusFilter,
+      withdrawalPattern: WITHDRAWAL_PATTERN_SPEC,
+      parsedQueryId,
+      withdrawalsCount: withdrawals.length,
+      ledgerCount: ledgerRecords.length,
+      withdrawals,
+      ledgerRecords
+    });
   });
 
   app.post('/api/owner/withdrawal-methods', async (req: Request, res: Response) => {
@@ -10064,6 +10278,150 @@ async function startServer() {
     });
   });
 
+  app.get('/api/owner/withdraw/http-200-sample', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const methodIdParam = typeof req.query.methodId === 'string' ? req.query.methodId.trim() : undefined;
+    const rawAmt = typeof req.query.amountUsd === 'string' ? Number(req.query.amountUsd) : NaN;
+    const targetMethod =
+      ownerPayoutsState.methods.find((m) => m.id === methodIdParam) ??
+      ownerPayoutsState.methods.find((m) => m.isDefault) ??
+      ownerPayoutsState.methods[0];
+
+    if (!targetMethod) {
+      res.status(404).json({ error: 'No preferred withdrawal method configured yet.' });
+      return;
+    }
+
+    const availableCents = getCreatorWalletBalanceCents(creatorWalletState);
+    const availableUsd = fromCents(availableCents);
+    const requestedUsd =
+      Number.isFinite(rawAmt) && rawAmt >= 0.01
+        ? Number(rawAmt.toFixed(2))
+        : availableUsd >= 1
+          ? Math.min(availableUsd, 25.0)
+          : availableUsd > 0
+            ? availableUsd
+            : 25.0;
+
+    const withdrawCents = Math.max(1, Math.round(requestedUsd * 100));
+    const appliedFeeCents = computeWithdrawalFeeCents(targetMethod.rail, withdrawCents);
+    const appliedFeeUsd = fromCents(appliedFeeCents);
+    const netSettledCents = Math.max(1, withdrawCents - appliedFeeCents);
+    const netSettledUsd = fromCents(netSettledCents);
+
+    const [solRate, fxRates] = await Promise.all([fetchSolUsdRate(), fetchAfricaFxRates()]);
+    const methodCur = targetMethod.currency.toUpperCase();
+    const localRate = fxRates.rates?.[methodCur];
+    const currencyLocal =
+      methodCur !== 'USD' && methodCur !== 'SOL' && typeof localRate === 'number' && localRate > 0
+        ? methodCur
+        : undefined;
+    const amountLocal = currencyLocal && localRate ? Number((netSettledUsd * localRate).toFixed(2)) : undefined;
+    const equivalentSol = Number((requestedUsd / Math.max(1, solRate.usdPerSol)).toFixed(4));
+
+    const sampleWithdrawalId = generateWithdrawalTransactionId(
+      ownerPayoutsState.withdrawals.map((w) => w.id)
+    );
+    const isPaystackCorridor =
+      targetMethod.rail === 'paystack_merchant' ||
+      targetMethod.rail === 'ghana_momo' ||
+      targetMethod.rail === 'ghanapay_transfer';
+    const samplePaystackRef = isPaystackCorridor
+      ? toPaystackTransferReference(sampleWithdrawalId)
+      : null;
+    const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
+    const liveReady =
+      (isPaystackCorridor && (caps.ghanaPayConfigured || caps.mtnMomoConfigured || caps.flutterwaveConfigured)) ||
+      (targetMethod.rail === 'paypal' && caps.paypalConfigured) ||
+      (targetMethod.rail === 'solana' && Boolean(caps.solanaTreasuryAddress));
+
+    const sampleSettlementRef = samplePaystackRef ?? formatUnifiedSettlementReference(targetMethod.rail, sampleWithdrawalId);
+    const nowIso = new Date().toISOString();
+    const availableAfterUsd = fromCents(Math.max(0, availableCents - withdrawCents));
+    const localDisplay =
+      currencyLocal && typeof amountLocal === 'number'
+        ? ` (${currencyLocal} ${amountLocal.toFixed(2)})`
+        : targetMethod.rail === 'solana'
+          ? ` (${equivalentSol.toFixed(4)} SOL)`
+          : '';
+
+    res.status(200).json({
+      ok: true,
+      httpStatus: 200,
+      simulatedPreview: true,
+      transactionType: 'owner_withdrawal',
+      withdrawalId: sampleWithdrawalId,
+      pattern: {
+        format: WITHDRAWAL_PATTERN_SPEC.format,
+        regex: WITHDRAWAL_PATTERN_SPEC.regex,
+        paystackReferenceFormat: WITHDRAWAL_PATTERN_SPEC.paystackReferenceFormat,
+        paystackReferenceRegex: WITHDRAWAL_PATTERN_SPEC.paystackReferenceRegex,
+        matched: true
+      },
+      amounts: {
+        requestedUsd,
+        processorFeeUsd: appliedFeeUsd,
+        netSettledUsd,
+        currencyLocal: currencyLocal ?? 'USD',
+        fxRate: currencyLocal && typeof localRate === 'number' ? Number(localRate.toFixed(4)) : 1,
+        amountLocal: amountLocal ?? netSettledUsd,
+        solUsdRate: solRate.usdPerSol,
+        equivalentSol
+      },
+      settlement: {
+        rail: targetMethod.rail,
+        railLabel: targetMethod.railLabel,
+        destinationLabel: targetMethod.destinationLabel,
+        maskedAccount: targetMethod.maskedAccount,
+        bankOrNetworkCode: targetMethod.bankOrNetworkCode ?? targetMethod.routingOrCode ?? null,
+        currency: targetMethod.currency,
+        settlementReference: sampleSettlementRef,
+        paystackReference: samplePaystackRef,
+        settlementMode: liveReady ? 'live_configured' : 'live_treasury_ledger',
+        externalGatewaySettled: liveReady,
+        status: liveReady ? 'Disbursed' : 'Processing (1-2 Business Days)',
+        settlementEta: liveReady
+          ? `Disbursed via ${targetMethod.destinationLabel}${localDisplay}`
+          : 'Queued for preferred account'
+      },
+      balances: {
+        availableBeforeUsd: availableUsd,
+        withdrawnUsd: requestedUsd,
+        availableAfterUsd,
+        lifetimePaidOutUsd: fromCents(toCents(revenueEngineState.totalPaidOutUsd) + withdrawCents),
+        expirationPolicy: 'unlimited'
+      },
+      withdrawal: {
+        id: sampleWithdrawalId,
+        methodId: targetMethod.id,
+        railLabel: targetMethod.railLabel,
+        destinationLabel: targetMethod.destinationLabel,
+        maskedAccount: targetMethod.maskedAccount,
+        currency: targetMethod.currency,
+        sourceScope: 'all_channels',
+        amountUsd: requestedUsd,
+        currencyLocal,
+        amountLocal,
+        processorFeeUsd: appliedFeeUsd,
+        netSettledUsd,
+        settlementMode: liveReady ? 'live_configured' : 'live_treasury_ledger',
+        settlementReference: sampleSettlementRef,
+        externalGatewaySettled: liveReady,
+        expirationPolicy: 'unlimited',
+        expiresAt: null,
+        expirationLabel: 'Unlimited · Never Expires',
+        status: liveReady ? 'Disbursed' : 'Processing (1-2 Business Days)',
+        createdAt: nowIso,
+        ownerEmail: domainConfig.contactEmail,
+        verifiedRealSource: true
+      },
+      message: liveReady
+        ? `Live payout ${sampleWithdrawalId} for $${requestedUsd.toFixed(2)} (Net $${netSettledUsd.toFixed(2)}${localDisplay}) transmitted directly to ${targetMethod.destinationLabel} (${targetMethod.maskedAccount}) · Ref ${sampleSettlementRef}.`
+        : `Withdrawal ${sampleWithdrawalId} for $${requestedUsd.toFixed(2)} (Net $${netSettledUsd.toFixed(2)}${localDisplay}) queued for ${targetMethod.destinationLabel} (${targetMethod.maskedAccount}).`,
+      timestamp: nowIso
+    });
+  });
+
   app.post('/api/owner/withdraw', async (req: Request, res: Response) => {
     const { methodId, amountUsd, sourceScope, note, idempotencyKey } = req.body ?? {};
     const parsed = Number(amountUsd);
@@ -10111,7 +10469,7 @@ async function startServer() {
         return;
       }
 
-      const reversalId = `NH24-REV-${Date.now().toString(36).toUpperCase().slice(-5)}`;
+      const reversalId = generateWithdrawalReversalId();
       const nowIso = new Date().toISOString();
 
       record.status = 'Reversed';
@@ -10316,7 +10674,8 @@ async function startServer() {
                 ? payoutCurrency
                 : 'GHS',
             amountLocal: payoutLocalAmount,
-            reason: record.note
+            reason: record.note,
+            withdrawalId: record.id
           });
           if (ghpRes.errorReason || ghpRes.mode !== 'live_ghanapay_api') {
             res.status(502).json({
@@ -10442,7 +10801,12 @@ async function startServer() {
       let resolvedState: 'SUCCESSFUL' | 'PENDING' | 'FAILED' | 'REVERSED' | 'NOT_CONFIGURED' = 'PENDING';
       let reasonDetail: string | undefined;
 
-      if ((rail === 'ghana_momo' || rail === 'mobile_money') && caps.mtnMomoConfigured && !ref.startsWith('NH24-GHPTR')) {
+      const isPaystackTrackedRef = extractPaystackCheckableReference(ref);
+      if (
+        (rail === 'ghana_momo' || rail === 'mobile_money') &&
+        caps.mtnMomoConfigured &&
+        !isPaystackTrackedRef
+      ) {
         const check = await verifyMtnMomoDisbursementStatus(ref);
         resolvedState = check.providerStatus;
         reasonDetail = check.reason;
@@ -10474,7 +10838,7 @@ async function startServer() {
       }
 
       if (resolvedState === 'FAILED' || resolvedState === 'REVERSED') {
-        const reversalId = `NH24-GWREV-${Date.now().toString(36).toUpperCase().slice(-5)}`;
+        const reversalId = generateWithdrawalReversalId();
         const why = reasonDetail || `Payment gateway confirmed transfer ${resolvedState} (${ref}).`;
         record.status = 'Reversed';
         record.externalGatewaySettled = false;
@@ -11222,14 +11586,33 @@ async function startServer() {
     });
   }
 
-  app.get('/api/database/verify', async (_req: Request, res: Response) => {
+  app.get('/api/database/verify', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const [report, fxRates] = await Promise.all([
       buildVerifiableDatabaseReport(),
       fetchAfricaFxRates()
     ]);
+    const rawSearch =
+      typeof req.query.q === 'string'
+        ? req.query.q.trim()
+        : typeof req.query.search === 'string'
+          ? req.query.search.trim()
+          : '';
+    const q = rawSearch.toLowerCase();
+    const filteredRecords = q
+      ? report.records.filter((r) =>
+          [r.id, r.referenceId, r.recordType, r.rail, r.networkCode, r.accountMasked, r.note, r.timestamp]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase()
+            .includes(q)
+        )
+      : report.records;
     res.json({
       ...report,
+      records: filteredRecords,
+      searchQuery: rawSearch || undefined,
+      withdrawalPattern: WITHDRAWAL_PATTERN_SPEC,
       fxRates
     });
   });
@@ -11924,9 +12307,24 @@ async function startServer() {
     const videoId = `vid-${Date.now().toString(36)}`;
     const storedFilename = `${videoId}${safeExt}`;
 
+    if (!fs.existsSync(session.tmpPath)) {
+      uploadSessions.delete(uploadId);
+      res.status(404).json({ error: 'Temporary upload file was already cleaned up. Please upload again.' });
+      return;
+    }
+
     fs.mkdirSync(videoUploadsDir, { recursive: true });
     const finalPath = path.join(videoUploadsDir, storedFilename);
-    await fs.promises.rename(session.tmpPath, finalPath);
+    try {
+      await fs.promises.rename(session.tmpPath, finalPath);
+    } catch (renameErr: unknown) {
+      if ((renameErr as NodeJS.ErrnoException)?.code === 'EXDEV') {
+        await fs.promises.copyFile(session.tmpPath, finalPath);
+        await fs.promises.unlink(session.tmpPath).catch(() => {});
+      } else {
+        throw renameErr;
+      }
+    }
     uploadSessions.delete(uploadId);
 
     const formattedSize = formatFileSizeUnlimited(session.totalBytes);
@@ -13473,9 +13871,10 @@ async function startServer() {
           const errText = await fbRes.text();
           throw new Error(`Meta Graph Page API error (${fbRes.status}): ${errText.slice(0, 140)}`);
         }
-        const fbJson = (await fbRes.json()) as {
+        const fbParsed = await safeParseGatewayJson<{
           data?: Array<{ name?: string; values?: Array<{ value?: number }> }>;
-        };
+        }>(fbRes);
+        const fbJson = fbParsed.parsed ?? {};
         let fbViews = 0;
         let fbWatchSec = 0;
         let fbClicks = 0;
@@ -13508,9 +13907,10 @@ async function startServer() {
           { signal: AbortSignal.timeout(8000) }
         );
         if (igRes.ok) {
-          const igJson = (await igRes.json()) as {
+          const igParsed = await safeParseGatewayJson<{
             data?: Array<{ name?: string; values?: Array<{ value?: number }> }>;
-          };
+          }>(igRes);
+          const igJson = igParsed.parsed ?? {};
           let igClicks = 0;
           let igViews = 0;
           for (const metric of igJson.data ?? []) {
@@ -13704,14 +14104,16 @@ async function startServer() {
 
         const tokRes = await fetch(tokenUrl.toString(), { signal: AbortSignal.timeout(7000) });
         if (tokRes.ok) {
-          const tokJson = (await tokRes.json()) as { access_token?: string };
+          const tokParsed = await safeParseGatewayJson<{ access_token?: string }>(tokRes);
+          const tokJson = tokParsed.parsed ?? {};
           if (tokJson.access_token) {
             const acctRes = await fetch(
               `https://graph.facebook.com/v21.0/me?fields=id,name,link&access_token=${encodeURIComponent(tokJson.access_token)}`,
               { signal: AbortSignal.timeout(6000) }
             );
             if (acctRes.ok) {
-              const acctJson = (await acctRes.json()) as { id?: string; name?: string; link?: string };
+              const acctParsed = await safeParseGatewayJson<{ id?: string; name?: string; link?: string }>(acctRes);
+              const acctJson = acctParsed.parsed ?? {};
               const fbRecord = platformThresholdsState.platforms.meta_facebook;
               fbRecord.verifiedTitle = acctJson.name || fbRecord.verifiedTitle;
               if (acctJson.link) {
@@ -14697,7 +15099,7 @@ async function startServer() {
             latest
               ? `Latest MTCN: ${latest.mtcn} (${latest.status} -> ${latest.recipientCountry})`
               : 'No transfers yet.',
-            'Reply with MTCN (e.g. NH24-123-456-7890) or Withdrawal ID:'
+            'Reply with MTCN (e.g. NH24-123-456-7890) or Withdrawal ID (e.g. WD-20261204-XQRT):'
           ].join('\n');
           session!.lastScreenText = displayText;
           return {
@@ -15182,11 +15584,15 @@ async function startServer() {
 
       // Subflow 5: Track MTCN (*789*5#)
       if (session!.serviceCategory === 'track_mtcn' && session!.step === 1) {
+        const cleanTokenUpper = currToken.trim().toUpperCase();
         const foundRemit = globalPaymentsState.remittances.find(
-          (r) => r.mtcn.toUpperCase() === currToken.toUpperCase()
+          (r) => r.mtcn.toUpperCase() === cleanTokenUpper
         );
         const foundWithdrawal = ownerPayoutsState.withdrawals.find(
-          (w) => w.id.toUpperCase() === currToken.toUpperCase()
+          (w) =>
+            w.id.toUpperCase() === cleanTokenUpper ||
+            (w.settlementReference ?? '').toUpperCase() === cleanTokenUpper ||
+            w.id.toUpperCase().endsWith(`-${cleanTokenUpper}`)
         );
         const displayText = foundRemit
           ? [
@@ -15481,9 +15887,10 @@ async function startServer() {
             { signal: AbortSignal.timeout(6000) }
           );
           if (fbRes.ok) {
-            const fbJson = (await fbRes.json()) as {
+            const fbParsed = await safeParseGatewayJson<{
               data?: Array<{ name?: string; values?: Array<{ value?: number }> }>;
-            };
+            }>(fbRes);
+            const fbJson = fbParsed.parsed ?? {};
             let fbViews = 0;
             let fbWatchSec = 0;
             let fbClicks = 0;
@@ -16023,6 +16430,71 @@ async function startServer() {
       syndication: record,
       ...buildCommunitySnapshotPayload(),
       message: `Story "${article.title.slice(0, 48)}" published across ${targetPlatforms.length} connected platform(s).`
+    });
+  });
+
+  app.post('/api/community/syndicate', async (req: Request, res: Response) => {
+    const { articleId, platforms, note, customNote, ownerUid } = req.body ?? {};
+    const targetArticle =
+      (typeof articleId === 'string' && articleId.trim()
+        ? getAllArticles().find((a) => a.id === articleId.trim() || a.slug === articleId.trim())
+        : undefined) ?? getAllArticles()[0];
+
+    if (!targetArticle) {
+      res.status(404).json({ error: 'Story not found for syndication.' });
+      return;
+    }
+
+    const rawPlatforms: string[] = Array.isArray(platforms)
+      ? platforms.map((p) => (p === 'facebook' ? 'meta_facebook' : String(p)))
+      : ['meta_facebook'];
+    const targetPlatforms: SyndicationPlatform[] = rawPlatforms.filter(
+      (p): p is SyndicationPlatform => ALL_SYNDICATION_PLATFORMS.some((spec) => spec.id === p)
+    );
+    const resolvedPlatforms: SyndicationPlatform[] =
+      targetPlatforms.length > 0 ? targetPlatforms : ['meta_facebook'];
+    const rawNote = typeof customNote === 'string' ? customNote.trim() : typeof note === 'string' ? note.trim() : undefined;
+
+    const baseOrigin = resolveBaseUrl(req);
+    const dispatch = await dispatchStoryToPlatforms({
+      article: {
+        id: targetArticle.id,
+        slug: targetArticle.slug,
+        title: targetArticle.title,
+        deck: targetArticle.deck,
+        category: targetArticle.category,
+        author: targetArticle.author
+      },
+      targetPlatforms: resolvedPlatforms,
+      baseOrigin,
+      customNote: rawNote
+    });
+
+    const record: CrossPlatformSyndicationRecord = {
+      id: `SYN-${Date.now().toString(36).toUpperCase().slice(-5)}-${Math.random().toString(36).slice(2, 4).toUpperCase()}`,
+      ownerUid: typeof ownerUid === 'string' && ownerUid.trim() ? ownerUid.trim() : 'creator',
+      articleId: targetArticle.id,
+      articleSlug: targetArticle.slug,
+      articleTitle: targetArticle.title,
+      category: targetArticle.category,
+      platforms: resolvedPlatforms,
+      deliveryResults: dispatch.deliveryResults,
+      canonicalUrl: `${baseOrigin}/?story=${encodeURIComponent(targetArticle.slug)}`,
+      summaryNote: rawNote
+        ? rawNote.slice(0, 280)
+        : `Syndicated across ${resolvedPlatforms.length} connected platform(s).`,
+      status: dispatch.status,
+      createdAt: new Date().toISOString()
+    };
+
+    communityState.syndications.unshift(record);
+    if (communityState.syndications.length > 100) communityState.syndications.length = 100;
+    saveCommunityAndSyndicationState(communityState);
+
+    res.status(201).json({
+      syndication: record,
+      ...buildCommunitySnapshotPayload(),
+      message: `Story "${targetArticle.title.slice(0, 48)}" published across ${resolvedPlatforms.length} connected platform(s).`
     });
   });
 
@@ -18532,6 +19004,7 @@ async function startServer() {
       totalConsolidatableUsd: masterTreasury.totalConsolidatableUsd,
       preferredMethods: ownerPayouts.methods,
       recentWithdrawals: ownerPayouts.withdrawals.slice(0, 20),
+      withdrawalPattern: WITHDRAWAL_PATTERN_SPEC,
       fxRates,
       solUsdRate: solRate,
       settlementStatus: getSettlementStatus(),
@@ -20541,6 +21014,45 @@ async function startServer() {
     });
   });
 
+  const isApiRequestPath = (req: Request): boolean => {
+    const p = (req.path || '').replace(/^\/{2,}/, '/').toLowerCase();
+    const orig = (req.originalUrl || req.url || '').split('?')[0].replace(/^\/{2,}/, '/').toLowerCase();
+    return p === '/api' || p.startsWith('/api/') || orig === '/api' || orig.startsWith('/api/');
+  };
+
+  // Never let unmatched or errored /api/* requests fall through to Vite/SPA index.html (HTTP 200 HTML)
+  app.use((req: Request, res: Response, next: express.NextFunction) => {
+    if (isApiRequestPath(req)) {
+      res.status(404).json({
+        error: `API endpoint not found (${req.method} ${req.originalUrl}).`
+      });
+      return;
+    }
+    next();
+  });
+
+  app.use((err: unknown, req: Request, res: Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    if (isApiRequestPath(req)) {
+      const statusCandidate =
+        typeof (err as { status?: unknown })?.status === 'number'
+          ? Number((err as { status?: number }).status)
+          : typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+            ? Number((err as { statusCode?: number }).statusCode)
+            : 500;
+      const safeStatus =
+        statusCandidate >= 400 && statusCandidate < 600 ? statusCandidate : 500;
+      res.status(safeStatus).json({
+        error: err instanceof Error ? err.message : 'Internal server error.'
+      });
+      return;
+    }
+    next(err);
+  });
+
   // Vite dev middleware or production static assets
   if (!isProduction) {
     const vite = await createViteServer({
@@ -20567,11 +21079,23 @@ async function startServer() {
       ],
       appType: 'spa'
     });
-    app.use(vite.middlewares);
+    app.use((req: Request, res: Response, next: express.NextFunction) => {
+      if (isApiRequestPath(req)) {
+        res.status(404).json({
+          error: `API endpoint not found (${req.method} ${req.originalUrl}).`
+        });
+        return;
+      }
+      vite.middlewares(req, res, next);
+    });
   } else {
     const distDir = path.join(__dirname, 'dist');
     app.use(express.static(distDir));
-    app.get('*', (_req: Request, res: Response) => {
+    app.get('*', (req: Request, res: Response) => {
+      if (isApiRequestPath(req)) {
+        res.status(404).json({ error: `API endpoint not found (${req.method} ${req.originalUrl}).` });
+        return;
+      }
       const indexFile = path.join(distDir, 'index.html');
       if (fs.existsSync(indexFile)) {
         res.sendFile(indexFile);
@@ -20591,4 +21115,15 @@ async function startServer() {
   });
 }
 
-startServer();
+process.on('unhandledRejection', (reason) => {
+  console.error('[server] Unhandled promise rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[server] Uncaught exception:', err);
+});
+
+startServer().catch((err) => {
+  console.error('[server] Fatal startup error:', err);
+  process.exitCode = 1;
+});

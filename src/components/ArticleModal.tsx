@@ -637,7 +637,7 @@ export function ArticleModal({
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({
-                    platforms: ['facebook'],
+                    platforms: ['meta_facebook'],
                     customNote: 'Shared to linked Facebook creator account for monetized referral traffic'
                   })
                 })

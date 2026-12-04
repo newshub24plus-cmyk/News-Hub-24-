@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   Coins,
+  Copy,
   CreditCard,
   Database,
   Download,
@@ -15,6 +16,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -23,7 +25,15 @@ import {
   Wallet
 } from 'lucide-react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { safeReadJson } from '../lib/safeJson';
+import {
+  DEFAULT_WITHDRAWAL_PATTERN_META,
+  isPrefixWithdrawalId,
+  matchesWithdrawalSearch,
+  parseWithdrawalIdParts,
+  type WithdrawalPatternMetadata
+} from '../lib/withdrawalPattern';
 import {
   auth,
   loadMomoWithdrawalOrdersFromFirestore,
@@ -76,18 +86,6 @@ const GHANA_BANK_OPTIONS = [
   { code: 'UMB', label: 'Universal Merchant Bank Ghana (100100)' },
   { code: 'NIB', label: 'National Investment Bank Limited (050100)' }
 ];
-
-async function safeReadJson<T = ReturnType<typeof JSON.parse>>(res: Response): Promise<T> {
-  const text = await res.text();
-  if (!text.trim()) {
-    throw new Error(`Server returned an empty response (HTTP ${res.status}).`);
-  }
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    throw new Error(`Unexpected response format from server (HTTP ${res.status}).`);
-  }
-}
 
 function computeEstimatedWithdrawalFeeUsd(rail: OwnerWithdrawalRail, amountUsd: number): number {
   const withdrawCents = Math.max(0, Math.round((Number.isFinite(amountUsd) ? amountUsd : 0) * 100));
@@ -253,6 +251,7 @@ export interface OwnerPayoutsResponse {
     androidApkNetUsd: number;
     base44AppNetUsd: number;
   };
+  withdrawalPattern?: WithdrawalPatternMetadata;
   methods: OwnerWithdrawalMethod[];
   withdrawals: OwnerWithdrawalRecord[];
   supportedRails: OwnerRailMeta[];
@@ -379,6 +378,7 @@ export interface VerifiableDatabaseReport {
   checksTotal: number;
   checks: VerifiableDatabaseCheck[];
   records: VerifiableLedgerRecord[];
+  withdrawalPattern?: WithdrawalPatternMetadata;
 }
 
 interface OwnerWithdrawalSectionProps {
@@ -559,6 +559,40 @@ export function OwnerWithdrawalSection({
     message: string;
   } | null>(null);
 
+  // Prefix-Based Transaction ID (WD-YYYYMMDD-XXXX) Search & Filter State
+  const [withdrawalSearchQuery, setWithdrawalSearchQuery] = useState<string>('');
+  const [withdrawalStatusFilter, setWithdrawalStatusFilter] = useState<
+    'all' | 'wd_pattern' | 'disbursed' | 'queued' | 'reversed'
+  >('all');
+  const [auditSearchQuery, setAuditSearchQuery] = useState<string>('');
+  const [sampleJsonOpen, setSampleJsonOpen] = useState<boolean>(false);
+  const [sampleJsonPayload, setSampleJsonPayload] = useState<string>('');
+  const [loadingSampleJson, setLoadingSampleJson] = useState<boolean>(false);
+  const [copiedSampleJson, setCopiedSampleJson] = useState<boolean>(false);
+
+  const withdrawalPatternMeta =
+    data?.withdrawalPattern ?? verifiableDb?.withdrawalPattern ?? DEFAULT_WITHDRAWAL_PATTERN_META;
+
+  const filteredWithdrawals = useMemo(() => {
+    return withdrawals.filter((wd) => {
+      if (withdrawalStatusFilter === 'wd_pattern' && !isPrefixWithdrawalId(wd.id)) return false;
+      if (withdrawalStatusFilter === 'disbursed' && wd.status !== 'Disbursed') return false;
+      if (
+        withdrawalStatusFilter === 'queued' &&
+        (wd.status === 'Disbursed' || wd.status === 'Reversed')
+      ) {
+        return false;
+      }
+      if (withdrawalStatusFilter === 'reversed' && wd.status !== 'Reversed') return false;
+      return matchesWithdrawalSearch(wd, withdrawalSearchQuery);
+    });
+  }, [withdrawals, withdrawalSearchQuery, withdrawalStatusFilter]);
+
+  const filteredAuditRecords = useMemo(() => {
+    const records = verifiableDb?.records ?? [];
+    return records.filter((rec) => matchesWithdrawalSearch(rec, auditSearchQuery));
+  }, [verifiableDb?.records, auditSearchQuery]);
+
   const handleCheckPaystackDiagnostics = async () => {
     if (checkingPaystackDiag) return;
     setCheckingPaystackDiag(true);
@@ -586,6 +620,55 @@ export function OwnerWithdrawalSection({
       });
     } finally {
       setCheckingPaystackDiag(false);
+    }
+  };
+
+  const fetchWithdrawalSampleHttp200Json = useCallback(async () => {
+    setLoadingSampleJson(true);
+    try {
+      const qs = new URLSearchParams();
+      if (selectedMethodId) qs.set('methodId', selectedMethodId);
+      const parsedAmount = Number(amountInput);
+      if (Number.isFinite(parsedAmount) && parsedAmount >= 0.01) {
+        qs.set('amountUsd', parsedAmount.toFixed(2));
+      }
+      const res = await fetch(`/api/owner/withdraw/http-200-sample?${qs.toString()}`, {
+        cache: 'no-store'
+      });
+      const payload = await safeReadJson(res);
+      if (!res.ok) {
+        throw new Error(payload.error || 'Unable to generate HTTP 200 JSON sample.');
+      }
+      setSampleJsonPayload(JSON.stringify(payload, null, 2));
+    } catch (err: unknown) {
+      setSampleJsonPayload(
+        JSON.stringify(
+          {
+            error: err instanceof Error ? err.message : 'Unable to load HTTP 200 JSON sample.'
+          },
+          null,
+          2
+        )
+      );
+    } finally {
+      setLoadingSampleJson(false);
+    }
+  }, [selectedMethodId, amountInput]);
+
+  useEffect(() => {
+    if (sampleJsonOpen) {
+      void fetchWithdrawalSampleHttp200Json();
+    }
+  }, [sampleJsonOpen, fetchWithdrawalSampleHttp200Json]);
+
+  const handleCopySampleHttp200Json = async () => {
+    if (!sampleJsonPayload) return;
+    try {
+      await navigator.clipboard.writeText(sampleJsonPayload);
+      setCopiedSampleJson(true);
+      window.setTimeout(() => setCopiedSampleJson(false), 1800);
+    } catch {
+      // Clipboard API unavailable
     }
   };
 
@@ -2766,14 +2849,120 @@ export function OwnerWithdrawalSection({
                       Owner Withdrawal Receipts &amp; Reversal Ledger
                     </h3>
                     <p className="text-[11px] text-[#57534E] dark:text-[#A8A29E]">
-                      Realistic processor fee breakdown · Unlimited expiry · Reverse wrong transactions anytime
+                      Pattern: <span className="font-mono font-semibold text-[#141413] dark:text-[#F5F3EE]">{withdrawalPatternMeta.format}</span> (e.g. <span className="font-mono">{withdrawalPatternMeta.example}</span>) · Paystack Ref: <span className="font-mono">{withdrawalPatternMeta.paystackReferenceExample}</span>
                     </p>
                   </div>
                 </div>
                 <span className="font-mono text-xs text-[#57534E] dark:text-[#A8A29E] tabular-nums shrink-0">
-                  {withdrawals.length} records
+                  {filteredWithdrawals.length}/{withdrawals.length} records
                 </span>
               </div>
+
+              {/* Search Database by Prefix / Date / Transaction ID */}
+              <div className="mx-5 mt-3 p-3 bg-[#FBF9F5] dark:bg-[#10100F] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-2.5">
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                  <div className="relative flex-1">
+                    <Search className="w-3.5 h-3.5 text-[#78716C] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={withdrawalSearchQuery}
+                      onChange={(e) => setWithdrawalSearchQuery(e.target.value)}
+                      placeholder={`Search by ID (${withdrawalPatternMeta.example}), prefix (WD-), date (20261204), Paystack ref, or account…`}
+                      aria-label="Search withdrawals by Prefix Transaction ID, date, or reference"
+                      className="w-full pl-8 pr-3 py-1.5 text-xs font-mono bg-white dark:bg-[#171715] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                    />
+                  </div>
+                  <select
+                    value={withdrawalStatusFilter}
+                    onChange={(e) =>
+                      setWithdrawalStatusFilter(
+                        e.target.value as 'all' | 'wd_pattern' | 'disbursed' | 'queued' | 'reversed'
+                      )
+                    }
+                    aria-label="Filter withdrawal receipts by pattern or status"
+                    className="px-2.5 py-1.5 text-xs bg-white dark:bg-[#171715] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                  >
+                    <option value="all">All Receipts</option>
+                    <option value="wd_pattern">WD- Pattern Only</option>
+                    <option value="disbursed">Disbursed</option>
+                    <option value="queued">Queued</option>
+                    <option value="reversed">Reversed</option>
+                  </select>
+                  {withdrawalSearchQuery.trim() !== '' && (
+                    <button
+                      type="button"
+                      onClick={() => setWithdrawalSearchQuery('')}
+                      className="px-2.5 py-1.5 text-[11px] font-medium text-[#57534E] dark:text-[#A8A29E] bg-white dark:bg-[#171715] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm hover:border-[#141413]"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#57534E] dark:text-[#A8A29E]">
+                  <span>
+                    Prefix Schema: <span className="font-mono text-[#141413] dark:text-[#F5F3EE]">{withdrawalPatternMeta.regex}</span> · Paystack API: <span className="font-mono text-[#141413] dark:text-[#F5F3EE]">{withdrawalPatternMeta.paystackReferenceRegex}</span>
+                  </span>
+                  {withdrawalSearchQuery.trim().toUpperCase().startsWith('WD-') && (
+                    <span
+                      className={`font-mono font-semibold ${
+                        isPrefixWithdrawalId(withdrawalSearchQuery)
+                          ? 'text-[#14532D] dark:text-[#4ADE80]'
+                          : 'text-[#92400E] dark:text-[#FCD34D]'
+                      }`}
+                    >
+                      {isPrefixWithdrawalId(withdrawalSearchQuery)
+                        ? `Matches ${withdrawalPatternMeta.format}`
+                        : 'Partial WD- prefix search'}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <details
+                open={sampleJsonOpen}
+                onToggle={(e) => setSampleJsonOpen((e.currentTarget as HTMLDetailsElement).open)}
+                className="mx-5 mt-3 border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md bg-[#FBF9F5] dark:bg-[#10100F] overflow-hidden"
+              >
+                <summary className="px-3.5 py-2.5 cursor-pointer list-none flex items-center justify-between gap-2 text-xs font-medium text-[#141413] dark:text-[#F5F3EE]">
+                  <span className="inline-flex items-center gap-2">
+                    <FileJson className="w-3.5 h-3.5 text-[#991B1B] dark:text-[#F87171]" />
+                    <span>Withdrawal HTTP 200 JSON Contract (Non-Mutating Preview)</span>
+                  </span>
+                  <span className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E]">
+                    GET /api/owner/withdraw/http-200-sample
+                  </span>
+                </summary>
+                <div className="px-3.5 pb-3 pt-1 border-t border-[#E5E2DC] dark:border-[#2C2A26] space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] text-[#57534E] dark:text-[#A8A29E]">
+                      Matches live <span className="font-mono">POST /api/owner/withdraw</span> HTTP 200 JSON response for your selected rail &amp; amount.
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={loadingSampleJson}
+                        onClick={() => void fetchWithdrawalSampleHttp200Json()}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#171715] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm hover:border-[#141413] disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${loadingSampleJson ? 'animate-spin' : ''}`} />
+                        <span>{loadingSampleJson ? 'Generating…' : 'Refresh Sample'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!sampleJsonPayload}
+                        onClick={() => void handleCopySampleHttp200Json()}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-white bg-[#141413] dark:bg-[#991B1B] rounded-sm hover:opacity-90 disabled:opacity-50"
+                      >
+                        {copiedSampleJson ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                        <span>{copiedSampleJson ? 'Copied' : 'Copy JSON'}</span>
+                      </button>
+                    </div>
+                  </div>
+                  <pre className="max-h-72 overflow-auto p-3 text-[11px] leading-relaxed font-mono bg-white dark:bg-[#171715] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-sm text-[#141413] dark:text-[#F5F3EE]">
+                    {sampleJsonPayload || (loadingSampleJson ? 'Loading realistic HTTP 200 JSON…' : '{}')}
+                  </pre>
+                </div>
+              </details>
 
               <div className="mx-5 mt-3 p-3 bg-[#FBF9F5] dark:bg-[#10100F] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md text-[11px] text-[#44403C] dark:text-[#D6D3CD] leading-relaxed">
                 <p className="font-semibold text-[#141413] dark:text-[#F5F3EE] mb-1">
@@ -2824,12 +3013,20 @@ export function OwnerWithdrawalSection({
               )}
 
               <div className="divide-y divide-[#E5E2DC] dark:divide-[#2C2A26] max-h-96 overflow-y-auto">
-                {withdrawals.map((wd) => {
+                {filteredWithdrawals.length === 0 ? (
+                  <p className="px-5 py-6 text-xs text-center text-[#57534E] dark:text-[#A8A29E]">
+                    {withdrawals.length === 0
+                      ? `No withdrawals recorded yet. New withdrawals generate IDs like ${withdrawalPatternMeta.example}.`
+                      : 'No withdrawal receipts match your current WD- ID / date / reference search.'}
+                  </p>
+                ) : (
+                  filteredWithdrawals.map((wd) => {
                   const isReversed = wd.status === 'Reversed';
                   const isEditingReversal = reversingWithdrawalId === wd.id;
                   const feeUsd = wd.processorFeeUsd ?? 0;
                   const netUsd = wd.netSettledUsd ?? wd.amountUsd;
                   const isExternalSettled = wd.externalGatewaySettled === true;
+                  const parsedId = parseWithdrawalIdParts(wd.id);
 
                   return (
                     <div key={wd.id} className="px-5 py-4 space-y-2.5 text-xs">
@@ -2859,6 +3056,11 @@ export function OwnerWithdrawalSection({
                                 }`}
                               >
                                 {isExternalSettled ? 'Live Sent' : 'Queued · Pending Keys'}
+                              </span>
+                            )}
+                            {parsedId.isCanonical && (
+                              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded-sm border bg-[#F5F2EB] dark:bg-[#242320] text-[#141413] dark:text-[#F5F3EE] border-[#D6D1C7] dark:border-[#3A3732]">
+                                WD · {parsedId.formattedDate} · {parsedId.codeSegment}
                               </span>
                             )}
                           </div>
@@ -3004,7 +3206,8 @@ export function OwnerWithdrawalSection({
                       )}
                     </div>
                   );
-                })}
+                })
+                )}
               </div>
             </div>
           </div>
@@ -3096,22 +3299,35 @@ export function OwnerWithdrawalSection({
             )}
 
             <div className="border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md overflow-hidden">
-              <div className="px-4 py-2.5 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] flex items-center justify-between text-xs">
+              <div className="px-4 py-2.5 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
                 <span className="font-semibold text-[#141413] dark:text-[#F5F3EE] flex items-center gap-1.5">
                   <ShieldCheck className="w-3.5 h-3.5 text-[#14532D] dark:text-[#4ADE80]" />
                   <span>Background Audit Log</span>
                 </span>
-                <span className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E] tabular-nums">
-                  {(verifiableDb?.records ?? []).length} entries
-                </span>
+                <div className="flex items-center gap-2">
+                  <div className="relative">
+                    <Search className="w-3 h-3 text-[#78716C] absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={auditSearchQuery}
+                      onChange={(e) => setAuditSearchQuery(e.target.value)}
+                      placeholder="Search WD-, ref, or note…"
+                      aria-label="Search verifiable database audit log"
+                      className="pl-6 pr-2 py-1 text-[11px] font-mono bg-white dark:bg-[#141413] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm text-[#141413] dark:text-[#F5F3EE] w-48"
+                    />
+                  </div>
+                  <span className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E] tabular-nums shrink-0">
+                    {filteredAuditRecords.length}/{(verifiableDb?.records ?? []).length} entries
+                  </span>
+                </div>
               </div>
               <div className="max-h-56 overflow-y-auto overflow-x-auto divide-y divide-[#E5E2DC] dark:divide-[#2C2A26] bg-[#FBF9F5] dark:bg-[#10100F]">
-                {(verifiableDb?.records ?? []).length === 0 ? (
+                {filteredAuditRecords.length === 0 ? (
                   <p className="p-4 text-xs text-[#57534E] dark:text-[#A8A29E]">
-                    No audit records loaded.
+                    No audit records match your search.
                   </p>
                 ) : (
-                  (verifiableDb?.records ?? []).map((rec) => {
+                  filteredAuditRecords.map((rec) => {
                     const isPositive = rec.deltaUsd >= 0;
                     return (
                       <div key={rec.id} className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
@@ -3122,6 +3338,9 @@ export function OwnerWithdrawalSection({
                             </span>
                             <span className="font-mono text-[11px] font-semibold text-[#991B1B] dark:text-[#F87171]">
                               {rec.recordType}
+                            </span>
+                            <span className="font-mono text-[11px] text-[#141413] dark:text-[#F5F3EE]">
+                              Ref: {rec.referenceId}
                             </span>
                             <span className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E]">
                               {rec.networkCode} · {rec.accountMasked}

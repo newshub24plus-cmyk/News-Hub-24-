@@ -21,6 +21,12 @@ import {
   syncVerifiableRecordToFirestore
 } from '../lib/firebase';
 import { safeReadJson } from '../lib/safeJson';
+import {
+  DEFAULT_WITHDRAWAL_PATTERN_META,
+  isPrefixWithdrawalId,
+  matchesWithdrawalSearch,
+  type WithdrawalPatternMetadata
+} from '../lib/withdrawalPattern';
 import type { CommunityFollowerRecord, CommunitySnapshotResponse } from './CommunityEngagementSection';
 import type { MonetizationSummary } from './PaymentModal';
 import type {
@@ -210,6 +216,7 @@ export interface CreatorProfileDashboardResponse {
   totalConsolidatableUsd: number;
   preferredMethods: OwnerWithdrawalMethod[];
   recentWithdrawals: OwnerWithdrawalRecord[];
+  withdrawalPattern?: WithdrawalPatternMetadata;
   fxRates: AfricaFxRates;
   solUsdRate: SolPriceInfo;
   settlementStatus: SettlementStatusInfo;
@@ -324,6 +331,10 @@ export function CreatorProfileDashboardSection({
   const [storySearch, setStorySearch] = useState<string>('');
   const [storyCategoryFilter, setStoryCategoryFilter] = useState<string>('All');
   const [ledgerDirectionFilter, setLedgerDirectionFilter] = useState<string>('all');
+  const [payoutSearchQuery, setPayoutSearchQuery] = useState<string>('');
+  const [payoutStatusFilter, setPayoutStatusFilter] = useState<
+    'all' | 'wd_pattern' | 'settled' | 'queued' | 'reversed'
+  >('all');
 
   // Initialize selected method & default withdrawal amount when profile payload loads
   useEffect(() => {
@@ -423,9 +434,31 @@ export function CreatorProfileDashboardSection({
 
   const filteredLedgerTransfers = useMemo(() => {
     const rows = data?.creatorWallet.recentWalletTransfers ?? [];
-    if (ledgerDirectionFilter === 'all') return rows;
-    return rows.filter((t) => t.direction === ledgerDirectionFilter);
-  }, [data?.creatorWallet.recentWalletTransfers, ledgerDirectionFilter]);
+    const byDir =
+      ledgerDirectionFilter === 'all'
+        ? rows
+        : rows.filter((t) => t.direction === ledgerDirectionFilter);
+    if (!payoutSearchQuery.trim()) return byDir;
+    return byDir.filter((t) => matchesWithdrawalSearch(t, payoutSearchQuery));
+  }, [data?.creatorWallet.recentWalletTransfers, ledgerDirectionFilter, payoutSearchQuery]);
+
+  const withdrawalPatternMeta = data?.withdrawalPattern ?? DEFAULT_WITHDRAWAL_PATTERN_META;
+
+  const filteredRecentWithdrawals = useMemo(() => {
+    const rows = data?.recentWithdrawals ?? [];
+    return rows.filter((wd) => {
+      if (payoutStatusFilter === 'wd_pattern' && !isPrefixWithdrawalId(wd.id)) return false;
+      if (payoutStatusFilter === 'settled' && !wd.externalGatewaySettled) return false;
+      if (
+        payoutStatusFilter === 'queued' &&
+        (wd.externalGatewaySettled || wd.status === 'Reversed')
+      ) {
+        return false;
+      }
+      if (payoutStatusFilter === 'reversed' && wd.status !== 'Reversed') return false;
+      return matchesWithdrawalSearch(wd, payoutSearchQuery);
+    });
+  }, [data?.recentWithdrawals, payoutSearchQuery, payoutStatusFilter]);
 
   const continentEntries = useMemo(() => {
     const map = data?.continentCounts ?? {};
@@ -1601,14 +1634,45 @@ export function CreatorProfileDashboardSection({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Recent Withdrawals with Dispatch Live & Reverse */}
           <div className="lg:col-span-6 border border-[#E5E2DC] dark:border-[#2C2A26] bg-white dark:bg-[#141413] rounded-md overflow-hidden">
-            <div className="p-4 sm:p-5 border-b border-[#E5E2DC] dark:border-[#2C2A26] flex items-center justify-between gap-2">
-              <div>
-                <h3 className="font-serif text-lg font-bold text-[#141413] dark:text-[#F5F3EE]">
-                  External Payout Queue &amp; History
-                </h3>
-                <p className="text-xs text-[#57534E] dark:text-[#A8A29E] mt-0.5">
-                  Total External Disbursed: <span className="font-mono tabular-nums">${data.creatorWallet.totalExternalDisbursedUsd.toFixed(2)}</span> · Locked Queued: <span className="font-mono tabular-nums">${data.creatorWallet.lockedInQueuedExternalUsd.toFixed(2)}</span>
-                </p>
+            <div className="p-4 sm:p-5 border-b border-[#E5E2DC] dark:border-[#2C2A26] space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-serif text-lg font-bold text-[#141413] dark:text-[#F5F3EE]">
+                    External Payout Queue &amp; History
+                  </h3>
+                  <p className="text-xs text-[#57534E] dark:text-[#A8A29E] mt-0.5">
+                    ID Format: <span className="font-mono font-semibold text-[#141413] dark:text-[#F5F3EE]">{withdrawalPatternMeta.format}</span> ({withdrawalPatternMeta.example}) · Disbursed: <span className="font-mono tabular-nums">${data.creatorWallet.totalExternalDisbursedUsd.toFixed(2)}</span> · Queued: <span className="font-mono tabular-nums">${data.creatorWallet.lockedInQueuedExternalUsd.toFixed(2)}</span>
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                <div className="relative flex-1">
+                  <Search className="w-3.5 h-3.5 text-[#78716C] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={payoutSearchQuery}
+                    onChange={(e) => setPayoutSearchQuery(e.target.value)}
+                    placeholder={`Search ${withdrawalPatternMeta.example}, WD-, date, or Paystack ref…`}
+                    aria-label="Search external payout queue by transaction ID or prefix"
+                    className="w-full pl-8 pr-3 py-1.5 text-xs font-mono bg-[#FBF9F5] dark:bg-[#1C1B19] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE]"
+                  />
+                </div>
+                <select
+                  value={payoutStatusFilter}
+                  onChange={(e) =>
+                    setPayoutStatusFilter(
+                      e.target.value as 'all' | 'wd_pattern' | 'settled' | 'queued' | 'reversed'
+                    )
+                  }
+                  aria-label="Filter external payouts by pattern or status"
+                  className="px-2.5 py-1.5 text-xs bg-[#FBF9F5] dark:bg-[#1C1B19] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE]"
+                >
+                  <option value="all">All Payouts</option>
+                  <option value="wd_pattern">WD- Pattern</option>
+                  <option value="settled">Settled</option>
+                  <option value="queued">Queued</option>
+                  <option value="reversed">Reversed</option>
+                </select>
               </div>
             </div>
 
@@ -1625,9 +1689,11 @@ export function CreatorProfileDashboardSection({
               </div>
             )}
 
-            {data.recentWithdrawals.length === 0 ? (
+            {filteredRecentWithdrawals.length === 0 ? (
               <div className="p-6 text-center text-xs text-[#57534E] dark:text-[#A8A29E]">
-                No external withdrawals submitted yet. Funds inside Creator Wallet remain protected until you withdraw.
+                {data.recentWithdrawals.length === 0
+                  ? `No external withdrawals submitted yet. New transactions follow ${withdrawalPatternMeta.format} (e.g. ${withdrawalPatternMeta.example}).`
+                  : 'No external withdrawals match your current search or filter.'}
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -1641,7 +1707,7 @@ export function CreatorProfileDashboardSection({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#E5E2DC] dark:divide-[#2C2A26]">
-                    {data.recentWithdrawals.slice(0, 10).map((wd) => {
+                    {filteredRecentWithdrawals.slice(0, 10).map((wd) => {
                       const canDispatch =
                         wd.status !== 'Reversed' && !wd.externalGatewaySettled;
                       const canReverse = wd.status !== 'Reversed';
@@ -1651,8 +1717,8 @@ export function CreatorProfileDashboardSection({
                             <div className="font-medium text-[#141413] dark:text-[#F5F3EE]">
                               {wd.destinationLabel} ({wd.maskedAccount})
                             </div>
-                            <div className="text-[11px] font-mono text-[#57534E] dark:text-[#A8A29E]">
-                              {wd.id} · {wd.railLabel}
+                            <div className="text-[11px] font-mono text-[#57534E] dark:text-[#A8A29E] break-all">
+                              {wd.id} · Ref {wd.settlementReference ?? wd.id} · {wd.railLabel}
                             </div>
                           </td>
                           <td className="py-2.5 px-3 text-[#57534E] dark:text-[#A8A29E]">

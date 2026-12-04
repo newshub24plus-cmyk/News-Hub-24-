@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { safeParseGatewayJson } from './realMonetization.ts';
 
 export type SyndicationPlatform =
   | 'website'
@@ -300,7 +301,8 @@ export async function dispatchStoryToPlatforms(params: {
           }
         );
         if (fbRes.ok) {
-          const fbJson = (await fbRes.json()) as { id?: string };
+          const fbParsed = await safeParseGatewayJson<{ id?: string }>(fbRes);
+          const fbJson = fbParsed.parsed ?? {};
           deliveryResults.push({
             platform: platId,
             platformLabel: spec.label,

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import type { NewsArticle } from '../data/newsData';
+import { safeReadJson } from '../lib/safeJson';
 import { CreatorStudioPaymentCard } from './CreatorStudioPaymentCard';
 import { GhanaPayGateway } from './GhanaPayGateway';
 import type { OwnerWithdrawalRecord } from './OwnerWithdrawalSection';
@@ -155,18 +156,6 @@ const STATUS_BADGE_STYLES: Record<
       'text-[#991B1B] dark:text-[#FCA5A5] bg-[#FEF2F2] dark:bg-[#2A1515] border-[#FECACA] dark:border-[#7F1D1D]'
   }
 };
-
-async function safeReadJson<T = ReturnType<typeof JSON.parse>>(res: Response): Promise<T> {
-  const text = await res.text();
-  if (!text.trim()) {
-    throw new Error(`Server returned an empty response (HTTP ${res.status}).`);
-  }
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    throw new Error(`Unexpected response format from server (HTTP ${res.status}).`);
-  }
-}
 
 export function MonetizationSection({
   data,

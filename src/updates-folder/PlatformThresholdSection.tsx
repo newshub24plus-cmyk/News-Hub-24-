@@ -614,15 +614,17 @@ export function PlatformThresholdSection({
     const chosenArticle = articles.find((a) => a.slug === fbShareStorySlug) ?? articles[0];
     if (!chosenArticle) return;
     try {
-      await fetch('/api/community/syndicate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          articleId: chosenArticle.id,
-          platforms: ['facebook'],
-          note: `Monetized Facebook share → ${linkedFacebookUrl}`
-        })
-      });
+      await fetch(
+        `/api/articles/${encodeURIComponent(chosenArticle.id)}/publish-across-platforms`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            platforms: ['meta_facebook'],
+            customNote: `Monetized Facebook share → ${linkedFacebookUrl}`
+          })
+        }
+      );
     } catch {
       // Non-blocking syndication log
     }

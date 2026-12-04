@@ -1,6 +1,5 @@
 const CACHE_NAME = 'nh24-standalone-2026.5';
 const STATIC_ASSETS = [
-  '/',
   '/manifest.webmanifest',
   '/icon.svg',
   '/pwa-192x192.png',
@@ -9,7 +8,7 @@ const STATIC_ASSETS = [
   '/apple-touch-icon.png'
 ];
 
-// Read-only public news endpoints safe for offline reading cache
+// Read-only public news endpoints safe for offline reading cache (JSON only)
 const OFFLINE_NEWS_API_ALLOWLIST = [
   '/api/articles',
   '/api/analytics',
@@ -18,20 +17,69 @@ const OFFLINE_NEWS_API_ALLOWLIST = [
   '/api/continental-network'
 ];
 
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS)).catch(() => undefined)
+function isDevPreviewHost() {
+  const host = (self.location && self.location.hostname ? self.location.hostname : '').toLowerCase();
+  return host.startsWith('ais-dev-') || host === 'localhost' || host === '127.0.0.1';
+}
+
+function isViteDevAsset(pathname) {
+  return (
+    pathname.startsWith('/@vite') ||
+    pathname.startsWith('/@react-refresh') ||
+    pathname.startsWith('/@id/') ||
+    pathname.startsWith('/@fs/') ||
+    pathname.startsWith('/src/') ||
+    pathname.startsWith('/node_modules/')
   );
+}
+
+function isJsonResponse(response) {
+  if (!response) return false;
+  const ct = (response.headers.get('content-type') || '').toLowerCase();
+  return ct.includes('application/json') || ct.includes('+json');
+}
+
+async function purgeNonJsonApiEntriesFromCache() {
+  try {
+    const cache = await caches.open(CACHE_NAME);
+    const requests = await cache.keys();
+    await Promise.all(
+      requests.map(async (req) => {
+        try {
+          const reqUrl = new URL(req.url);
+          if (/^\/+api(?:\/|$)/i.test(reqUrl.pathname)) {
+            const match = await cache.match(req);
+            if (!match || match.redirected || !isJsonResponse(match)) {
+              await cache.delete(req);
+            }
+          }
+        } catch {
+          // Ignore malformed cache keys
+        }
+      })
+    );
+  } catch {
+    // Non-fatal cache maintenance
+  }
+}
+
+self.addEventListener('install', (event) => {
+  if (!isDevPreviewHost()) {
+    event.waitUntil(
+      caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS)).catch(() => undefined)
+    );
+  }
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(
-        keys.map((key) => (key !== CACHE_NAME ? caches.delete(key) : Promise.resolve()))
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(keys.map((key) => (key !== CACHE_NAME ? caches.delete(key) : Promise.resolve())))
       )
-    )
+      .then(() => purgeNonJsonApiEntriesFromCache())
   );
   self.clients.claim();
 });
@@ -42,38 +90,66 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Never cache authenticated developer v1 API, payouts, admin, or binary APK downloads
+  const normalizedPath = url.pathname.replace(/^\/{2,}/, '/').toLowerCase();
+
+  // Never intercept or cache Vite dev modules or ephemeral dev preview hosts
+  if (isDevPreviewHost() || isViteDevAsset(url.pathname)) {
+    return;
+  }
+
+  // Never cache authenticated developer v1 API, payouts, admin, notifications SSE, or binary APK downloads
   if (
-    url.pathname.startsWith('/api/v1/') ||
-    url.pathname.startsWith('/api/developer/') ||
-    url.pathname.startsWith('/api/owner/') ||
-    url.pathname.startsWith('/api/monetization/paystack') ||
-    url.pathname.startsWith('/downloads/')
+    normalizedPath.startsWith('/api/v1/') ||
+    normalizedPath.startsWith('/api/developer/') ||
+    normalizedPath.startsWith('/api/owner/') ||
+    normalizedPath.startsWith('/api/monetization/paystack') ||
+    normalizedPath.startsWith('/api/notifications/') ||
+    normalizedPath.startsWith('/downloads/')
   ) {
     return;
   }
 
-  // Network-first with offline cache fallback for public read-only news feeds
-  if (OFFLINE_NEWS_API_ALLOWLIST.some((prefix) => url.pathname === prefix || url.pathname.startsWith(`${prefix}/`))) {
+  // Network-first with strict JSON-only offline cache fallback for public read-only news feeds
+  if (OFFLINE_NEWS_API_ALLOWLIST.some((prefix) => normalizedPath === prefix || normalizedPath.startsWith(`${prefix}/`))) {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          if (response && response.status === 200) {
+          if (
+            response &&
+            response.status === 200 &&
+            !response.redirected &&
+            (response.type === 'basic' || response.type === 'cors') &&
+            isJsonResponse(response)
+          ) {
             const copy = response.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => undefined);
           }
           return response;
         })
-        .catch(() => caches.match(request))
+        .catch(() =>
+          caches.match(request).then((cached) => {
+            if (cached && isJsonResponse(cached) && !cached.redirected) {
+              return cached;
+            }
+            return new Response(
+              JSON.stringify({ error: 'Offline: network unavailable for live news feed.' }),
+              {
+                status: 503,
+                headers: { 'Content-Type': 'application/json; charset=utf-8' }
+              }
+            );
+          })
+        )
     );
     return;
   }
 
   // Never cache other private/dynamic API routes or XML sitemaps
   if (
-    url.pathname.startsWith('/api/') ||
-    url.pathname.startsWith('/rss/') ||
-    url.pathname.endsWith('.xml')
+    normalizedPath === '/api' ||
+    normalizedPath.startsWith('/api/') ||
+    normalizedPath.startsWith('/rss/') ||
+    normalizedPath.endsWith('.xml')
   ) {
     return;
   }
@@ -83,21 +159,30 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          const copy = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => undefined);
+          if (response && response.status === 200 && !response.redirected) {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => undefined);
+          }
           return response;
         })
-        .catch(() => caches.match(request).then((cached) => cached || caches.match('/')))
+        .catch(() =>
+          caches.match(request).then((cached) => cached || caches.match('/')).then((res) => res || Response.error())
+        )
     );
     return;
   }
 
-  // Stale-while-revalidate for static assets & icons
+  // Stale-while-revalidate for static assets & icons (never API)
   event.respondWith(
     caches.match(request).then((cached) => {
       const networkFetch = fetch(request)
         .then((response) => {
-          if (response && response.status === 200) {
+          if (
+            response &&
+            response.status === 200 &&
+            !response.redirected &&
+            !(response.headers.get('content-type') || '').toLowerCase().includes('text/html')
+          ) {
             const copy = response.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => undefined);
           }

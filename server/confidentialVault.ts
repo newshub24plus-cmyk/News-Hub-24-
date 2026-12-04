@@ -361,7 +361,13 @@ function decryptPayload(envelope: EncryptedEnvelope, passkey: string, saltHex: s
     decipher.update(Buffer.from(envelope.ciphertext, 'hex')),
     decipher.final()
   ]);
-  return JSON.parse(decrypted.toString('utf8')) as ConfidentialDecryptedPayload;
+  try {
+    return JSON.parse(decrypted.toString('utf8')) as ConfidentialDecryptedPayload;
+  } catch {
+    throw Object.assign(new Error('Sealed dossier payload is corrupted or unreadable.'), {
+      status: 500
+    });
+  }
 }
 
 function computeIntegrityDigest(caseId: string, createdAt: string, ciphertextHex: string): string {

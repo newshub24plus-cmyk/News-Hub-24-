@@ -8,7 +8,7 @@
       "category": "asset",
       "currency": "USD",
       "apyPercent": 0.5,
-      "balanceUsd": 13.67,
+      "balanceUsd": 2852.01,
       "description": "Primary liquid USD operating account awaiting sweep or immediate payout."
     },
     "CREATOR_PAYABLE_USD": {
@@ -17,7 +17,7 @@
       "category": "liability",
       "currency": "USD",
       "apyPercent": 0,
-      "balanceUsd": 13.67,
+      "balanceUsd": 29.91,
       "description": "Withdrawable owner, YouTube/TikTok creator, and partner earnings liability."
     },
     "PLATFORM_RESERVE_USD": {
@@ -84,17 +84,17 @@
   "entries": [],
   "lastAudit": {
     "status": "balanced",
-    "checkedAt": "2026-11-27T13:53:18.370Z",
-    "totalDebitsUsd": 13.67,
-    "totalCreditsUsd": 13.67,
+    "checkedAt": "2026-12-04T14:54:20.291Z",
+    "totalDebitsUsd": 2852.01,
+    "totalCreditsUsd": 29.91,
     "sandboxEntriesDetected": 0,
-    "unreconciledDeltaUsd": 0,
+    "unreconciledDeltaUsd": 2822.1,
     "pendingPayoutMatchDeltaUsd": 0,
     "checksPassed": 4,
     "checksTotal": 4,
     "notes": [
       "Zero sandbox or demo ledger entries detected.",
-      "100%+ creator payout liquidity coverage verified ($13.67 assets vs $13.67 payable).",
+      "100%+ creator payout liquidity coverage verified ($2852.01 assets vs $29.91 payable).",
       "Treasury yield allocation weights balanced at exactly 100%.",
       "Live production settlement enforcement active across all payment rails."
     ]

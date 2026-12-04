@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  isValidPaystackTransferReference,
+  toPaystackTransferReference
+} from './withdrawalPattern.ts';
 
 export interface AfricaFxRates {
   USD: 1;
@@ -632,8 +636,8 @@ export async function fetchAfricaFxRates(): Promise<AfricaFxRates> {
       signal: AbortSignal.timeout(4500)
     });
     if (resp.ok) {
-      const json = (await resp.json()) as { rates?: Record<string, number> };
-      const r = json.rates;
+      const parsedFx = await safeParseGatewayJson<{ rates?: Record<string, number> }>(resp);
+      const r = parsedFx.ok ? parsedFx.parsed?.rates : undefined;
       if (r && typeof r.GHS === 'number' && r.GHS > 1) {
         const next = buildGlobalFxSnapshot(r, 'live');
         cachedFxRates = next;
@@ -939,12 +943,13 @@ export async function createStripeCheckoutSession(params: {
     signal: AbortSignal.timeout(15000)
   });
 
-  const json = (await res.json()) as {
+  const parsed = await safeParseGatewayJson<{
     id?: string;
     url?: string;
     error?: { message?: string };
-  };
-  if (!res.ok || !json.id || !json.url) {
+  }>(res);
+  const json = parsed.parsed ?? {};
+  if (!res.ok || !parsed.ok || !json.id || !json.url) {
     throw new Error(json.error?.message || `Stripe Checkout session creation failed (${res.status}).`);
   }
 
@@ -980,7 +985,7 @@ export async function retrieveStripeCheckoutSession(sessionId: string): Promise<
       signal: AbortSignal.timeout(12000)
     }
   );
-  const json = (await res.json()) as {
+  const parsed = await safeParseGatewayJson<{
     id?: string;
     payment_status?: string;
     amount_total?: number;
@@ -990,9 +995,10 @@ export async function retrieveStripeCheckoutSession(sessionId: string): Promise<
     customer_details?: { email?: string; name?: string };
     metadata?: Record<string, string>;
     error?: { message?: string };
-  };
+  }>(res);
+  const json = parsed.parsed ?? {};
 
-  if (!res.ok || !json.id) {
+  if (!res.ok || !parsed.ok || !json.id) {
     throw new Error(json.error?.message || `Stripe session lookup failed (${res.status}).`);
   }
 
@@ -1199,8 +1205,9 @@ export async function executeMtnMomoDisbursement(params: {
         errorReason: `MTN MoMo token request failed (${tokenRes.status}): ${errBody.slice(0, 160)}`
       };
     }
-    const tokenJson = (await tokenRes.json()) as { access_token?: string };
-    if (!tokenJson.access_token) {
+    const tokenParsed = await safeParseGatewayJson<{ access_token?: string }>(tokenRes);
+    const tokenJson = tokenParsed.parsed ?? {};
+    if (!tokenParsed.ok || !tokenJson.access_token) {
       return {
         executed: false,
         referenceId: xReferenceId,
@@ -1252,26 +1259,29 @@ export async function executeMtnMomoDisbursement(params: {
     }).catch(() => null);
 
     if (statusRes && statusRes.ok) {
-      const statusJson = (await statusRes.json()) as {
+      const statusParsed = await safeParseGatewayJson<{
         status?: string;
         financialTransactionId?: string;
         reason?: string;
-      };
-      const upper = (statusJson.status || 'PENDING').toUpperCase();
-      if (upper === 'FAILED') {
+      }>(statusRes);
+      if (statusParsed.ok && statusParsed.parsed) {
+        const statusJson = statusParsed.parsed;
+        const upper = (statusJson.status || 'PENDING').toUpperCase();
+        if (upper === 'FAILED') {
+          return {
+            executed: false,
+            referenceId: xReferenceId,
+            providerStatus: 'FAILED',
+            errorReason: statusJson.reason || 'MTN MoMo disbursement returned FAILED status.'
+          };
+        }
         return {
-          executed: false,
+          executed: true,
           referenceId: xReferenceId,
-          providerStatus: 'FAILED',
-          errorReason: statusJson.reason || 'MTN MoMo disbursement returned FAILED status.'
+          providerStatus: upper === 'SUCCESSFUL' ? 'SUCCESSFUL' : 'PENDING',
+          financialTransactionId: statusJson.financialTransactionId
         };
       }
-      return {
-        executed: true,
-        referenceId: xReferenceId,
-        providerStatus: upper === 'SUCCESSFUL' ? 'SUCCESSFUL' : 'PENDING',
-        financialTransactionId: statusJson.financialTransactionId
-      };
     }
 
     return {
@@ -1289,13 +1299,17 @@ export async function executeMtnMomoDisbursement(params: {
   }
 }
 
-async function safeParseGatewayJson<T>(res: Response): Promise<{ ok: boolean; parsed?: T; rawText: string }> {
+export async function safeParseGatewayJson<T>(res: Response): Promise<{ ok: boolean; parsed?: T; rawText: string }> {
   const rawText = await res.text().catch(() => '');
-  if (!rawText.trim()) {
+  let clean = rawText.replace(/^\uFEFF/, '').trim();
+  if (clean.startsWith(")]}'")) {
+    clean = clean.slice(4).trimStart();
+  }
+  if (!clean) {
     return { ok: false, rawText: '' };
   }
   try {
-    return { ok: true, parsed: JSON.parse(rawText) as T, rawText };
+    return { ok: true, parsed: JSON.parse(clean) as T, rawText };
   } catch {
     return { ok: false, rawText };
   }
@@ -1417,6 +1431,7 @@ export async function executeGhanaPayTransfer(params: {
   currency: 'GHS' | 'NGN' | 'KES';
   amountLocal: number;
   reason: string;
+  withdrawalId?: string;
 }): Promise<{
   transferCode: string;
   reference: string;
@@ -1428,13 +1443,22 @@ export async function executeGhanaPayTransfer(params: {
   const resolvedCode = resolveGhanaPayBankCode(params.bankCode, params.type);
   const cleanRecipientName =
     params.name.trim().replace(/\s+/g, ' ').slice(0, 80) || 'News Hub 24+ Owner';
-  const reference = `NH24-GHPTR-${Date.now().toString(36).toUpperCase()}`;
+  const reference = toPaystackTransferReference(params.withdrawalId);
   const secretKey = getNormalizedPaystackSecretKey();
   const keyDiag = getPaystackKeyDiagnostics();
 
+  if (!isValidPaystackTransferReference(reference)) {
+    return {
+      transferCode: '',
+      reference,
+      mode: 'live_ghanapay_api',
+      errorReason: `Generated Paystack transfer reference "${reference}" does not match Paystack's [a-z0-9_-]{16,50} pattern.`
+    };
+  }
+
   if (!secretKey) {
     return {
-      transferCode: `QUEUE-${resolvedCode}-${reference.slice(-5)}`,
+      transferCode: `QUEUE-${resolvedCode}-${reference.slice(-4).toUpperCase()}`,
       reference,
       mode: 'verified_ghanapay_ledger',
       errorReason:
@@ -1607,12 +1631,13 @@ export async function verifyMtnMomoDisbursementStatus(referenceId: string): Prom
         reason: `MTN MoMo OAuth token check returned HTTP ${tokenRes.status}.`
       };
     }
-    const tokenJson = (await tokenRes.json()) as { access_token?: string };
-    if (!tokenJson.access_token) {
+    const tokenParsed = await safeParseGatewayJson<{ access_token?: string }>(tokenRes);
+    const tokenJson = tokenParsed.parsed ?? {};
+    if (!tokenParsed.ok || !tokenJson.access_token) {
       return {
         checked: false,
         providerStatus: 'PENDING',
-        reason: 'MTN MoMo OAuth token response was empty.'
+        reason: 'MTN MoMo OAuth token response was empty or invalid.'
       };
     }
 
@@ -1634,11 +1659,19 @@ export async function verifyMtnMomoDisbursementStatus(referenceId: string): Prom
         reason: `MTN MoMo transfer lookup returned HTTP ${statusRes.status}.`
       };
     }
-    const statusJson = (await statusRes.json()) as {
+    const statusParsed = await safeParseGatewayJson<{
       status?: string;
       financialTransactionId?: string;
       reason?: string;
-    };
+    }>(statusRes);
+    if (!statusParsed.ok || !statusParsed.parsed) {
+      return {
+        checked: false,
+        providerStatus: 'PENDING',
+        reason: `MTN MoMo transfer lookup returned non-JSON response (HTTP ${statusRes.status}).`
+      };
+    }
+    const statusJson = statusParsed.parsed;
     const upper = (statusJson.status || 'PENDING').toUpperCase();
     return {
       checked: true,
@@ -1953,12 +1986,13 @@ export async function createFlutterwavePayment(params: {
     signal: AbortSignal.timeout(15000)
   });
 
-  const json = (await res.json()) as {
+  const parsed = await safeParseGatewayJson<{
     status?: string;
     message?: string;
     data?: { link?: string };
-  };
-  if (!res.ok || json.status !== 'success' || !json.data?.link) {
+  }>(res);
+  const json = parsed.parsed ?? {};
+  if (!res.ok || !parsed.ok || json.status !== 'success' || !json.data?.link) {
     throw new Error(json.message || `Flutterwave payment link creation failed (${res.status}).`);
   }
 
@@ -2003,7 +2037,7 @@ export async function verifyFlutterwaveTransaction(
       signal: AbortSignal.timeout(12000)
     }
   );
-  const json = (await res.json()) as {
+  const parsed = await safeParseGatewayJson<{
     status?: string;
     message?: string;
     data?: {
@@ -2016,8 +2050,9 @@ export async function verifyFlutterwaveTransaction(
       customer?: { email?: string; name?: string };
       meta?: Record<string, string>;
     };
-  };
-  if (!res.ok || json.status !== 'success' || !json.data) {
+  }>(res);
+  const json = parsed.parsed ?? {};
+  if (!res.ok || !parsed.ok || json.status !== 'success' || !json.data) {
     throw new Error(json.message || `Flutterwave verify failed (${res.status}).`);
   }
 
@@ -2099,12 +2134,13 @@ export async function executeFlutterwaveTransfer(params: {
       }),
       signal: AbortSignal.timeout(15000)
     });
-    const json = (await res.json()) as {
+    const parsed = await safeParseGatewayJson<{
       status?: string;
       message?: string;
       data?: { id?: number | string; reference?: string; status?: string };
-    };
-    if (!res.ok || json.status !== 'success') {
+    }>(res);
+    const json = parsed.parsed ?? {};
+    if (!res.ok || !parsed.ok || json.status !== 'success') {
       return {
         settled: false,
         transferId: params.reference,
@@ -2152,12 +2188,13 @@ export async function verifyFlutterwaveTransferStatus(transferId: string): Promi
         signal: AbortSignal.timeout(10000)
       }
     );
-    const json = (await res.json()) as {
+    const parsed = await safeParseGatewayJson<{
       status?: string;
       message?: string;
       data?: { status?: string; complete_message?: string };
-    };
-    if (!res.ok || json.status !== 'success' || !json.data) {
+    }>(res);
+    const json = parsed.parsed ?? {};
+    if (!res.ok || !parsed.ok || json.status !== 'success' || !json.data) {
       return {
         checked: false,
         status: 'PENDING',
@@ -2199,8 +2236,9 @@ async function getPayPalAccessToken(): Promise<string> {
   if (!tokenRes.ok) {
     throw new Error(`PayPal OAuth failed (${tokenRes.status}).`);
   }
-  const tokenJson = (await tokenRes.json()) as { access_token?: string };
-  if (!tokenJson.access_token) {
+  const tokenParsed = await safeParseGatewayJson<{ access_token?: string }>(tokenRes);
+  const tokenJson = tokenParsed.parsed ?? {};
+  if (!tokenParsed.ok || !tokenJson.access_token) {
     throw new Error('PayPal OAuth response missing access_token.');
   }
   return tokenJson.access_token;
@@ -2243,12 +2281,13 @@ export async function createPayPalOrder(params: {
     }),
     signal: AbortSignal.timeout(15000)
   });
-  const json = (await res.json()) as {
+  const parsed = await safeParseGatewayJson<{
     id?: string;
     message?: string;
     links?: Array<{ rel?: string; href?: string }>;
-  };
-  if (!res.ok || !json.id) {
+  }>(res);
+  const json = parsed.parsed ?? {};
+  if (!res.ok || !parsed.ok || !json.id) {
     throw new Error(json.message || `PayPal create order failed (${res.status}).`);
   }
   const approveUrl =
@@ -2278,7 +2317,7 @@ export async function capturePayPalOrder(orderId: string): Promise<{
       signal: AbortSignal.timeout(15000)
     }
   );
-  const json = (await res.json()) as {
+  const parsed = await safeParseGatewayJson<{
     id?: string;
     status?: string;
     message?: string;
@@ -2295,7 +2334,11 @@ export async function capturePayPalOrder(orderId: string): Promise<{
         }>;
       };
     }>;
-  };
+  }>(res);
+  const json = parsed.parsed ?? {};
+  if (!parsed.ok) {
+    throw new Error(`PayPal capture returned an invalid response (HTTP ${res.status}).`);
+  }
   const capture = json.purchase_units?.[0]?.payments?.captures?.[0];
   if (!res.ok || json.status !== 'COMPLETED' || !capture?.id) {
     throw new Error(json.message || `PayPal order capture was not completed (${res.status}).`);
@@ -2350,12 +2393,13 @@ export async function executePayPalPayout(params: {
         errorReason: `PayPal OAuth failed (${tokenRes.status}).`
       };
     }
-    const tokenJson = (await tokenRes.json()) as { access_token?: string };
-    if (!tokenJson.access_token) {
+    const tokenParsed = await safeParseGatewayJson<{ access_token?: string }>(tokenRes);
+    const tokenJson = tokenParsed.parsed ?? {};
+    if (!tokenParsed.ok || !tokenJson.access_token) {
       return {
         executed: false,
         payoutBatchId: `PP-${params.senderItemId}`,
-        errorReason: 'PayPal did not return an access token.'
+        errorReason: 'PayPal did not return a valid access token.'
       };
     }
 
@@ -2385,11 +2429,12 @@ export async function executePayPalPayout(params: {
       }),
       signal: AbortSignal.timeout(15000)
     });
-    const payoutJson = (await payoutRes.json()) as {
+    const payoutParsed = await safeParseGatewayJson<{
       batch_header?: { payout_batch_id?: string };
       message?: string;
-    };
-    if (!payoutRes.ok) {
+    }>(payoutRes);
+    const payoutJson = payoutParsed.parsed ?? {};
+    if (!payoutRes.ok || !payoutParsed.ok) {
       return {
         executed: false,
         payoutBatchId: `PP-${params.senderItemId}`,
@@ -2485,7 +2530,7 @@ export async function verifySolanaTransactionOnChain(params: {
     throw new Error(`Solana RPC returned HTTP ${rpcResp.status}.`);
   }
 
-  const rpcJson = (await rpcResp.json()) as {
+  const rpcParsed = await safeParseGatewayJson<{
     error?: { message?: string };
     result?: {
       slot: number;
@@ -2501,7 +2546,11 @@ export async function verifySolanaTransactionOnChain(params: {
         };
       };
     } | null;
-  };
+  }>(rpcResp);
+  if (!rpcParsed.ok || !rpcParsed.parsed) {
+    throw new Error(`Solana RPC returned a non-JSON response (HTTP ${rpcResp.status}).`);
+  }
+  const rpcJson = rpcParsed.parsed;
 
   if (rpcJson.error) {
     throw new Error(rpcJson.error.message || 'Solana RPC returned an error.');
