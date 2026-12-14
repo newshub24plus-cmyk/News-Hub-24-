@@ -14,7 +14,7 @@ import {
   X
 } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
-import { safeReadJsonOrNull } from '../lib/safeJson';
+import { apiFetch, safeReadJsonOrNull } from '../lib/safeJson';
 
 export type CreatorNotificationType =
   | 'daily_verified_milestone'
@@ -182,7 +182,7 @@ export function CreatorNotificationCenter({
   const runHealthCheck = async () => {
     setCheckingHealth(true);
     try {
-      const res = await fetch('/api/health');
+      const res = await apiFetch('/api/health');
       if (res.ok) {
         const data = await safeReadJsonOrNull<HealthCheckPayload>(res);
         if (data) setHealthData(data);

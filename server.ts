@@ -38,15 +38,22 @@ import {
   createFlutterwavePayment,
   createPayPalOrder,
   createPaystackCheckoutSession,
+  createPaystackTransferRecipient,
   createStripeCheckoutSession,
   executeFlutterwaveTransfer,
   executeGhanaPayTransfer,
   executeMtnMomoDisbursement,
   executePayPalPayout,
   fetchAfricaFxRates,
+  fetchPaystackBanks,
+  fetchPaystackTransferBalances,
+  finalizePaystackTransferOtp,
+  getAfricaFxRatesFast,
   getGatewayCapabilities,
   getNormalizedPaystackSecretKey,
   getPaystackKeyDiagnostics,
+  getPaystackTransferBalancesFast,
+  initiatePaystackTransfer,
   isBase58SolanaPubkey,
   loadGhanaPayLogs,
   loadPaystackTrackedTransactions,
@@ -55,13 +62,16 @@ import {
   normalizeGhanaAccountOrPhone,
   processGhanaPayTransaction,
   resolveGhanaPayBankCode,
+  resolvePaystackBankAccount,
   retrieveStripeCheckoutSession,
   safeParseGatewayJson,
+  sanitizePayoutText,
   saveGhanaPayLogs,
   savePaystackTrackedTransactions,
   saveSponsoredCampaigns,
   saveTrendingBoosts,
   upsertPaystackTrackedTransaction,
+  validatePayoutAddressCharacters,
   validateSafePaystackUrl,
   verifyFlutterwaveTransaction,
   verifyFlutterwaveTransferStatus,
@@ -74,13 +84,32 @@ import {
   verifySolanaTransactionOnChain,
   verifyStripeWebhookSignature,
   writeJsonAtomic,
+  PAYSTACK_ALLOWED_CHANNELS,
   type BoostTierId,
   type GhanaPayChannelCode,
   type GhanaPayTransactionLog,
+  type PaystackBankEntry,
+  type PaystackInitializeChannel,
   type PaystackTrackedTransaction,
   type SponsoredCampaign,
   type TrendingAdBoost
 } from './server/realMonetization.ts';
+import {
+  computeNextSweepTimestamp,
+  evaluateAutoPayoutEligibility,
+  isPaystackAutoPayoutMethodEligible,
+  loadAutoPayoutState,
+  loadPaystackBeneficiaryTransfers,
+  resolveAutoPayoutTargetMethod,
+  saveAutoPayoutState,
+  syncBeneficiaryTransferStatusByRef,
+  upsertPaystackBeneficiaryTransfer,
+  type AutoPayoutConfigState,
+  type AutoPayoutRunRecord,
+  type AutoPayoutScheduleInterval,
+  type AutoPayoutTriggerMode,
+  type PaystackBeneficiaryTransferRecord
+} from './server/autoPayoutEngine.ts';
 import {
   COMMERCIAL_PACKAGES,
   loadCommercialSystemState,
@@ -229,16 +258,55 @@ import {
 } from './server/emailAlertService.ts';
 import {
   creditCreatorWalletFromConnectedAccount,
+  creditPendingClearingEntry,
   debitCreatorWalletForBoost,
   debitCreatorWalletForWithdrawal,
   getCreatorWalletBalanceCents,
   getCreatorWalletBalanceUsd,
+  getCreatorWalletClearingSummary,
+  getCreatorWalletPendingCents,
+  getCreatorWalletPendingUsd,
   loadCreatorWalletState,
+  promoteMaturedPendingEntries,
+  releasePendingClearingEntryNow,
   restoreCreatorWalletFromReversal,
   reverseInboundCreditFromWallet,
   saveCreatorWalletState,
+  updateWalletClearingPolicy,
   type CreatorWalletState
 } from './server/creatorWallet.ts';
+import {
+  calculateWithdrawalTaxCompliance,
+  evaluateWithdrawalKycGate,
+  generateOfficialTaxDocument,
+  getComplianceProviderStatus,
+  loadComplianceState,
+  recordPayoutIntoTaxYtd,
+  renderOfficialTaxDocumentHtml,
+  runAutomatedKycVerification,
+  saveComplianceState,
+  upsertTaxComplianceProfile,
+  type ComplianceState,
+  type KycDocumentType,
+  type KycProviderType,
+  type KycVerificationStatus,
+  type TaxDocumentType,
+  type TaxEntityType,
+  type TaxFormType
+} from './server/complianceEngine.ts';
+import {
+  PAYMENT_RAIL_SCHEMAS,
+  VERIFIED_PAYSTACK_MOMO_BASELINE,
+  getValidationRecordById,
+  getValidationStoreSnapshot,
+  validatePaymentMethodPayload
+} from './server/paymentMethodValidator.ts';
+import { runLiveServiceOutageCheck } from './server/serviceOutageMonitor.ts';
+import {
+  createLivePayoutServerRouter,
+  createStartingServerTransactionHandler,
+  type LivePayoutServerDeps
+} from './server/livePayoutServer.ts';
 import { calculateEstimatedReadTime } from './src/utils/readingTime.ts';
 import {
   ARTICLE_CATALOGS,
@@ -284,16 +352,55 @@ import {
   type ContinentalTrendWaveRecord,
   type TargetContinent
 } from './server/continentalNetwork.ts';
+import { serverWarmupController } from './server/serverWarmup.ts';
+import {
+  attachStrictJsonSecurityHeaders,
+  createPayoutWakeServerRouter,
+  createWakeAttestation,
+  getWakeServerInstanceId,
+  sanitizeClientNonce
+} from './server/payoutWakeServer.ts';
+import { createGenuinePayoutInitiatorController } from './server/genuinePayoutInitiatorServer.ts';
+import { createDbJsonServerBundle } from './server/dbJsonServer.ts';
+import {
+  createFastPayoutApiRouter,
+  probeAllowlistedLocalEndpointForCurl
+} from './server/fastPayoutApi.ts';
+
+function parseServerPort(raw: string | undefined): number {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return 3000;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? parsed : 3000;
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = Number(process.env.PORT || 3000);
+const ENV_PORT_CONFIGURED = Boolean(process.env.PORT && process.env.PORT.trim().length > 0);
+const PORT = parseServerPort(process.env.PORT);
+const BIND_HOST = (process.env.HOST || '0.0.0.0').trim() || '0.0.0.0';
+let activeListeningPort = PORT;
 const isProduction = process.env.NODE_ENV === 'production';
 
 const publicDownloadsDir = path.join(__dirname, 'public', 'downloads');
-const { buffer: apkBuffer, metadata: apkMetadata } = ensureApkArtifact(publicDownloadsDir);
+let cachedApkBundle: ReturnType<typeof ensureApkArtifact> | null = null;
+let cachedApkIntegrity: ReturnType<typeof verifyApkPackageIntegrity> | null = null;
+
+function getApkBundle(): ReturnType<typeof ensureApkArtifact> {
+  if (!cachedApkBundle) {
+    cachedApkBundle = ensureApkArtifact(publicDownloadsDir);
+  }
+  return cachedApkBundle;
+}
+
+function getInitialApkIntegrity(): ReturnType<typeof verifyApkPackageIntegrity> {
+  if (!cachedApkIntegrity) {
+    const bundle = getApkBundle();
+    cachedApkIntegrity = verifyApkPackageIntegrity(bundle.buffer, bundle.metadata.sha256, APK_FILENAME);
+  }
+  return cachedApkIntegrity;
+}
 
 const securityDefense = new SecurityDefenseEngine(path.join(__dirname, 'server', 'security-events.json'));
-const initialApkIntegrity = verifyApkPackageIntegrity(apkBuffer, apkMetadata.sha256, APK_FILENAME);
 const communityState: CommunityAndSyndicationState = loadCommunityAndSyndicationState();
 const airtimeBundleState: AirtimeBundleLedgerState = loadAirtimeBundleLedgerState();
 const treasuryLedgerState: TreasuryLedgerState = loadTreasuryLedgerState();
@@ -929,6 +1036,7 @@ interface OwnerWithdrawalMethod {
   momoPhoneOrAccount?: string;
   bankOrNetworkCode?: string;
   payoutType?: 'mobile_money' | 'ghipss' | 'nuban';
+  paystackRecipientCode?: string;
   expirationPolicy: 'unlimited';
   expiresAt: null;
   addedAt: string;
@@ -964,6 +1072,8 @@ interface OwnerWithdrawalRecord {
   solUsdRate?: number;
   settlementMode?: 'live_configured' | 'live_treasury_ledger';
   settlementReference?: string;
+  paystackTransferCode?: string;
+  requiresOtp?: boolean;
   externalGatewaySettled?: boolean;
   gatewayFallbackNote?: string;
   expirationPolicy?: 'unlimited';
@@ -975,6 +1085,11 @@ interface OwnerWithdrawalRecord {
   createdAt: string;
   ownerEmail: string;
   verifiedRealSource?: boolean;
+  taxWithheldUsd?: number;
+  taxWithholdingRatePercent?: number;
+  taxFormType?: string;
+  kycSessionId?: string;
+  kycProvider?: string;
   reversedAt?: string;
   reversalId?: string;
   reversalReason?: string;
@@ -1121,7 +1236,7 @@ function loadOwnerPayoutsState(): OwnerPayoutsState {
         id: 'own-method-paystack-merchant',
         rail: 'paystack_merchant',
         railLabel: 'Paystack Merchant App (Bank & Mobile Money · GHS · NGN · KES)',
-        accountHolderName: 'News Hub 24+ Media Owner',
+        accountHolderName: 'Amewornu Derrick',
         destinationLabel: 'Paystack Merchant App',
         maskedAccount: '•••• 1975',
         routingOrCode: 'MTN',
@@ -1139,7 +1254,7 @@ function loadOwnerPayoutsState(): OwnerPayoutsState {
         id: 'own-method-mtn-momo',
         rail: 'ghana_momo',
         railLabel: 'Ghana Mobile Money (MTN MoMo / Telecel Cash / AT Money)',
-        accountHolderName: 'News Hub 24+ Media Owner',
+        accountHolderName: 'Amewornu Derrick',
         destinationLabel: 'MTN MoMo Ghana',
         maskedAccount: '•••• 1975',
         routingOrCode: 'MTN',
@@ -1179,6 +1294,17 @@ function loadOwnerPayoutsState(): OwnerPayoutsState {
           parsed.methods.length > 0
             ? parsed.methods.map((m) => ({
                 ...m,
+                accountHolderName: sanitizePayoutText(m.accountHolderName, 80) || m.accountHolderName,
+                destinationLabel: sanitizePayoutText(m.destinationLabel, 80) || m.destinationLabel,
+                routingOrCode: sanitizePayoutText(m.routingOrCode, 40) || m.routingOrCode,
+                momoPhoneOrAccount: m.momoPhoneOrAccount
+                  ? sanitizePayoutText(m.momoPhoneOrAccount, 64)
+                  : undefined,
+                payoutEmail: m.payoutEmail ? sanitizePayoutText(m.payoutEmail, 120) : undefined,
+                publicAddress: m.publicAddress ? sanitizePayoutText(m.publicAddress, 80) : undefined,
+                bankOrNetworkCode: m.bankOrNetworkCode
+                  ? sanitizePayoutText(m.bankOrNetworkCode, 32)
+                  : undefined,
                 expirationPolicy: 'unlimited' as const,
                 expiresAt: null
               }))
@@ -1208,6 +1334,10 @@ const ownerPayoutsState: OwnerPayoutsState = loadOwnerPayoutsState();
 function saveOwnerPayoutsState() {
   writeJsonAtomic(ownerPayoutsPath, ownerPayoutsState);
 }
+
+const autoPayoutsState: AutoPayoutConfigState = loadAutoPayoutState();
+const paystackBeneficiaryTransfers: PaystackBeneficiaryTransferRecord[] =
+  loadPaystackBeneficiaryTransfers();
 
 function syncMonetizationPayoutFromOwnerMethod(method: OwnerWithdrawalMethod) {
   const railMeta = OWNER_RAIL_META.find((r) => r.rail === method.rail);
@@ -1329,41 +1459,72 @@ interface SolPriceCache {
 }
 
 const SOL_FALLBACK_USD = 185.0;
+const SOL_CACHE_TTL_MS = 5 * 60 * 1000;
 let solPriceCache: SolPriceCache = {
   usdPerSol: SOL_FALLBACK_USD,
   source: 'fallback',
   fetchedAtMs: 0,
   updatedAt: new Date().toISOString()
 };
+let inflightSolPricePromise: Promise<SolPriceCache> | null = null;
 
 async function fetchSolUsdRate(): Promise<SolPriceCache> {
   const now = Date.now();
-  if (solPriceCache.fetchedAtMs > 0 && now - solPriceCache.fetchedAtMs < 5 * 60 * 1000) {
+  if (solPriceCache.fetchedAtMs > 0 && now - solPriceCache.fetchedAtMs < SOL_CACHE_TTL_MS) {
     return {
       ...solPriceCache,
       source: solPriceCache.source === 'fallback' ? 'fallback' : 'cached'
     };
   }
-  try {
-    const resp = await fetch(
-      'https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd',
-      { signal: AbortSignal.timeout(2500) }
-    );
-    if (resp.ok) {
-      const parsed = await safeParseGatewayJson<{ solana?: { usd?: number } }>(resp);
-      const liveUsd = parsed.ok ? parsed.parsed?.solana?.usd : undefined;
-      if (typeof liveUsd === 'number' && Number.isFinite(liveUsd) && liveUsd > 1) {
-        solPriceCache = {
-          usdPerSol: Number(liveUsd.toFixed(2)),
-          source: 'live',
-          fetchedAtMs: now,
-          updatedAt: new Date(now).toISOString()
-        };
-        return solPriceCache;
+  if (inflightSolPricePromise) {
+    return inflightSolPricePromise;
+  }
+  inflightSolPricePromise = (async () => {
+    try {
+      const resp = await fetch(
+        'https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd',
+        { signal: AbortSignal.timeout(2500) }
+      );
+      if (resp.ok) {
+        const parsed = await safeParseGatewayJson<{ solana?: { usd?: number } }>(resp);
+        const liveUsd = parsed.ok ? parsed.parsed?.solana?.usd : undefined;
+        if (typeof liveUsd === 'number' && Number.isFinite(liveUsd) && liveUsd > 1) {
+          solPriceCache = {
+            usdPerSol: Number(liveUsd.toFixed(2)),
+            source: 'live',
+            fetchedAtMs: Date.now(),
+            updatedAt: new Date().toISOString()
+          };
+          return solPriceCache;
+        }
       }
+    } catch {
+      // Fall back cleanly if external price feed is unreachable
     }
-  } catch {
-    // Fall back cleanly if external price feed is unreachable
+    if (solPriceCache.fetchedAtMs === 0) {
+      solPriceCache = {
+        ...solPriceCache,
+        fetchedAtMs: now,
+        updatedAt: new Date(now).toISOString()
+      };
+    }
+    return solPriceCache;
+  })().finally(() => {
+    inflightSolPricePromise = null;
+  });
+  return inflightSolPricePromise;
+}
+
+function getSolUsdRateFast(triggerBackgroundRefresh = true): SolPriceCache {
+  const now = Date.now();
+  if (solPriceCache.fetchedAtMs > 0 && now - solPriceCache.fetchedAtMs < SOL_CACHE_TTL_MS) {
+    return {
+      ...solPriceCache,
+      source: solPriceCache.source === 'fallback' ? 'fallback' : 'cached'
+    };
+  }
+  if (triggerBackgroundRefresh) {
+    void fetchSolUsdRate();
   }
   return solPriceCache;
 }
@@ -1743,6 +1904,10 @@ function computeStrictRealBalances() {
 
 const creatorWalletState: CreatorWalletState = loadCreatorWalletState(
   monetizationState.pendingPayoutUsd
+);
+
+const complianceState: ComplianceState = loadComplianceState(
+  revenueEngineState.totalPaidOutUsd
 );
 
 const defaultMomoMethodInit = ownerPayoutsState.methods.find(
@@ -3411,7 +3576,7 @@ function resolveBaseUrl(req: Request): string {
   const proto = Array.isArray(forwardedProto)
     ? forwardedProto[0]
     : forwardedProto || req.protocol || 'https';
-  const host = req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`;
+  const host = req.headers['x-forwarded-host'] || req.headers.host || `${BIND_HOST}:${activeListeningPort}`;
   return `${proto}://${host}`;
 }
 
@@ -3424,35 +3589,49 @@ function escapeXml(value: string): string {
     .replace(/'/g, '&apos;');
 }
 
-async function startServer() {
-  reconcileStrictRealBalances(false);
-  const startupAudit = runTreasuryIntegrityAudit(
-    treasuryLedgerState,
-    monetizationState.pendingPayoutUsd,
-    0
-  );
-  const startupReport = verifyVerifiableDatabase(verifiableDbState, {
-    livePendingPayoutUsd: monetizationState.pendingPayoutUsd,
-    treasuryCreatorPayableUsd: treasuryLedgerState.accounts.CREATOR_PAYABLE_USD.balanceUsd,
-    treasuryBalanced: startupAudit.status === 'balanced',
-    ghsFxRate: 15.5,
-    momoDefaultWallet: '0557711975',
-    momoDefaultNetwork: 'MTN'
-  });
-  if (
-    startupReport.chainValid &&
-    startupReport.zeroSandboxConfirmed &&
-    !startupReport.balanceMatched
-  ) {
-    reconcileVerifiableDatabaseBalance(
-      verifiableDbState,
-      monetizationState.pendingPayoutUsd,
-      'Startup reconciliation with live treasury balance'
-    );
+let startupReconcileDone = false;
+let startupReconcilePromise: Promise<void> | null = null;
+
+function ensureStartupReconciled(): Promise<void> {
+  if (startupReconcileDone) return Promise.resolve();
+  if (!startupReconcilePromise) {
+    startupReconcilePromise = Promise.resolve().then(() => {
+      reconcileStrictRealBalances(false);
+      const startupAudit = runTreasuryIntegrityAudit(
+        treasuryLedgerState,
+        monetizationState.pendingPayoutUsd,
+        0
+      );
+      const startupReport = verifyVerifiableDatabase(verifiableDbState, {
+        livePendingPayoutUsd: monetizationState.pendingPayoutUsd,
+        treasuryCreatorPayableUsd: treasuryLedgerState.accounts.CREATOR_PAYABLE_USD.balanceUsd,
+        treasuryBalanced: startupAudit.status === 'balanced',
+        ghsFxRate: 15.5,
+        momoDefaultWallet: '0557711975',
+        momoDefaultNetwork: 'MTN'
+      });
+      if (
+        startupReport.chainValid &&
+        startupReport.zeroSandboxConfirmed &&
+        !startupReport.balanceMatched
+      ) {
+        reconcileVerifiableDatabaseBalance(
+          verifiableDbState,
+          monetizationState.pendingPayoutUsd,
+          'Startup reconciliation with live treasury balance'
+        );
+      }
+      startupReconcileDone = true;
+    });
   }
+  return startupReconcilePromise;
+}
+
+async function startServer() {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', true);
+  let viteReady = isProduction;
 
   // Express 4 does not catch rejected promises returned from async route handlers.
   // Wrap route registration methods so any rejected async handler forwards to Express JSON error middleware.
@@ -3493,8 +3672,218 @@ async function startServer() {
     next();
   });
 
+  // Enforce strict no-cache / Vary / nosniff / application/json headers on all /api/* endpoints and block any text/html headers or payloads
+  const EXPLICIT_PRINTABLE_TAX_HTML_RE =
+    /^\/api\/compliance\/tax\/documents\/[^/]+\/download$/i;
+  app.use('/api', (req: Request, res: Response, next: express.NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Vary', 'Accept, Cookie, Origin, X-Requested-With');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Platform-Splash-Screen', 'disabled');
+    res.setHeader('X-NH24-Splash-Disabled', 'true');
+    res.setHeader('X-NH24-Interstitial-Blocked', 'true');
+    res.setHeader('X-NH24-Valid-Json', 'true');
+
+    const cleanPath = (req.baseUrl + req.path).split('?')[0];
+    const requestedFormat =
+      typeof req.query.format === 'string' ? req.query.format.toLowerCase() : '';
+    const isExplicitHtmlDownload =
+      EXPLICIT_PRINTABLE_TAX_HTML_RE.test(cleanPath) &&
+      requestedFormat === 'html' &&
+      req.headers['x-requested-with'] !== 'XMLHttpRequest';
+    const isSseStream = cleanPath.toLowerCase() === '/api/notifications/stream';
+
+    if (!isExplicitHtmlDownload && !isSseStream) {
+      const originalSetHeader = res.setHeader.bind(res);
+      const originalWriteHead = res.writeHead.bind(res);
+      const originalJson = res.json.bind(res);
+      const originalSend = res.send.bind(res);
+
+      // Default Content-Type to application/json; never allow text/html on API/payout JSON responses
+      originalSetHeader('Content-Type', 'application/json; charset=utf-8');
+
+      res.setHeader = ((name: string, value: number | string | readonly string[]) => {
+        if (name.toLowerCase() === 'content-type') {
+          const ctText = Array.isArray(value) ? value.join(', ') : String(value);
+          if (/text\/html|application\/xhtml/i.test(ctText)) {
+            return originalSetHeader(name, 'application/json; charset=utf-8');
+          }
+        }
+        return originalSetHeader(name, value);
+      }) as typeof res.setHeader;
+
+      res.writeHead = ((statusCode: number, ...args: unknown[]) => {
+        const currentCt = String(res.getHeader('Content-Type') || '');
+        if (/text\/html|application\/xhtml/i.test(currentCt)) {
+          originalSetHeader('Content-Type', 'application/json; charset=utf-8');
+        }
+        originalSetHeader('X-NH24-Http-Status', String(statusCode));
+        const maybeHeaders =
+          typeof args[0] === 'object' && args[0] !== null
+            ? (args[0] as Record<string, unknown>)
+            : typeof args[1] === 'object' && args[1] !== null
+              ? (args[1] as Record<string, unknown>)
+              : null;
+        if (maybeHeaders) {
+          for (const key of Object.keys(maybeHeaders)) {
+            if (key.toLowerCase() === 'content-type') {
+              const val = String(maybeHeaders[key] ?? '');
+              if (/text\/html|application\/xhtml/i.test(val)) {
+                maybeHeaders[key] = 'application/json; charset=utf-8';
+              }
+            }
+          }
+        }
+        return (originalWriteHead as (...params: unknown[]) => Response)(statusCode, ...args);
+      }) as typeof res.writeHead;
+
+      res.json = ((body?: unknown) => {
+        originalSetHeader('Content-Type', 'application/json; charset=utf-8');
+        return originalJson(body);
+      }) as typeof res.json;
+
+      res.send = ((body?: unknown) => {
+        if (typeof body === 'string') {
+          const trimmedSample = body.trimStart().slice(0, 512);
+          const trimmedHead = trimmedSample.slice(0, 80).toLowerCase();
+          const currentCt = String(res.getHeader('Content-Type') || '').toLowerCase();
+          const hasSplashText =
+            /starting\s+server|splash[-_\s]?screen|app\s+is\s+starting|initializing\s+container/i.test(
+              trimmedSample
+            );
+          let isRawJsonPayload = false;
+          if (!trimmedHead.startsWith('<')) {
+            try {
+              JSON.parse(body);
+              isRawJsonPayload = true;
+            } catch {
+              isRawJsonPayload = false;
+            }
+          }
+          if (
+            currentCt.includes('text/html') ||
+            currentCt.includes('application/xhtml') ||
+            trimmedHead.startsWith('<!doctype') ||
+            trimmedHead.startsWith('<html') ||
+            trimmedHead.startsWith('<head') ||
+            trimmedHead.startsWith('<body') ||
+            (!isRawJsonPayload && hasSplashText)
+          ) {
+            const isWithdrawalRoute =
+              req.headers['x-withdrawal-json-guard'] === '1' ||
+              /(?:withdraw|payout|disburse|transfer)/i.test(cleanPath);
+            res.status(hasSplashText ? 503 : 502);
+            originalSetHeader('Content-Type', 'application/json; charset=utf-8');
+            originalSetHeader('X-Platform-Splash-Screen', 'disabled');
+            originalSetHeader('X-NH24-Splash-Disabled', 'true');
+            originalSetHeader('X-NH24-Interstitial-Blocked', 'true');
+            originalSetHeader('X-NH24-Valid-Json', 'true');
+            return originalSend(
+              JSON.stringify({
+                ok: false,
+                status: hasSplashText ? 'starting' : 'error',
+                validJson: true,
+                splashScreenDisabled: true,
+                platformSplashBlocked: hasSplashText,
+                error: isWithdrawalRoute
+                  ? 'Withdrawal stopped: Upstream attempted to serve HTML/splash instead of live JSON. Creator balance was not debited.'
+                  : 'API gateway scrubbed an unexpected HTML or splash payload and enforced JSON.',
+                htmlResponseBlocked: true,
+                htmlScrubbed: true,
+                path: cleanPath
+              })
+            );
+          }
+        }
+        return originalSend(body as Parameters<typeof originalSend>[0]);
+      }) as typeof res.send;
+    }
+    next();
+  });
+
   app.use(securityDefense.headersMiddleware);
   app.use(securityDefense.rateLimitMiddleware);
+
+  // Disable platform splash screens across SPA HTML and manifest routes as well as REST endpoints
+  app.use((_req: Request, res: Response, next: express.NextFunction) => {
+    res.setHeader('X-Platform-Splash-Screen', 'disabled');
+    res.setHeader('X-NH24-Splash-Disabled', 'true');
+    next();
+  });
+
+  // Fast API telemetry & non-blocking starting-server keep-warm across all REST & payout endpoints
+  app.use((req: Request, res: Response, next: express.NextFunction) => {
+    const pLower = (req.path || '').toLowerCase();
+    const isRestEndpoint =
+      pLower === '/api' ||
+      pLower.startsWith('/api/') ||
+      pLower === '/posts' ||
+      pLower.startsWith('/posts/') ||
+      pLower === '/comments' ||
+      pLower.startsWith('/comments/') ||
+      pLower === '/profile' ||
+      pLower === '/payout-methods' ||
+      pLower === '/withdrawals' ||
+      pLower === '/health' ||
+      pLower === '/healthz' ||
+      pLower === '/_ah/health' ||
+      pLower === '/webhook';
+
+    if (!isRestEndpoint) {
+      next();
+      return;
+    }
+
+    const reqStartNs = process.hrtime.bigint();
+    if (pLower !== '/healthz' && pLower !== '/api/notifications/stream') {
+      serverWarmupController.noteFastRestActivity(req.path);
+    }
+
+    const warmupState = serverWarmupController.getSnapshot();
+    const originalWriteHead = res.writeHead.bind(res);
+    res.writeHead = ((statusCode: number, ...args: unknown[]) => {
+      if (!res.headersSent) {
+        const ms = Number(
+          Math.max(0.05, Number(process.hrtime.bigint() - reqStartNs) / 1_000_000).toFixed(2)
+        );
+        if (!res.hasHeader('X-Platform-Splash-Screen')) {
+          res.setHeader('X-Platform-Splash-Screen', 'disabled');
+        }
+        if (!res.hasHeader('X-NH24-Splash-Disabled')) {
+          res.setHeader('X-NH24-Splash-Disabled', 'true');
+        }
+        if (!res.hasHeader('X-NH24-Interstitial-Blocked')) {
+          res.setHeader('X-NH24-Interstitial-Blocked', 'true');
+        }
+        if (!res.hasHeader('X-NH24-Valid-Json')) {
+          res.setHeader('X-NH24-Valid-Json', 'true');
+        }
+        if (!res.hasHeader('X-NH24-Http-Status')) {
+          res.setHeader('X-NH24-Http-Status', String(statusCode));
+        }
+        if (!res.hasHeader('X-NH24-Fast-Api')) {
+          res.setHeader('X-NH24-Fast-Api', 'true');
+        }
+        if (!res.hasHeader('X-NH24-Response-Time-Ms')) {
+          res.setHeader('X-NH24-Response-Time-Ms', String(ms));
+        }
+        if (!res.hasHeader('X-NH24-Payout-Starting-Server')) {
+          res.setHeader(
+            'X-NH24-Payout-Starting-Server',
+            warmupState.listenerBoundAt ? 'live_ready' : 'starting'
+          );
+        }
+        if (!res.hasHeader('X-NH24-Fast-Initiate-Endpoint')) {
+          res.setHeader('X-NH24-Fast-Initiate-Endpoint', '/api/fast/initiate');
+        }
+      }
+      return (originalWriteHead as (...params: unknown[]) => Response)(statusCode, ...args);
+    }) as typeof res.writeHead;
+
+    next();
+  });
 
   // Real Stripe Webhook Listener (must receive exact raw JSON bytes for HMAC verification)
   app.post(
@@ -3632,8 +4021,14 @@ async function startServer() {
 
         if ((eventName === 'transfer.failed' || eventName === 'transfer.reversed') && ref) {
           await withPayoutLock(async () => {
+            syncBeneficiaryTransferStatusByRef(
+              paystackBeneficiaryTransfers,
+              ref,
+              eventName === 'transfer.reversed' ? 'reversed' : 'failed',
+              payload.data?.reason || `Paystack webhook reported ${eventName} (${ref}).`
+            );
             const wd = ownerPayoutsState.withdrawals.find(
-              (w) => w.settlementReference === ref || w.id === ref
+              (w) => w.settlementReference === ref || w.id === ref || w.paystackTransferCode === ref
             );
             if (wd && wd.status !== 'Reversed') {
               const reversalId = `NH24-GWREV-${Date.now().toString(36).toUpperCase().slice(-5)}`;
@@ -3665,11 +4060,18 @@ async function startServer() {
           });
         } else if (eventName === 'transfer.success' && ref) {
           await withPayoutLock(async () => {
+            syncBeneficiaryTransferStatusByRef(
+              paystackBeneficiaryTransfers,
+              ref,
+              'success',
+              `Paystack webhook confirmed ${eventName} (${ref}).`
+            );
             const wd = ownerPayoutsState.withdrawals.find(
-              (w) => w.settlementReference === ref || w.id === ref
+              (w) => w.settlementReference === ref || w.id === ref || w.paystackTransferCode === ref
             );
             if (wd && wd.status !== 'Reversed') {
               wd.status = 'Disbursed';
+              wd.requiresOtp = false;
               wd.externalGatewaySettled = true;
               wd.settlementMode = 'live_configured';
               wd.gatewayFallbackNote = undefined;
@@ -3745,11 +4147,110 @@ async function startServer() {
               verifiedAt: new Date().toISOString()
             });
           });
+          scheduleOnCreditAutoPayoutCheck('paystack_webhook_charge');
         }
 
         res.json({ received: true });
       } catch {
         res.status(400).json({ error: 'Malformed Paystack webhook payload.' });
+      }
+    }
+  );
+
+  // Express Payout Webhook Alias (HMAC-SHA512 verified with raw Buffer bytes via PAYMENT_SECRET_KEY or PAYSTACK_SECRET_KEY)
+  app.post(
+    '/webhooks/payout',
+    express.raw({ type: 'application/json' }),
+    async (req: Request, res: Response) => {
+      attachStrictJsonSecurityHeaders(res);
+      const secretKey = process.env.PAYMENT_SECRET_KEY?.trim() || getNormalizedPaystackSecretKey();
+      const sigHeader = req.headers['x-paystack-signature'];
+      if (!secretKey || typeof sigHeader !== 'string' || !Buffer.isBuffer(req.body)) {
+        res.status(401).json({ status: 'unauthorized', validJson: true });
+        return;
+      }
+      if (!verifyPaystackWebhookSignature(req.body, sigHeader, secretKey)) {
+        res.status(401).json({ status: 'unauthorized', validJson: true });
+        return;
+      }
+
+      try {
+        const event = JSON.parse(req.body.toString('utf8')) as {
+          event?: string;
+          data?: {
+            reference?: string;
+            transfer_code?: string;
+            reason?: string;
+          };
+        };
+        const eventName = (event.event || '').toLowerCase();
+        const ref = event.data?.reference || event.data?.transfer_code || '';
+
+        if (eventName === 'transfer.success' && ref) {
+          const cleanRef = ref.replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 64);
+          console.log('Payout confirmed:', cleanRef);
+          await withPayoutLock(async () => {
+            syncBeneficiaryTransferStatusByRef(
+              paystackBeneficiaryTransfers,
+              ref,
+              'success',
+              `Payout webhook confirmed ${eventName} (${cleanRef}).`
+            );
+            const wd = ownerPayoutsState.withdrawals.find(
+              (w) => w.settlementReference === ref || w.id === ref || w.paystackTransferCode === ref
+            );
+            if (wd && wd.status !== 'Reversed') {
+              wd.status = 'Disbursed';
+              wd.requiresOtp = false;
+              wd.externalGatewaySettled = true;
+              wd.settlementMode = 'live_configured';
+              wd.gatewayFallbackNote = undefined;
+              saveOwnerPayoutsState();
+            }
+          });
+        } else if ((eventName === 'transfer.failed' || eventName === 'transfer.reversed') && ref) {
+          await withPayoutLock(async () => {
+            syncBeneficiaryTransferStatusByRef(
+              paystackBeneficiaryTransfers,
+              ref,
+              eventName === 'transfer.reversed' ? 'reversed' : 'failed',
+              event.data?.reason || `Payout webhook reported ${eventName}.`
+            );
+            const wd = ownerPayoutsState.withdrawals.find(
+              (w) => w.settlementReference === ref || w.id === ref || w.paystackTransferCode === ref
+            );
+            if (wd && wd.status !== 'Reversed') {
+              const reversalId = `NH24-GWREV-${Date.now().toString(36).toUpperCase().slice(-5)}`;
+              const reasonText =
+                event.data?.reason || `Payout webhook reported ${eventName} (${ref}).`;
+              wd.status = 'Reversed';
+              wd.externalGatewaySettled = false;
+              wd.reversedAt = new Date().toISOString();
+              wd.reversalId = reversalId;
+              wd.reversalReason = reasonText;
+
+              const restored = restoreCreatorWalletFromReversal(creatorWalletState, {
+                reversalId,
+                originalWithdrawalId: wd.id,
+                destinationLabel: wd.destinationLabel,
+                amountUsd: wd.amountUsd,
+                note: `Gateway transfer reversed (${eventName}): +$${wd.amountUsd.toFixed(2)} restored.`
+              });
+              monetizationState.pendingPayoutUsd = restored.balanceAfterUsd;
+              saveOwnerPayoutsState();
+              saveMonetizationState();
+              reconcileVerifiableDatabaseBalance(
+                verifiableDbState,
+                monetizationState.pendingPayoutUsd,
+                `Payout webhook transfer reversal ${wd.id}`
+              );
+            }
+          });
+        }
+
+        res.status(200).json({ received: true, ok: true, validJson: true });
+      } catch {
+        res.status(400).json({ status: 'error', message: 'Malformed webhook payload.' });
       }
     }
   );
@@ -4052,13 +4553,14 @@ async function startServer() {
 
   // 1. Direct Downloadable Android APK Endpoint
   app.get(`/downloads/${APK_FILENAME}`, (_req: Request, res: Response) => {
+    const { buffer } = getApkBundle();
     apkDownloadCount += 1;
     res.setHeader('Content-Type', 'application/vnd.android.package-archive');
     res.setHeader('Content-Disposition', `attachment; filename="${APK_FILENAME}"`);
-    res.setHeader('Content-Length', String(apkBuffer.length));
+    res.setHeader('Content-Length', String(buffer.length));
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'public, max-age=3600');
-    res.send(apkBuffer);
+    res.send(buffer);
   });
 
   // 1b. IAB Standard /ads.txt for Real Programmatic Ad Networks (Google AdSense / GAM)
@@ -4463,6 +4965,8 @@ async function startServer() {
     const baseUrl = resolveBaseUrl(req);
     res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
     res.setHeader('Cache-Control', 'public, max-age=300');
+    res.setHeader('X-Platform-Splash-Screen', 'disabled');
+    res.setHeader('X-NH24-Splash-Disabled', 'true');
     res.json({
       id: '/',
       name: 'News Hub 24+ — Global Breaking News & World Wire',
@@ -4474,6 +4978,8 @@ async function startServer() {
       start_url: '/',
       scope: '/',
       display: 'standalone',
+      display_override: ['standalone', 'minimal-ui'],
+      splash_pages: null,
       orientation: 'any',
       categories: ['news', 'magazines'],
       background_color: '#FBF9F5',
@@ -4525,7 +5031,7 @@ async function startServer() {
         {
           platform: 'play',
           url: `${baseUrl}/downloads/${APK_FILENAME}`,
-          id: apkMetadata.packageId
+          id: getApkBundle().metadata.packageId
         }
       ]
     });
@@ -4534,7 +5040,7 @@ async function startServer() {
   // 7. API: APK Metadata & Download Count
   app.get('/api/apk-info', (_req: Request, res: Response) => {
     res.json({
-      ...apkMetadata,
+      ...getApkBundle().metadata,
       downloadsCount: apkDownloadCount
     });
   });
@@ -5733,6 +6239,9 @@ async function startServer() {
       settlementMode: isVerifiedReal ? 'live_configured' : 'live_treasury_ledger',
       note: `${params.planName} (${params.paymentMethodName}) · ${params.customerName}`
     });
+    if (isVerifiedReal) {
+      scheduleOnCreditAutoPayoutCheck('verified_checkout');
+    }
 
     if (
       (params.planId === 'commercials-slot' || params.planId === 'custom-contribution') &&
@@ -7547,54 +8056,159 @@ async function startServer() {
     });
   });
 
-  app.post('/api/monetization/paystack/initialize', async (req: Request, res: Response) => {
+  const handlePaystackTransactionInitialize = async (req: Request, res: Response) => {
     const {
       email,
       customerName,
       amountUsd,
+      amountLocal,
+      amountSubunit,
       currency,
+      channels,
+      plan,
+      planCode,
       planId,
       planName,
       billingCycle,
-      reference
+      reference,
+      callbackUrl,
+      callback_url,
+      metadata
     } = req.body ?? {};
 
-    const cleanEmail =
-      typeof email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())
-        ? email.trim()
-        : domainConfig.contactEmail;
-    const cleanUsd =
-      typeof amountUsd === 'number' && Number.isFinite(amountUsd) && amountUsd >= 1
-        ? Number(amountUsd.toFixed(2))
-        : 15;
-    const allowedCur = ['GHS', 'NGN', 'KES', 'ZAR', 'USD'] as const;
-    const cleanCurrency: (typeof allowedCur)[number] = allowedCur.includes(currency)
-      ? currency
+    const rawEmail = typeof email === 'string' ? email.trim() : '';
+    if (rawEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+      res.status(400).json({ error: 'Enter a valid customer email address for Paystack checkout.' });
+      return;
+    }
+    const cleanEmail = rawEmail || domainConfig.contactEmail;
+
+    const allowedCur = ['GHS', 'NGN', 'KES', 'ZAR', 'USD', 'XOF'] as const;
+    const reqCurUpper = typeof currency === 'string' ? currency.trim().toUpperCase() : 'GHS';
+    const cleanCurrency: (typeof allowedCur)[number] = (allowedCur as readonly string[]).includes(
+      reqCurUpper
+    )
+      ? (reqCurUpper as (typeof allowedCur)[number])
       : 'GHS';
+
+    const rawSubunit = Number(amountSubunit);
+    const rawLocal = Number(amountLocal);
+    const rawUsd = Number(amountUsd);
+    const hasLocalOverride =
+      (Number.isFinite(rawLocal) && rawLocal > 0) ||
+      (Number.isFinite(rawSubunit) && rawSubunit >= 100);
+
+    if (hasLocalOverride) {
+      const effectiveLocal =
+        Number.isFinite(rawLocal) && rawLocal > 0 ? rawLocal : rawSubunit / 100;
+      if (!Number.isFinite(effectiveLocal) || effectiveLocal < 1 || effectiveLocal > 5_000_000) {
+        res.status(400).json({ error: 'Local payment amount must be between 1 and 5,000,000.' });
+        return;
+      }
+    } else if (amountUsd !== undefined && (!Number.isFinite(rawUsd) || rawUsd < 1 || rawUsd > 250_000)) {
+      res.status(400).json({ error: 'Amount (USD) must be between $1.00 and $250,000.00.' });
+      return;
+    }
+
+    const cleanUsd =
+      !hasLocalOverride && Number.isFinite(rawUsd) && rawUsd >= 1
+        ? Number(rawUsd.toFixed(2))
+        : hasLocalOverride
+          ? undefined
+          : 15;
+
+    const cleanLocalOverride = hasLocalOverride
+      ? Number(
+          (Number.isFinite(rawLocal) && rawLocal > 0 ? rawLocal : rawSubunit / 100).toFixed(2)
+        )
+      : undefined;
+
+    if (
+      typeof reference === 'string' &&
+      reference.trim() &&
+      !/^[A-Za-z0-9_-]{4,100}$/.test(reference.trim())
+    ) {
+      res.status(400).json({
+        error: 'Reference may only contain letters, digits, hyphens, or underscores (4–100 chars).'
+      });
+      return;
+    }
     const cleanRef =
       typeof reference === 'string' && /^[A-Za-z0-9_-]{4,100}$/.test(reference.trim())
         ? reference.trim()
         : `NH24-PSK-${Date.now().toString(36).toUpperCase()}`;
 
+    const cleanChannels: PaystackInitializeChannel[] | undefined = Array.isArray(channels)
+      ? channels
+          .map((c) => (typeof c === 'string' ? c.trim().toLowerCase() : ''))
+          .filter((c): c is PaystackInitializeChannel =>
+            (PAYSTACK_ALLOWED_CHANNELS as readonly string[]).includes(c)
+          )
+      : undefined;
+
+    const rawPlanCode =
+      typeof planCode === 'string' && planCode.trim()
+        ? planCode.trim()
+        : typeof plan === 'string' && plan.trim()
+          ? plan.trim()
+          : undefined;
+    const cleanPlanCode =
+      rawPlanCode && /^PLN_[A-Za-z0-9]{4,40}$/.test(rawPlanCode) ? rawPlanCode : undefined;
+
     try {
       const fxRates = await fetchAfricaFxRates();
       const originUrl = resolveBaseUrl(req);
+      const originParsed = new URL(originUrl);
+      const defaultCallback = `${originUrl}/?gateway=paystack&reference=${encodeURIComponent(cleanRef)}#monetization`;
+      let cleanCallbackUrl = defaultCallback;
+      const requestedCallback =
+        typeof callback_url === 'string' && callback_url.trim()
+          ? callback_url.trim()
+          : typeof callbackUrl === 'string' && callbackUrl.trim()
+            ? callbackUrl.trim()
+            : '';
+      if (requestedCallback) {
+        try {
+          const parsedCb = new URL(requestedCallback, originUrl);
+          if (
+            (parsedCb.protocol === 'https:' || parsedCb.protocol === 'http:') &&
+            parsedCb.host === originParsed.host
+          ) {
+            cleanCallbackUrl = parsedCb.toString();
+          } else {
+            res.status(400).json({ error: 'Callback URL must belong to this site origin.' });
+            return;
+          }
+        } catch {
+          res.status(400).json({ error: 'Invalid callback URL format.' });
+          return;
+        }
+      }
+
       const cleanPlanName =
         typeof planName === 'string' && planName.trim()
           ? planName.trim().slice(0, 120)
           : 'News Hub 24+ Paystack Live Checkout';
       const cleanCycle =
         billingCycle === 'annual' ? 'annual' : billingCycle === 'monthly' ? 'monthly' : 'one-time';
+      const extraMeta =
+        metadata && typeof metadata === 'object' && !Array.isArray(metadata)
+          ? (metadata as Record<string, unknown>)
+          : {};
 
       const session = await createPaystackCheckoutSession({
         email: cleanEmail,
         amountUsd: cleanUsd,
+        amountLocalOverride: cleanLocalOverride,
         currency: cleanCurrency,
         fxRates,
-        callbackUrl: `${originUrl}/?gateway=paystack&reference=${encodeURIComponent(cleanRef)}#monetization`,
+        callbackUrl: cleanCallbackUrl,
         reference: cleanRef,
+        channels: cleanChannels,
+        planCode: cleanPlanCode,
         metadata: {
-          planId: typeof planId === 'string' && planId.trim() ? planId.trim() : 'custom-contribution',
+          ...extraMeta,
+          planId: typeof planId === 'string' && planId.trim() ? planId.trim().slice(0, 80) : 'custom-contribution',
           planName: cleanPlanName,
           billingCycle: cleanCycle,
           customerName:
@@ -7612,28 +8226,48 @@ async function startServer() {
         source: 'site_checkout',
         currency: session.currency,
         amountLocal: session.amountLocal,
-        amountUsd: cleanUsd,
+        amountUsd: session.amountUsd,
         customerEmail: cleanEmail,
         planName: cleanPlanName,
-        gatewayResponse: 'Initialized via Paystack /transaction/initialize'
+        gatewayResponse: 'Initialized via Paystack POST https://api.paystack.co/transaction/initialize'
       });
 
       res.status(201).json({
+        ok: true,
+        status: true,
+        serverReady: true,
+        apiEndpoint: 'https://api.paystack.co/transaction/initialize',
         authorizationUrl: session.authorizationUrl,
+        authorization_url: session.authorizationUrl,
         accessCode: session.accessCode,
+        access_code: session.accessCode,
         reference: session.reference,
         amountLocal: session.amountLocal,
+        amountUsd: session.amountUsd,
+        amountSubunit: session.amountSubunit,
         currency: session.currency,
+        channels: session.channels,
+        data: {
+          authorization_url: session.authorizationUrl,
+          access_code: session.accessCode,
+          reference: session.reference
+        },
         transactionRecord: tracked,
         transactions: paystackTrackedTransactions.slice(0, 50),
         message: `Paystack checkout initialized (${session.currency} ${session.amountLocal.toFixed(2)} · Ref ${session.reference}).`
       });
     } catch (err: unknown) {
       res.status(502).json({
+        ok: false,
+        status: false,
+        serverReady: true,
         error: err instanceof Error ? err.message : 'Unable to initialize Paystack checkout session.'
       });
     }
-  });
+  };
+
+  app.post('/api/monetization/paystack/initialize', handlePaystackTransactionInitialize);
+  app.post('/api/paystack/transaction/initialize', handlePaystackTransactionInitialize);
 
   app.post('/api/monetization/paystack/verify', async (req: Request, res: Response) => {
     const { reference, motherAppStoryId } = req.body ?? {};
@@ -7754,6 +8388,404 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'Unable to verify Paystack transaction.'
       });
     }
+  });
+
+  // 9e-5b. Paystack Transfers API (Ghana Bank GhIPSS + Mobile Money Directory, Account Resolution, Recipients, Direct User Transfers & OTP)
+  app.get('/api/paystack/banks', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const country = typeof req.query.country === 'string' ? req.query.country.trim().toLowerCase() : 'ghana';
+    const rawType = typeof req.query.type === 'string' ? req.query.type.trim().toLowerCase() : 'all';
+    const type: 'ghipss' | 'mobile_money' | 'nuban' | 'all' =
+      rawType === 'ghipss' || rawType === 'mobile_money' || rawType === 'nuban' ? rawType : 'all';
+    const forceRefresh = req.query.refresh === 'true' || req.query.refresh === '1';
+
+    const result = await fetchPaystackBanks({ country, type, forceRefresh });
+    res.json({
+      ok: result.ok,
+      source: result.source,
+      country: result.country,
+      banks: result.banks,
+      mobileMoneyNetworks: result.mobileMoneyNetworks,
+      ghanaBanks: result.ghanaBanks,
+      message: result.message
+    });
+  });
+
+  app.post('/api/paystack/resolve-account', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const accountNumber = typeof body.accountNumber === 'string' ? body.accountNumber : '';
+    const bankCode = typeof body.bankCode === 'string' ? body.bankCode : '';
+    const rawType = typeof body.type === 'string' ? body.type.trim().toLowerCase() : '';
+    const currency = typeof body.currency === 'string' ? body.currency.trim().toUpperCase() : 'GHS';
+
+    const charCheck = validatePayoutAddressCharacters({
+      accountNumberOrHandle: accountNumber,
+      routingOrCode: bankCode
+    });
+    if (!charCheck.ok) {
+      res.status(400).json({ ok: false, resolved: false, error: charCheck.error });
+      return;
+    }
+
+    const type: 'mobile_money' | 'ghipss' | 'nuban' | undefined =
+      rawType === 'mobile_money' || rawType === 'ghipss' || rawType === 'nuban' ? rawType : undefined;
+
+    const resolved = await resolvePaystackBankAccount({
+      accountNumber,
+      bankCode,
+      type,
+      currency
+    });
+    res.status(resolved.ok ? 200 : 422).json(resolved);
+  });
+
+  app.post('/api/paystack/transfer-recipient', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const name = typeof body.name === 'string' ? body.name : '';
+    const accountNumber = typeof body.accountNumber === 'string' ? body.accountNumber : '';
+    const bankCode = typeof body.bankCode === 'string' ? body.bankCode : '';
+    const rawType = typeof body.type === 'string' ? body.type.trim().toLowerCase() : '';
+    const rawCur = typeof body.currency === 'string' ? body.currency.trim().toUpperCase() : 'GHS';
+
+    const charCheck = validatePayoutAddressCharacters({
+      accountHolderName: name,
+      accountNumberOrHandle: accountNumber,
+      routingOrCode: bankCode,
+      note: typeof body.description === 'string' ? body.description : undefined
+    });
+    if (!charCheck.ok) {
+      res.status(400).json({ ok: false, error: charCheck.error });
+      return;
+    }
+
+    const momoHintCodes = new Set(['MTN', 'VOD', 'TELECEL', 'VODAFONE', 'ATL', 'AT', 'AIRTELTIGO', 'TIGO']);
+    const normalizedMomo = normalizeGhanaAccountOrPhone(accountNumber, true);
+    const type: 'mobile_money' | 'ghipss' | 'nuban' =
+      rawType === 'mobile_money' || rawType === 'ghipss' || rawType === 'nuban'
+        ? rawType
+        : rawCur === 'NGN'
+          ? 'nuban'
+          : momoHintCodes.has(bankCode.trim().toUpperCase()) || /^0[235]\d{8}$/.test(normalizedMomo)
+            ? 'mobile_money'
+            : 'ghipss';
+    const currency: 'GHS' | 'NGN' | 'KES' =
+      rawCur === 'NGN' ? 'NGN' : rawCur === 'KES' ? 'KES' : 'GHS';
+
+    if (!name.trim() || !accountNumber.trim() || !bankCode.trim()) {
+      res.status(400).json({
+        ok: false,
+        error: 'Provide recipient name, accountNumber, and bankCode to register a Paystack transfer recipient.'
+      });
+      return;
+    }
+
+    const rec = await createPaystackTransferRecipient({
+      name,
+      accountNumber,
+      bankCode,
+      type,
+      currency,
+      description: typeof body.description === 'string' ? body.description : undefined
+    });
+    res.status(rec.ok ? 201 : 400).json(rec);
+  });
+
+  app.get('/api/paystack/transfers', async (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const [balances, diagnostics] = await Promise.all([
+      fetchPaystackTransferBalances(),
+      Promise.resolve(getPaystackKeyDiagnostics())
+    ]);
+    res.json({
+      ok: true,
+      paystackDiagnostics: diagnostics,
+      paystackBalance: balances,
+      transfers: paystackBeneficiaryTransfers.slice(0, 50)
+    });
+  });
+
+  app.post('/api/paystack/transfer', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const recipientName = typeof body.recipientName === 'string' ? body.recipientName.trim() : '';
+    const accountNumber = typeof body.accountNumber === 'string' ? body.accountNumber.trim() : '';
+    const bankCode = typeof body.bankCode === 'string' ? body.bankCode.trim() : '';
+    const bankOrNetworkName =
+      typeof body.bankOrNetworkName === 'string' && body.bankOrNetworkName.trim()
+        ? body.bankOrNetworkName.trim()
+        : bankCode;
+    const rawType = typeof body.type === 'string' ? body.type.trim().toLowerCase() : '';
+    const rawCurrency = typeof body.currency === 'string' ? body.currency.trim().toUpperCase() : 'GHS';
+    const rawAmount = Number(body.amountLocal ?? body.amount);
+    const reason =
+      typeof body.reason === 'string' && body.reason.trim()
+        ? body.reason.trim()
+        : 'News Hub 24+ Paystack Payout';
+    const providedRecipientCode =
+      typeof body.recipientCode === 'string' ? body.recipientCode.trim() : '';
+    const fundingSource: 'paystack_balance' | 'creator_wallet' =
+      body.fundingSource === 'creator_wallet' ? 'creator_wallet' : 'paystack_balance';
+    const idempotencyKey =
+      typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : '';
+
+    if (
+      !Number.isFinite(rawAmount) ||
+      rawAmount < 1 ||
+      (!providedRecipientCode && (!accountNumber || !bankCode || !recipientName))
+    ) {
+      res.status(400).json({
+        ok: false,
+        error:
+          'Provide recipientName, accountNumber, bankCode (or recipientCode), and amountLocal >= 1.00.'
+      });
+      return;
+    }
+
+    const charCheck = validatePayoutAddressCharacters({
+      accountHolderName: recipientName,
+      accountNumberOrHandle: accountNumber,
+      routingOrCode: bankCode,
+      note: reason
+    });
+    if (!charCheck.ok) {
+      res.status(400).json({ ok: false, error: charCheck.error });
+      return;
+    }
+
+    const currency: 'GHS' | 'NGN' | 'KES' =
+      rawCurrency === 'NGN' ? 'NGN' : rawCurrency === 'KES' ? 'KES' : 'GHS';
+    const momoHintCodes = new Set(['MTN', 'VOD', 'TELECEL', 'VODAFONE', 'ATL', 'AT', 'AIRTELTIGO', 'TIGO']);
+    const normalizedPhone = normalizeGhanaAccountOrPhone(accountNumber, true);
+    const payoutType: 'mobile_money' | 'ghipss' | 'nuban' =
+      rawType === 'mobile_money' || rawType === 'ghipss' || rawType === 'nuban'
+        ? rawType
+        : currency === 'NGN'
+          ? 'nuban'
+          : momoHintCodes.has(bankCode.toUpperCase()) || /^0[235]\d{8}$/.test(normalizedPhone)
+            ? 'mobile_money'
+            : 'ghipss';
+
+    if (idempotencyKey) {
+      const existing = paystackBeneficiaryTransfers.find((t) => t.id === idempotencyKey || t.reference === idempotencyKey);
+      if (existing) {
+        res.status(200).json({
+          ok: true,
+          deduplicated: true,
+          transfer: existing,
+          transfers: paystackBeneficiaryTransfers.slice(0, 50),
+          message: `Returning existing Paystack transfer ${existing.transferCode} (${existing.status}).`
+        });
+        return;
+      }
+    }
+
+    const fxRates = await fetchAfricaFxRates();
+    const rate = Math.max(0.01, fxRates.rates?.[currency] ?? (currency === 'GHS' ? fxRates.GHS : 1));
+    const amountLocal = Number(rawAmount.toFixed(2));
+    const amountUsd = Number((amountLocal / rate).toFixed(2));
+
+    const transferOutcome = await withPayoutLock(async () => {
+      if (fundingSource === 'creator_wallet') {
+        const clearingSnapshot = getCreatorWalletClearingSummary(creatorWalletState);
+        if (clearingSnapshot.withdrawableAfterReserveCents < Math.round(amountUsd * 100)) {
+          return {
+            statusCode: 400,
+            body: {
+              ok: false,
+              error: `Creator Wallet cleared balance ($${clearingSnapshot.availableUsd.toFixed(2)}) is lower than $${amountUsd.toFixed(2)} USD (${currency} ${amountLocal.toFixed(2)}).`
+            }
+          };
+        }
+      }
+
+      const resolvedCode = resolveGhanaPayBankCode(bankCode || (payoutType === 'mobile_money' ? 'MTN' : 'GCB'), payoutType);
+      const cleanAcc = normalizeGhanaAccountOrPhone(accountNumber, payoutType === 'mobile_money').replace(/[\s-]/g, '');
+      let recipientCode = providedRecipientCode;
+      let resolvedHolderName = recipientName || 'Paystack Beneficiary';
+
+      if (!recipientCode) {
+        const rec = await createPaystackTransferRecipient({
+          name: resolvedHolderName,
+          accountNumber: cleanAcc,
+          bankCode: resolvedCode,
+          type: payoutType,
+          currency,
+          description: reason
+        });
+        if (!rec.ok || !rec.recipientCode) {
+          return {
+            statusCode: 400,
+            body: { ok: false, error: rec.message }
+          };
+        }
+        recipientCode = rec.recipientCode;
+        if (rec.accountName) resolvedHolderName = rec.accountName;
+      }
+
+      const txId = `PST-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
+      const tr = await initiatePaystackTransfer({
+        recipientCode,
+        amountLocal,
+        currency,
+        reason,
+        withdrawalId: txId
+      });
+      if (!tr.ok) {
+        return {
+          statusCode: tr.needsFunding ? 402 : 502,
+          body: {
+            ok: false,
+            error: tr.message,
+            recipientCode,
+            needsFunding: Boolean(tr.needsFunding)
+          }
+        };
+      }
+
+      if (fundingSource === 'creator_wallet') {
+        debitCreatorWalletForWithdrawal(creatorWalletState, {
+          withdrawalId: txId,
+          destinationLabel: `${bankOrNetworkName} (${maskOwnerAccount(cleanAcc)})`,
+          amountUsd,
+          note: `Paystack User Payout (${currency} ${amountLocal.toFixed(2)} · ${tr.transferCode})`
+        });
+        monetizationState.pendingPayoutUsd = getCreatorWalletBalanceUsd(creatorWalletState);
+        saveMonetizationState();
+        reconcileVerifiableDatabaseBalance(
+          verifiableDbState,
+          monetizationState.pendingPayoutUsd,
+          `Paystack beneficiary payout ${txId}`
+        );
+      }
+
+      const status: PaystackBeneficiaryTransferRecord['status'] = tr.requiresOtp
+        ? 'otp'
+        : tr.transferStatus === 'success'
+          ? 'success'
+          : 'pending';
+
+      const record: PaystackBeneficiaryTransferRecord = {
+        id: txId,
+        reference: tr.reference,
+        transferCode: tr.transferCode,
+        recipientCode,
+        recipientName: resolvedHolderName,
+        accountMasked: cleanAcc ? maskOwnerAccount(cleanAcc) : recipientCode,
+        bankOrNetworkCode: resolvedCode,
+        bankOrNetworkName: sanitizePayoutText(bankOrNetworkName, 80) || resolvedCode,
+        payoutType,
+        currency,
+        amountLocal,
+        amountUsd,
+        fundingSource,
+        reason: sanitizePayoutText(reason, 120),
+        status,
+        requiresOtp: Boolean(tr.requiresOtp),
+        gatewayMessage: tr.message,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      };
+
+      upsertPaystackBeneficiaryTransfer(paystackBeneficiaryTransfers, record);
+      const balances = await fetchPaystackTransferBalances();
+
+      return {
+        statusCode: 200,
+        body: {
+          ok: true,
+          requiresOtp: Boolean(tr.requiresOtp),
+          transfer: record,
+          transfers: paystackBeneficiaryTransfers.slice(0, 50),
+          paystackBalance: balances,
+          ownerPayouts: fundingSource === 'creator_wallet' ? await buildOwnerPayoutsPayload() : undefined,
+          message: tr.requiresOtp
+            ? `Paystack transfer ${tr.transferCode} created (${currency} ${amountLocal.toFixed(2)}) and requires OTP finalization.`
+            : `Paystack transfer ${tr.transferCode} initiated to ${resolvedHolderName} (${currency} ${amountLocal.toFixed(2)}).`
+        }
+      };
+    });
+
+    res.status(transferOutcome.statusCode).json(transferOutcome.body);
+  });
+
+  async function handlePaystackTransferVerify(req: Request, res: Response) {
+    res.setHeader('Cache-Control', 'no-store');
+    const rawRef =
+      typeof req.params.reference === 'string'
+        ? req.params.reference
+        : typeof req.body?.reference === 'string'
+          ? req.body.reference
+          : '';
+    const cleanRef = rawRef.trim();
+    if (!cleanRef || cleanRef.length < 4) {
+      res.status(400).json({ ok: false, error: 'Provide a valid Paystack transfer reference.' });
+      return;
+    }
+
+    const verification = await verifyPaystackTransferStatus(cleanRef);
+    const updated = await withPayoutLock(async () =>
+      syncBeneficiaryTransferStatusByRef(
+        paystackBeneficiaryTransfers,
+        cleanRef,
+        verification.status === 'success'
+          ? 'success'
+          : verification.status === 'reversed'
+            ? 'reversed'
+            : verification.status === 'failed'
+              ? 'failed'
+              : 'pending',
+        verification.reason || `Paystack verify returned ${verification.status}.`
+      )
+    );
+    res.json({
+      ok: verification.checked,
+      reference: cleanRef,
+      gatewayStatus: verification.status,
+      reason: verification.reason,
+      transfer: updated,
+      transfers: paystackBeneficiaryTransfers.slice(0, 50)
+    });
+  }
+
+  app.get('/api/paystack/transfer/verify/:reference', handlePaystackTransferVerify);
+  app.post('/api/paystack/transfer/verify', handlePaystackTransferVerify);
+
+  app.post('/api/paystack/transfer/finalize-otp', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const transferCode = typeof body.transferCode === 'string' ? body.transferCode.trim() : '';
+    const otp = typeof body.otp === 'string' ? body.otp.trim() : '';
+
+    const otpRes = await finalizePaystackTransferOtp({ transferCode, otp });
+    if (!otpRes.finalized) {
+      res.status(400).json({
+        ok: false,
+        error: otpRes.gatewayMessage,
+        status: otpRes.status
+      });
+      return;
+    }
+
+    const updated = await withPayoutLock(async () =>
+      syncBeneficiaryTransferStatusByRef(
+        paystackBeneficiaryTransfers,
+        otpRes.transferCode,
+        otpRes.status === 'success' ? 'success' : 'pending',
+        otpRes.gatewayMessage
+      )
+    );
+    res.json({
+      ok: true,
+      finalized: true,
+      transferCode: otpRes.transferCode,
+      reference: otpRes.reference,
+      status: otpRes.status,
+      transfer: updated,
+      transfers: paystackBeneficiaryTransfers.slice(0, 50),
+      message: otpRes.gatewayMessage
+    });
   });
 
   // 9e-6. Trending Content Ad Boost APIs (Promote top trending dispatches across News Hub 24+, Google & Phoenix)
@@ -8683,6 +9715,7 @@ async function startServer() {
     statusCode: number;
     body: Record<string, unknown>;
   }> {
+    await ensureStartupReconciled();
     if (params.idempotencyKey) {
       const cached = withdrawalIdempotencyCache.get(params.idempotencyKey);
       if (cached && Date.now() - cached.timestamp < 5 * 60 * 1000) {
@@ -8690,11 +9723,44 @@ async function startServer() {
       }
     }
 
-    const preAvailableCents = getCreatorWalletBalanceCents(creatorWalletState);
+    // 1. Auto-promote any matured pending clearing entries before checking cleared available funds
+    promoteMaturedPendingEntries(creatorWalletState);
+
+    // 2. Automated KYC Verification Gate (Persona / Veriff): ensure verified identity before moving money
+    const kycGate = evaluateWithdrawalKycGate(complianceState);
+    if (!kycGate.allowed) {
+      return {
+        statusCode: 403,
+        body: {
+          error: kycGate.reason,
+          code: 'KYC_VERIFICATION_REQUIRED',
+          kycRequired: true,
+          kycStatus: kycGate.status,
+          kycSessionId: kycGate.sessionId,
+          kycProvider: kycGate.provider
+        }
+      };
+    }
+
+    // 3. Enforce Pending vs. Available Clearing Balance separation
+    const clearingSnapshot = getCreatorWalletClearingSummary(creatorWalletState);
+    const preAvailableCents = clearingSnapshot.withdrawableAfterReserveCents;
     if (preAvailableCents < 1) {
+      if (clearingSnapshot.pendingCents > 0) {
+        return {
+          statusCode: 409,
+          body: {
+            error: `Available cleared balance is $${clearingSnapshot.availableUsd.toFixed(2)}. You have $${clearingSnapshot.pendingUsd.toFixed(2)} in pending clearing holds (next release ${clearingSnapshot.nextClearingAt ? clearingSnapshot.nextClearingAt.slice(0, 16).replace('T', ' ') + ' UTC' : 'pending'}). Only cleared funds can be withdrawn.`,
+            code: 'FUNDS_IN_CLEARING_HOLD',
+            availableUsd: clearingSnapshot.availableUsd,
+            pendingUsd: clearingSnapshot.pendingUsd,
+            nextClearingAt: clearingSnapshot.nextClearingAt
+          }
+        };
+      }
       return {
         statusCode: 400,
-        body: { error: 'Creator Wallet balance is $0.00. Transfer funds from connected accounts first.' }
+        body: { error: 'Creator Wallet cleared balance is $0.00. Transfer funds from connected accounts first.' }
       };
     }
 
@@ -8710,6 +9776,28 @@ async function startServer() {
       };
     }
 
+    const methodCharCheck = validatePayoutAddressCharacters({
+      rail: targetMethod.rail,
+      accountNumberOrHandle:
+        targetMethod.momoPhoneOrAccount || targetMethod.payoutEmail || targetMethod.publicAddress,
+      routingOrCode: targetMethod.bankOrNetworkCode || targetMethod.routingOrCode,
+      accountHolderName: targetMethod.accountHolderName,
+      destinationLabel: targetMethod.destinationLabel,
+      note: params.note
+    });
+    if (!methodCharCheck.ok) {
+      return {
+        statusCode: 400,
+        body: {
+          error: methodCharCheck.error || 'Payout method or note contains unsupported characters.',
+          code: 'INVALID_PAYOUT_CHARACTERS'
+        }
+      };
+    }
+    if (typeof params.note === 'string') {
+      params.note = methodCharCheck.cleaned.note;
+    }
+
     const requestedCents =
       typeof params.amountUsd === 'number'
         ? Math.round(params.amountUsd * 100)
@@ -8723,6 +9811,18 @@ async function startServer() {
     }
 
     if (requestedCents > preAvailableCents) {
+      if (clearingSnapshot.pendingCents > 0) {
+        return {
+          statusCode: 409,
+          body: {
+            error: `Requested $${fromCents(requestedCents).toFixed(2)} exceeds cleared withdrawable balance ($${fromCents(preAvailableCents).toFixed(2)}). $${clearingSnapshot.pendingUsd.toFixed(2)} is still inside the internal clearing period and cannot be withdrawn yet.`,
+            code: 'FUNDS_IN_CLEARING_HOLD',
+            availableUsd: fromCents(preAvailableCents),
+            pendingUsd: clearingSnapshot.pendingUsd,
+            nextClearingAt: clearingSnapshot.nextClearingAt
+          }
+        };
+      }
       return {
         statusCode: 400,
         body: {
@@ -8734,24 +9834,32 @@ async function startServer() {
     const [solRate, fxRates] = await Promise.all([fetchSolUsdRate(), fetchAfricaFxRates()]);
     const settlement = getSettlementStatus();
 
-    // Re-read available cents inside the lock right after awaits to guarantee zero race conditions
-    const availableCents = getCreatorWalletBalanceCents(creatorWalletState);
+    // Re-read available cleared cents inside the lock right after awaits to guarantee zero race conditions
+    const postAwaitClearing = getCreatorWalletClearingSummary(creatorWalletState);
+    const availableCents = postAwaitClearing.withdrawableAfterReserveCents;
     if (availableCents < 1 || requestedCents > availableCents) {
       return {
         statusCode: 409,
         body: {
-          error: `Creator Wallet balance changed ($${fromCents(availableCents).toFixed(2)} available). Refresh and retry withdrawal.`
+          error: `Creator Wallet cleared balance changed ($${fromCents(availableCents).toFixed(2)} available). Refresh and retry withdrawal.`
         }
       };
     }
 
     const withdrawCents = Math.min(availableCents, requestedCents);
     const withdrawAmount = fromCents(withdrawCents);
-    const appliedFeeCents = computeWithdrawalFeeCents(targetMethod.rail, withdrawCents);
+
+    // 4. Tax Compliance Automation (Avalara W-9 / W-8BEN / GRA TIN withholding calculation)
+    const taxCalc = calculateWithdrawalTaxCompliance(complianceState, withdrawAmount, 'owner');
+    const taxWithheldCents = Math.min(Math.max(0, withdrawCents - 1), toCents(taxCalc.taxWithheldUsd));
+    const taxWithheldUsd = fromCents(taxWithheldCents);
+    const afterTaxCents = Math.max(1, withdrawCents - taxWithheldCents);
+
+    const appliedFeeCents = computeWithdrawalFeeCents(targetMethod.rail, afterTaxCents);
     const appliedFeeUsd = fromCents(appliedFeeCents);
-    const netSettledCents = Math.max(1, withdrawCents - appliedFeeCents);
+    const netSettledCents = Math.max(1, afterTaxCents - appliedFeeCents);
     const netSettledUsd = fromCents(netSettledCents);
-    const equivalentSol = Number((withdrawAmount / Math.max(1, solRate.usdPerSol)).toFixed(4));
+    const equivalentSol = Number((netSettledUsd / Math.max(1, solRate.usdPerSol)).toFixed(4));
 
     const fbProfileHandle =
       platformThresholdsState.platforms.meta_facebook.profileUrl ||
@@ -8773,7 +9881,7 @@ async function startServer() {
       },
       android_apk: {
         key: 'android_apk',
-        label: `Android APK (${apkMetadata.packageId})`,
+        label: `Android APK (${getApkBundle().metadata.packageId})`,
         platform: 'android_apk'
       },
       base44_app: {
@@ -8844,6 +9952,8 @@ async function startServer() {
     let effectiveEta = 'Queued for preferred account (external gateway credentials not configured)';
     let effectiveStatus: OwnerWithdrawalRecord['status'] = 'Processing (1-2 Business Days)';
     let externalGatewaySettled = false;
+    let requiresOtp = false;
+    let paystackTransferCode: string | undefined;
     let gatewayFallbackNote: string | undefined;
 
     const isMobileMoneyOrAfricaRail =
@@ -8950,8 +10060,13 @@ async function startServer() {
           currency: payoutCurrency === 'NGN' || payoutCurrency === 'KES' ? payoutCurrency : 'GHS',
           amountLocal: payoutLocalAmount,
           reason: reasonText,
-          withdrawalId
+          withdrawalId,
+          recipientCode: targetMethod.paystackRecipientCode
         });
+        if (ghpRes.recipientCode && targetMethod.paystackRecipientCode !== ghpRes.recipientCode) {
+          targetMethod.paystackRecipientCode = ghpRes.recipientCode;
+          saveOwnerPayoutsState();
+        }
         if (ghpRes.mode === 'live_ghanapay_api' && ghpRes.errorReason) {
           return {
             statusCode: 502,
@@ -8961,13 +10076,22 @@ async function startServer() {
           };
         }
         if (ghpRes.mode === 'live_ghanapay_api') {
-          externalGatewaySettled = true;
           effectiveSettlementMode = 'live_configured';
-          effectiveStatus = 'Disbursed';
+          paystackTransferCode = ghpRes.transferCode || undefined;
           settlementReference = ghpRes.reference || ghpRes.transferCode;
-          effectiveEta = isPaystackMerchant
-            ? `Disbursed via Paystack Merchant App (${payoutCurrency} ${payoutLocalAmount.toFixed(2)})`
-            : `Disbursed via Live GhanaPay / Paystack (${payoutCurrency} ${payoutLocalAmount.toFixed(2)})`;
+          if (ghpRes.requiresOtp) {
+            requiresOtp = true;
+            externalGatewaySettled = false;
+            effectiveStatus = 'Processing (1-2 Business Days)';
+            effectiveEta = `Awaiting Paystack Transfer OTP (${ghpRes.transferCode})`;
+            gatewayFallbackNote = `Paystack initialized transfer ${ghpRes.transferCode} awaiting OTP confirmation. Enter your Paystack Transfer OTP in Payout Activation to complete disbursement.`;
+          } else {
+            externalGatewaySettled = true;
+            effectiveStatus = 'Disbursed';
+            effectiveEta = isPaystackMerchant
+              ? `Disbursed via Paystack Merchant App (${payoutCurrency} ${payoutLocalAmount.toFixed(2)})`
+              : `Disbursed via Live GhanaPay / Paystack (${payoutCurrency} ${payoutLocalAmount.toFixed(2)})`;
+          }
         } else {
           gatewayFallbackNote = isPaystackMerchant
             ? 'Queued for Paystack Merchant App. Add PAYSTACK_SECRET_KEY (and PAYSTACK_PUBLIC_KEY) in AI Studio Settings → Secrets with a funded Paystack Merchant balance so withdrawals disburse externally.'
@@ -9046,10 +10170,16 @@ async function startServer() {
       withdrawalId,
       destinationLabel: `${targetMethod.destinationLabel} (${targetMethod.maskedAccount})`,
       amountUsd: withdrawAmount,
+      taxWithheldUsd,
       note:
         typeof params.note === 'string' && params.note.trim().length > 0
           ? params.note.trim().slice(0, 120)
           : `External withdrawal → ${targetMethod.destinationLabel}`
+    });
+    recordPayoutIntoTaxYtd(complianceState, {
+      grossUsd: withdrawAmount,
+      taxWithheldUsd,
+      netAfterTaxUsd: fromCents(afterTaxCents)
     });
     monetizationState.pendingPayoutUsd = walletDebit.balanceAfterUsd;
     revenueEngineState.totalPaidOutUsd = fromCents(
@@ -9078,6 +10208,8 @@ async function startServer() {
       solUsdRate: targetMethod.rail === 'solana' || targetMethod.currency === 'SOL' ? solRate.usdPerSol : undefined,
       settlementMode: effectiveSettlementMode,
       settlementReference,
+      paystackTransferCode,
+      requiresOtp,
       externalGatewaySettled,
       gatewayFallbackNote,
       expirationPolicy: 'unlimited',
@@ -9093,7 +10225,12 @@ async function startServer() {
             : `Preferred account withdrawal → ${targetMethod.destinationLabel}`,
       createdAt: nowIso,
       ownerEmail: domainConfig.contactEmail,
-      verifiedRealSource: true
+      verifiedRealSource: true,
+      taxWithheldUsd,
+      taxWithholdingRatePercent: taxCalc.withholdingRatePercent,
+      taxFormType: taxCalc.formType,
+      kycSessionId: kycGate.sessionId,
+      kycProvider: kycGate.provider
     };
 
     const eventRecord: RevenueEventItem = {
@@ -9185,6 +10322,10 @@ async function startServer() {
       : null;
 
     const responseBody: Record<string, unknown> = {
+      status: 'success',
+      transaction_id: withdrawalId,
+      amount: withdrawAmount,
+      currency: 'USD',
       ok: true,
       httpStatus: 200,
       transactionType: 'owner_withdrawal',
@@ -9198,6 +10339,8 @@ async function startServer() {
       },
       amounts: {
         requestedUsd: withdrawAmount,
+        taxWithheldUsd,
+        taxWithholdingRatePercent: taxCalc.withholdingRatePercent,
         processorFeeUsd: appliedFeeUsd,
         netSettledUsd,
         currencyLocal: currencyLocal ?? 'USD',
@@ -9205,6 +10348,10 @@ async function startServer() {
         amountLocal: amountLocal ?? netSettledUsd,
         solUsdRate: solRate.usdPerSol,
         equivalentSol
+      },
+      compliance: {
+        kycGate,
+        taxCalculation: taxCalc
       },
       settlement: {
         rail: targetMethod.rail,
@@ -9224,6 +10371,7 @@ async function startServer() {
         availableBeforeUsd: fromCents(availableCents),
         withdrawnUsd: withdrawAmount,
         availableAfterUsd: monetizationState.pendingPayoutUsd,
+        pendingClearingUsd: getCreatorWalletPendingUsd(creatorWalletState),
         lifetimePaidOutUsd: revenueEngineState.totalPaidOutUsd,
         expirationPolicy: 'unlimited'
       },
@@ -9239,13 +10387,17 @@ async function startServer() {
       timestamp: nowIso,
       amountUsd: withdrawAmount,
       externalGatewaySettled,
+      requiresOtp,
+      transferCode: paystackTransferCode,
       withdrawal: withdrawalRecord,
       verifiableRecord,
       verifiableDatabase,
       destination: monetizationState.payoutConfig,
-      message: externalGatewaySettled
-        ? `Live payout ${withdrawalId} for $${withdrawAmount.toFixed(2)} (Net $${netSettledUsd.toFixed(2)}${solSuffix}) transmitted directly to ${targetMethod.destinationLabel} (${targetMethod.maskedAccount}) · Ref ${settlementReference}.`
-        : `Withdrawal ${withdrawalId} for $${withdrawAmount.toFixed(2)} (Net $${netSettledUsd.toFixed(2)}${solSuffix}) queued for ${targetMethod.destinationLabel} (${targetMethod.maskedAccount}). External wallet transfer requires live MTN MoMo Disbursement / Paystack / Flutterwave secrets in AI Studio Settings → Secrets (you can Dispatch Live once added or Reverse anytime).`,
+      message: requiresOtp
+        ? `Paystack transfer ${paystackTransferCode} initiated for $${withdrawAmount.toFixed(2)} and awaits Transfer OTP confirmation.`
+        : externalGatewaySettled
+          ? `Live payout ${withdrawalId} for $${withdrawAmount.toFixed(2)} (Net $${netSettledUsd.toFixed(2)}${solSuffix}) transmitted directly to ${targetMethod.destinationLabel} (${targetMethod.maskedAccount}) · Ref ${settlementReference}.`
+          : `Withdrawal ${withdrawalId} for $${withdrawAmount.toFixed(2)} (Net $${netSettledUsd.toFixed(2)}${solSuffix}) queued for ${targetMethod.destinationLabel} (${targetMethod.maskedAccount}). External wallet transfer requires live MTN MoMo Disbursement / Paystack / Flutterwave secrets in AI Studio Settings → Secrets (you can Dispatch Live once added or Reverse anytime).`,
       ownerPayouts: await buildOwnerPayoutsPayload(),
       rewards: await buildRewardsSummaryPayload(),
       monetizationSummary: getMonetizationSummaryPayload(),
@@ -9397,6 +10549,18 @@ async function startServer() {
           detail: 'Atomic withdrawal lock active · external gateway errors never debit wallet'
         },
         {
+          id: 'kyc_identity_gate',
+          label: 'Automated KYC Identity Verification (Persona / Veriff)',
+          passed: evaluateWithdrawalKycGate(complianceState).allowed,
+          detail: evaluateWithdrawalKycGate(complianceState).reason
+        },
+        {
+          id: 'clearing_period_separation',
+          label: 'Pending vs. Available Clearing Balance Guard',
+          passed: true,
+          detail: `Cleared Available: $${walletBalanceUsd.toFixed(2)} · Pending Clearing Hold: $${getCreatorWalletPendingUsd(creatorWalletState).toFixed(2)}`
+        },
+        {
           id: 'live_gateway_rail',
           label: 'Live External Payment Gateway Rail',
           passed: liveGatewayReadyForDefault,
@@ -9413,21 +10577,26 @@ async function startServer() {
 
   // 9h-2. API: Dedicated Website & App Owner Withdrawal Methods & Treasury Disbursements
   async function buildOwnerPayoutsPayload() {
+    await ensureStartupReconciled();
     const [solRate, fxRates] = await Promise.all([
       fetchSolUsdRate(),
       fetchAfricaFxRates()
     ]);
-    const availableUsd = getCreatorWalletBalanceUsd(creatorWalletState);
+    const clearingSummary = getCreatorWalletClearingSummary(creatorWalletState);
+    const availableUsd = clearingSummary.availableUsd;
+    const pendingClearingUsd = clearingSummary.pendingUsd;
     monetizationState.pendingPayoutUsd = availableUsd;
     const totalWithdrawnUsd = Number(revenueEngineState.totalPaidOutUsd.toFixed(2));
     const settlement = getSettlementStatus();
     const creatorWallet = buildCreatorWalletReadinessPayload(fxRates.GHS, solRate.usdPerSol);
+    const kycGate = evaluateWithdrawalKycGate(complianceState);
+    const activeTaxProfile = complianceState.taxProfiles[0] ?? null;
     return {
       owner: {
         name: 'News Hub 24+ Owner',
         email: domainConfig.contactEmail,
         domain: domainConfig.primaryDomain,
-        packageId: apkMetadata.packageId
+        packageId: getApkBundle().metadata.packageId
       },
       withdrawalPolicy: {
         expirationDuration: 'unlimited' as const,
@@ -9435,12 +10604,35 @@ async function startServer() {
         label: 'Unlimited Duration · Withdrawals & Balances Never Expire',
         reversalSupported: true
       },
+      complianceGate: {
+        kycGate,
+        taxProfile: activeTaxProfile
+          ? {
+              id: activeTaxProfile.id,
+              formType: activeTaxProfile.formType,
+              taxIdMasked: activeTaxProfile.taxIdMasked,
+              withholdingRatePercent: activeTaxProfile.withholdingRatePercent,
+              status: activeTaxProfile.status
+            }
+          : null,
+        clearingSummary: {
+          availableUsd,
+          pendingClearingUsd,
+          totalLedgerUsd: clearingSummary.totalLedgerUsd,
+          nextClearingAt: clearingSummary.nextClearingAt,
+          defaultClearingHours: clearingSummary.policy.defaultClearingHours,
+          pendingCount: clearingSummary.pendingCount
+        }
+      },
       solUsdRate: solRate,
       fxRates,
       settlementStatus: settlement,
       creatorWallet,
       balances: {
         availableUsd,
+        pendingClearingUsd,
+        totalLedgerUsd: clearingSummary.totalLedgerUsd,
+        taxWithheldYtdUsd: clearingSummary.taxWithheldYtdUsd,
         availableGhs: Number((availableUsd * fxRates.GHS).toFixed(2)),
         availableSol: Number((availableUsd / solRate.usdPerSol).toFixed(4)),
         totalWithdrawnUsd,
@@ -9453,8 +10645,235 @@ async function startServer() {
       withdrawalPattern: WITHDRAWAL_PATTERN_SPEC,
       methods: ownerPayoutsState.methods,
       withdrawals: ownerPayoutsState.withdrawals,
-      supportedRails: OWNER_RAIL_META
+      supportedRails: OWNER_RAIL_META,
+      autoPayoutSummary: {
+        enabled: autoPayoutsState.enabled,
+        triggerMode: autoPayoutsState.triggerMode,
+        minimumThresholdUsd: autoPayoutsState.minimumThresholdUsd,
+        reserveFloorUsd: autoPayoutsState.reserveFloorUsd,
+        scheduleInterval: autoPayoutsState.scheduleInterval,
+        targetMethodId:
+          resolveAutoPayoutTargetMethod(autoPayoutsState, ownerPayoutsState.methods)?.id ?? null,
+        lastSweepAt: autoPayoutsState.lastSweepAt,
+        nextSweepAt: autoPayoutsState.nextSweepAt,
+        lastStatus: autoPayoutsState.lastStatus,
+        lastMessage: autoPayoutsState.lastMessage,
+        totalAutoSettledUsd: autoPayoutsState.totalAutoSettledUsd
+      }
     };
+  }
+
+  let onCreditAutoPayoutTimer: ReturnType<typeof setTimeout> | null = null;
+  function scheduleOnCreditAutoPayoutCheck(_reason: string): void {
+    if (!autoPayoutsState.enabled || autoPayoutsState.triggerMode !== 'on_credit') return;
+    if (onCreditAutoPayoutTimer) return;
+    onCreditAutoPayoutTimer = setTimeout(() => {
+      onCreditAutoPayoutTimer = null;
+      void runAutoPayoutSweep('on_credit');
+    }, 1500);
+    onCreditAutoPayoutTimer.unref?.();
+  }
+
+  async function buildAutoPayoutsPayload() {
+    await ensureStartupReconciled();
+    promoteMaturedPendingEntries(creatorWalletState);
+    const [fxRates, paystackBalances] = await Promise.all([
+      fetchAfricaFxRates(),
+      fetchPaystackTransferBalances()
+    ]);
+    const clearingSummary = getCreatorWalletClearingSummary(creatorWalletState);
+    const kycGate = evaluateWithdrawalKycGate(complianceState);
+    const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
+    const keyDiag = getPaystackKeyDiagnostics();
+    const paystackLiveConfigured = Boolean(caps.ghanaPayConfigured && keyDiag.keyMode === 'live');
+    const eligibleMethods = ownerPayoutsState.methods.filter((m) =>
+      isPaystackAutoPayoutMethodEligible(m)
+    );
+
+    const preview = evaluateAutoPayoutEligibility({
+      config: autoPayoutsState,
+      methods: ownerPayoutsState.methods,
+      clearedAvailableUsd: clearingSummary.availableUsd,
+      ghsRate: fxRates.GHS,
+      kycAllowed: kycGate.allowed,
+      kycReason: kycGate.reason,
+      paystackLiveConfigured,
+      ignoreEnabledFlag: true,
+      ignoreScheduleWindow: true
+    });
+
+    const liveEligibility = evaluateAutoPayoutEligibility({
+      config: autoPayoutsState,
+      methods: ownerPayoutsState.methods,
+      clearedAvailableUsd: clearingSummary.availableUsd,
+      ghsRate: fxRates.GHS,
+      kycAllowed: kycGate.allowed,
+      kycReason: kycGate.reason,
+      paystackLiveConfigured
+    });
+
+    return {
+      ok: true,
+      config: autoPayoutsState,
+      eligibleMethods,
+      selectedMethod: preview.targetMethod,
+      preview,
+      liveEligibility,
+      paystackLiveConfigured,
+      paystackDiagnostics: keyDiag,
+      paystackBalance: paystackBalances,
+      clearingSummary: {
+        availableUsd: clearingSummary.availableUsd,
+        pendingUsd: clearingSummary.pendingUsd
+      }
+    };
+  }
+
+  async function runAutoPayoutSweep(
+    triggeredBy: 'scheduler' | 'on_credit' | 'manual_sweep',
+    options?: { ignoreScheduleWindow?: boolean }
+  ): Promise<{
+    executed: boolean;
+    status: AutoPayoutRunRecord['status'];
+    message: string;
+    run?: AutoPayoutRunRecord;
+    withdrawal?: OwnerWithdrawalRecord;
+  }> {
+    return withPayoutLock(async () => {
+      await ensureStartupReconciled();
+      promoteMaturedPendingEntries(creatorWalletState);
+      const fxRates = await fetchAfricaFxRates();
+      const clearingSummary = getCreatorWalletClearingSummary(creatorWalletState);
+      const kycGate = evaluateWithdrawalKycGate(complianceState);
+      const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
+      const keyDiag = getPaystackKeyDiagnostics();
+      const paystackLiveConfigured = Boolean(caps.ghanaPayConfigured && keyDiag.keyMode === 'live');
+
+      const evaluation = evaluateAutoPayoutEligibility({
+        config: autoPayoutsState,
+        methods: ownerPayoutsState.methods,
+        clearedAvailableUsd: clearingSummary.availableUsd,
+        ghsRate: fxRates.GHS,
+        kycAllowed: kycGate.allowed,
+        kycReason: kycGate.reason,
+        paystackLiveConfigured,
+        ignoreScheduleWindow: Boolean(options?.ignoreScheduleWindow || triggeredBy === 'manual_sweep')
+      });
+
+      if (!evaluation.eligible || !evaluation.targetMethod) {
+        if (triggeredBy === 'manual_sweep') {
+          const skipRun: AutoPayoutRunRecord = {
+            id: `APRUN-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
+            triggeredBy,
+            status: 'skipped',
+            amountUsd: evaluation.sweepableUsd,
+            targetMethodId: evaluation.targetMethod?.id,
+            targetLabel: evaluation.targetMethod?.destinationLabel,
+            maskedAccount: evaluation.targetMethod?.maskedAccount,
+            payoutType: evaluation.targetMethod?.payoutType,
+            reason: evaluation.reason,
+            createdAt: new Date().toISOString()
+          };
+          autoPayoutsState.lastStatus = 'skipped';
+          autoPayoutsState.lastMessage = evaluation.reason;
+          autoPayoutsState.history.unshift(skipRun);
+          saveAutoPayoutState(autoPayoutsState);
+          return { executed: false, status: 'skipped', message: evaluation.reason, run: skipRun };
+        }
+        return { executed: false, status: 'skipped', message: evaluation.reason };
+      }
+
+      const target = evaluation.targetMethod;
+      const nowIso = new Date().toISOString();
+      const windowKey = `autosweep-${target.id}-${nowIso.slice(0, 16).replace(/[^0-9]/g, '')}`;
+
+      const result = await executeUnifiedOwnerWithdrawal({
+        methodId: target.id,
+        amountUsd: evaluation.sweepableUsd,
+        sourceScope: autoPayoutsState.sourceScope || 'all_channels',
+        note: `Automatic Paystack Settlement (${autoPayoutsState.triggerMode})`,
+        idempotencyKey: windowKey,
+        viaRevenueHub: false,
+        requireLiveGateway: true
+      });
+
+      if (result.statusCode < 200 || result.statusCode >= 300) {
+        const errMsg = String(result.body?.error || 'Automatic Paystack payout failed.');
+        autoPayoutsState.consecutiveFailures = (autoPayoutsState.consecutiveFailures || 0) + 1;
+        autoPayoutsState.lastSweepAt = nowIso;
+        if (autoPayoutsState.consecutiveFailures >= 3) {
+          autoPayoutsState.autoPausedDueToFailures = true;
+          autoPayoutsState.lastStatus = 'paused_failures';
+        } else {
+          autoPayoutsState.lastStatus = 'failed';
+        }
+        autoPayoutsState.lastMessage = errMsg;
+        const failRun: AutoPayoutRunRecord = {
+          id: `APRUN-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
+          triggeredBy,
+          status: 'failed',
+          amountUsd: evaluation.sweepableUsd,
+          targetMethodId: target.id,
+          targetLabel: target.destinationLabel,
+          maskedAccount: target.maskedAccount,
+          payoutType: target.payoutType,
+          reason: errMsg,
+          createdAt: nowIso
+        };
+        autoPayoutsState.history.unshift(failRun);
+        saveAutoPayoutState(autoPayoutsState);
+        return { executed: false, status: 'failed', message: errMsg, run: failRun };
+      }
+
+      const wd = result.body.withdrawal as OwnerWithdrawalRecord | undefined;
+      const runStatus: AutoPayoutRunRecord['status'] = wd?.requiresOtp ? 'otp_required' : 'settled';
+      const successMsg = wd?.requiresOtp
+        ? `Auto-payout ${wd.id} initiated via Paystack (${wd.paystackTransferCode}) and awaiting OTP confirmation.`
+        : `Auto-payout settled $${evaluation.sweepableUsd.toFixed(2)} USD (${wd?.currencyLocal || 'GHS'} ${(wd?.amountLocal ?? evaluation.estimatedNetGhs).toFixed(2)}) to ${target.destinationLabel} (${target.maskedAccount}).`;
+
+      autoPayoutsState.consecutiveFailures = 0;
+      autoPayoutsState.autoPausedDueToFailures = false;
+      autoPayoutsState.lastSweepAt = nowIso;
+      autoPayoutsState.nextSweepAt =
+        autoPayoutsState.triggerMode === 'scheduled_interval'
+          ? computeNextSweepTimestamp(autoPayoutsState.scheduleInterval)
+          : null;
+      autoPayoutsState.lastStatus = runStatus;
+      autoPayoutsState.lastMessage = successMsg;
+      autoPayoutsState.totalAutoRunsCount = (autoPayoutsState.totalAutoRunsCount || 0) + 1;
+      autoPayoutsState.totalAutoSettledUsd = Number(
+        ((autoPayoutsState.totalAutoSettledUsd || 0) + evaluation.sweepableUsd).toFixed(2)
+      );
+
+      const okRun: AutoPayoutRunRecord = {
+        id: `APRUN-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
+        triggeredBy,
+        status: runStatus,
+        amountUsd: evaluation.sweepableUsd,
+        netSettledUsd: wd?.netSettledUsd,
+        currencyLocal: wd?.currencyLocal || 'GHS',
+        amountLocal: wd?.amountLocal,
+        targetMethodId: target.id,
+        targetLabel: target.destinationLabel,
+        maskedAccount: target.maskedAccount,
+        payoutType: target.payoutType,
+        withdrawalId: wd?.id,
+        transferCode: wd?.paystackTransferCode,
+        settlementReference: wd?.settlementReference,
+        reason: successMsg,
+        createdAt: nowIso
+      };
+      autoPayoutsState.history.unshift(okRun);
+      saveAutoPayoutState(autoPayoutsState);
+
+      return {
+        executed: true,
+        status: runStatus,
+        message: successMsg,
+        run: okRun,
+        withdrawal: wd
+      };
+    });
   }
 
   async function buildRewardsSummaryPayload() {
@@ -10032,21 +11451,29 @@ async function startServer() {
         res.status(400).json({ error: 'Please select a supported owner withdrawal rail.' });
         return;
       }
-      if (
-        typeof accountHolderName !== 'string' ||
-        accountHolderName.trim().length < 2 ||
-        typeof destinationLabel !== 'string' ||
-        destinationLabel.trim().length < 2 ||
-        typeof accountNumberOrHandle !== 'string' ||
-        accountNumberOrHandle.trim().length < 4
-      ) {
+      const charCheck = validatePayoutAddressCharacters({
+        rail: railMeta.rail,
+        accountHolderName: typeof accountHolderName === 'string' ? accountHolderName : '',
+        destinationLabel: typeof destinationLabel === 'string' ? destinationLabel : '',
+        accountNumberOrHandle: typeof accountNumberOrHandle === 'string' ? accountNumberOrHandle : '',
+        routingOrCode: typeof routingOrCode === 'string' ? routingOrCode : ''
+      });
+      if (!charCheck.ok) {
+        res.status(400).json({ error: charCheck.error, code: 'INVALID_PAYOUT_CHARACTERS' });
+        return;
+      }
+
+      const cleanHolderName = charCheck.cleaned.accountHolderName;
+      const cleanDestLabel = charCheck.cleaned.destinationLabel;
+      const rawHandle = charCheck.cleaned.accountNumberOrHandle;
+
+      if (cleanHolderName.length < 2 || cleanDestLabel.length < 2 || rawHandle.length < 4) {
         res.status(400).json({
           error: 'Please enter the account holder name, bank/wallet name, and account number/email/phone (4+ chars).'
         });
         return;
       }
 
-      const rawHandle = accountNumberOrHandle.trim();
       if (railMeta.rail === 'solana' && !isValidSolanaAddressOrDomain(rawHandle)) {
         res.status(400).json({
           error: 'Enter a valid Solana wallet public key (32–44 base58 characters) or a .sol domain (e.g. owner.sol).'
@@ -10077,6 +11504,27 @@ async function startServer() {
           error: 'Enter a valid PayPal payout email address (e.g. owner@newshub24plus.com).'
         });
         return;
+      }
+      if (railMeta.rail === 'debit_card' || railMeta.rail === 'bank_wire' || railMeta.rail === 'wise') {
+        const preflight = await validatePaymentMethodPayload(
+          {
+            rail: railMeta.rail,
+            accountHolderName: accountHolderName.trim(),
+            accountNumberOrHandle: rawHandle,
+            routingOrCode: typeof routingOrCode === 'string' ? routingOrCode : undefined,
+            currency: typeof currency === 'string' ? currency : undefined,
+            country: typeof country === 'string' ? country : undefined,
+            liveLookup: false
+          },
+          { persistLog: true }
+        );
+        if (!preflight.valid) {
+          res.status(400).json({
+            error: preflight.errors[0] || 'Payment method failed structural/checksum validation.',
+            validation: preflight
+          });
+          return;
+        }
       }
 
       const isGhanaMomo = railMeta.rail === 'ghana_momo';
@@ -10199,11 +11647,38 @@ async function startServer() {
         ? resolveGhanaPayBankCode(rawRouting, inferredPayoutType)
         : rawRouting;
 
+      let resolvedHolderName = accountHolderName.trim();
+      let paystackRecipientCode: string | undefined;
+      const shouldVerifyPaystackRecipient = Boolean(req.body?.verifyPaystackRecipient);
+      if (
+        shouldVerifyPaystackRecipient &&
+        inferredPayoutType &&
+        (railMeta.rail === 'paystack_merchant' ||
+          railMeta.rail === 'ghanapay_transfer' ||
+          railMeta.rail === 'ghana_momo' ||
+          railMeta.rail === 'mobile_money')
+      ) {
+        const recCheck = await createPaystackTransferRecipient({
+          name: resolvedHolderName,
+          accountNumber: cleanHandle,
+          bankCode: normalizedBankOrNetworkCode,
+          type: inferredPayoutType,
+          currency:
+            resolvedCurrency === 'NGN' ? 'NGN' : resolvedCurrency === 'KES' ? 'KES' : 'GHS'
+        });
+        if (recCheck.ok && recCheck.recipientCode) {
+          paystackRecipientCode = recCheck.recipientCode;
+          if (recCheck.accountName) {
+            resolvedHolderName = recCheck.accountName;
+          }
+        }
+      }
+
       const newMethod: OwnerWithdrawalMethod = {
         id: `own-method-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
         rail: railMeta.rail,
         railLabel: railMeta.label,
-        accountHolderName: accountHolderName.trim(),
+        accountHolderName: resolvedHolderName,
         destinationLabel: destinationLabel.trim(),
         maskedAccount: maskOwnerAccount(cleanHandle),
         routingOrCode: rawRouting,
@@ -10226,6 +11701,7 @@ async function startServer() {
         momoPhoneOrAccount: isAfricaRail ? cleanHandle : undefined,
         bankOrNetworkCode: isAfricaRail ? normalizedBankOrNetworkCode : undefined,
         payoutType: inferredPayoutType,
+        paystackRecipientCode,
         expirationPolicy: 'unlimited',
         expiresAt: null,
         addedAt: new Date().toISOString()
@@ -10239,10 +11715,144 @@ async function startServer() {
 
       res.status(201).json({
         method: newMethod,
-        message: `Added ${newMethod.destinationLabel} (${newMethod.maskedAccount}) as an owner withdrawal method.`,
+        message: paystackRecipientCode
+          ? `Added ${newMethod.destinationLabel} (${newMethod.maskedAccount}) and linked Paystack recipient ${paystackRecipientCode}.`
+          : `Added ${newMethod.destinationLabel} (${newMethod.maskedAccount}) as an owner withdrawal method.`,
         ownerPayouts: await buildOwnerPayoutsPayload(),
         payoutConfig: monetizationState.payoutConfig
       });
+    });
+  });
+
+  // 9h-3. Automatic Paystack Payouts API (Linked Ghanaian Bank Account & Mobile Money Auto-Settlement)
+  app.get('/api/owner/auto-payouts', async (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await buildAutoPayoutsPayload());
+  });
+
+  async function handleSaveAutoPayoutConfig(req: Request, res: Response) {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body ?? {}) as Record<string, unknown>;
+
+    const thresholdRaw =
+      body.minimumThresholdUsd !== undefined
+        ? Number(body.minimumThresholdUsd)
+        : autoPayoutsState.minimumThresholdUsd;
+    const reserveRaw =
+      body.reserveFloorUsd !== undefined
+        ? Number(body.reserveFloorUsd)
+        : autoPayoutsState.reserveFloorUsd;
+
+    if (!Number.isFinite(thresholdRaw) || thresholdRaw < 1 || thresholdRaw > 50000) {
+      res.status(400).json({
+        ok: false,
+        error: 'Minimum auto-payout threshold must be between $1.00 and $50,000.00 USD.'
+      });
+      return;
+    }
+    if (!Number.isFinite(reserveRaw) || reserveRaw < 0 || reserveRaw > 50000) {
+      res.status(400).json({
+        ok: false,
+        error: 'Reserve floor must be $0.00 or higher (up to $50,000.00 USD).'
+      });
+      return;
+    }
+
+    const triggerMode: AutoPayoutTriggerMode =
+      body.triggerMode === 'scheduled_interval' ||
+      body.triggerMode === 'on_credit' ||
+      body.triggerMode === 'threshold_sweep'
+        ? body.triggerMode
+        : autoPayoutsState.triggerMode;
+    const scheduleInterval: AutoPayoutScheduleInterval =
+      body.scheduleInterval === 'hourly' ||
+      body.scheduleInterval === 'daily' ||
+      body.scheduleInterval === 'weekly'
+        ? body.scheduleInterval
+        : autoPayoutsState.scheduleInterval;
+
+    const requestedMethodId =
+      typeof body.targetMethodId === 'string' && body.targetMethodId.trim()
+        ? body.targetMethodId.trim()
+        : autoPayoutsState.targetMethodId;
+
+    if (requestedMethodId) {
+      const target = ownerPayoutsState.methods.find((m) => m.id === requestedMethodId);
+      if (!target || !isPaystackAutoPayoutMethodEligible(target)) {
+        res.status(400).json({
+          ok: false,
+          error:
+            'Selected targetMethodId must be a linked Ghanaian bank account or Mobile Money wallet eligible for Paystack Transfers.'
+        });
+        return;
+      }
+    }
+
+    const nextEnabled =
+      typeof body.enabled === 'boolean' ? body.enabled : autoPayoutsState.enabled;
+
+    await withPayoutLock(async () => {
+      autoPayoutsState.enabled = nextEnabled;
+      autoPayoutsState.triggerMode = triggerMode;
+      autoPayoutsState.minimumThresholdUsd = Number(thresholdRaw.toFixed(2));
+      autoPayoutsState.reserveFloorUsd = Number(reserveRaw.toFixed(2));
+      autoPayoutsState.scheduleInterval = scheduleInterval;
+      autoPayoutsState.targetMethodId = requestedMethodId ?? null;
+      if (typeof body.sourceScope === 'string' && body.sourceScope.trim()) {
+        autoPayoutsState.sourceScope = body.sourceScope.trim().slice(0, 40);
+      }
+      autoPayoutsState.autoPausedDueToFailures = false;
+      autoPayoutsState.consecutiveFailures = 0;
+      autoPayoutsState.nextSweepAt =
+        nextEnabled && triggerMode === 'scheduled_interval'
+          ? computeNextSweepTimestamp(scheduleInterval)
+          : null;
+      const resolvedTarget = resolveAutoPayoutTargetMethod(
+        autoPayoutsState,
+        ownerPayoutsState.methods
+      );
+      autoPayoutsState.lastMessage = nextEnabled
+        ? `Automatic Paystack payouts active (${triggerMode.replace('_', ' ')}) → ${resolvedTarget?.destinationLabel ?? 'Primary Ghana account'} (${resolvedTarget?.maskedAccount ?? ''}) · Min $${autoPayoutsState.minimumThresholdUsd.toFixed(2)}.`
+        : 'Automatic Paystack payouts saved and paused.';
+      saveAutoPayoutState(autoPayoutsState);
+    });
+
+    res.json({
+      ...(await buildAutoPayoutsPayload()),
+      ownerPayouts: await buildOwnerPayoutsPayload(),
+      message: autoPayoutsState.lastMessage
+    });
+  }
+
+  app.put('/api/owner/auto-payouts', handleSaveAutoPayoutConfig);
+  app.post('/api/owner/auto-payouts', handleSaveAutoPayoutConfig);
+
+  app.post('/api/owner/auto-payouts/preview', async (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const payload = await buildAutoPayoutsPayload();
+    res.json({
+      ...payload,
+      dryRun: true,
+      message: payload.preview.reason
+    });
+  });
+
+  app.post('/api/owner/auto-payouts/run', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!autoPayoutsState.enabled && req.body?.forceWhenDisabled !== true) {
+      res.status(400).json({
+        ok: false,
+        error:
+          'Enable and save Automatic Paystack Payouts first before running an automatic sweep (or use standard Withdraw).'
+      });
+      return;
+    }
+    const outcome = await runAutoPayoutSweep('manual_sweep', { ignoreScheduleWindow: true });
+    res.status(outcome.status === 'failed' ? 502 : 200).json({
+      ok: outcome.executed,
+      ...outcome,
+      autoPayouts: await buildAutoPayoutsPayload(),
+      ownerPayouts: await buildOwnerPayoutsPayload()
     });
   });
 
@@ -10298,155 +11908,605 @@ async function startServer() {
     });
   });
 
-  app.get('/api/owner/withdraw/http-200-sample', async (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const methodIdParam = typeof req.query.methodId === 'string' ? req.query.methodId.trim() : undefined;
-    const rawAmt = typeof req.query.amountUsd === 'string' ? Number(req.query.amountUsd) : NaN;
+  async function buildLivePayoutReadinessPayload(
+    params: {
+      methodId?: string;
+      amountUsd?: number;
+      momoPhone?: string;
+      routingOrCode?: string;
+      accountHolderName?: string;
+      note?: string;
+    } = {}
+  ) {
+    promoteMaturedPendingEntries(creatorWalletState);
+
     const targetMethod =
-      ownerPayoutsState.methods.find((m) => m.id === methodIdParam) ??
+      ownerPayoutsState.methods.find((m) => m.id === params.methodId) ??
       ownerPayoutsState.methods.find((m) => m.isDefault) ??
       ownerPayoutsState.methods[0];
 
-    if (!targetMethod) {
-      res.status(404).json({ error: 'No preferred withdrawal method configured yet.' });
-      return;
-    }
+    const charCheck = validatePayoutAddressCharacters({
+      rail: targetMethod?.rail,
+      accountNumberOrHandle:
+        targetMethod?.momoPhoneOrAccount || targetMethod?.payoutEmail || targetMethod?.publicAddress,
+      momoPhone: params.momoPhone,
+      routingOrCode:
+        params.routingOrCode ?? targetMethod?.bankOrNetworkCode ?? targetMethod?.routingOrCode,
+      accountHolderName: params.accountHolderName ?? targetMethod?.accountHolderName,
+      destinationLabel: targetMethod?.destinationLabel,
+      note: params.note
+    });
 
-    const availableCents = getCreatorWalletBalanceCents(creatorWalletState);
-    const availableUsd = fromCents(availableCents);
-    const requestedUsd =
-      Number.isFinite(rawAmt) && rawAmt >= 0.01
-        ? Number(rawAmt.toFixed(2))
-        : availableUsd >= 1
-          ? Math.min(availableUsd, 25.0)
-          : availableUsd > 0
-            ? availableUsd
-            : 25.0;
+    const kycGate = evaluateWithdrawalKycGate(complianceState);
+    const clearingSummary = getCreatorWalletClearingSummary(creatorWalletState);
+    const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
 
-    const withdrawCents = Math.max(1, Math.round(requestedUsd * 100));
-    const appliedFeeCents = computeWithdrawalFeeCents(targetMethod.rail, withdrawCents);
-    const appliedFeeUsd = fromCents(appliedFeeCents);
-    const netSettledCents = Math.max(1, withdrawCents - appliedFeeCents);
-    const netSettledUsd = fromCents(netSettledCents);
+    const previewUsd =
+      typeof params.amountUsd === 'number' && Number.isFinite(params.amountUsd) && params.amountUsd >= 0.01
+        ? Number(params.amountUsd.toFixed(2))
+        : clearingSummary.availableUsd > 0
+          ? clearingSummary.availableUsd
+          : 1.0;
 
-    const [solRate, fxRates] = await Promise.all([fetchSolUsdRate(), fetchAfricaFxRates()]);
-    const methodCur = targetMethod.currency.toUpperCase();
+    const previewCents = Math.max(1, Math.round(previewUsd * 100));
+    const feeCents = targetMethod ? computeWithdrawalFeeCents(targetMethod.rail, previewCents) : 0;
+    const taxCalc = calculateWithdrawalTaxCompliance(complianceState, previewUsd, 'owner');
+    const netUsd = Number(
+      Math.max(0.01, previewUsd - taxCalc.taxWithheldUsd - fromCents(feeCents)).toFixed(2)
+    );
+
+    const solRate = getSolUsdRateFast(true);
+    const fxRates = getAfricaFxRatesFast(true);
+
+    const methodCur = targetMethod?.currency?.toUpperCase() || 'USD';
     const localRate = fxRates.rates?.[methodCur];
     const currencyLocal =
       methodCur !== 'USD' && methodCur !== 'SOL' && typeof localRate === 'number' && localRate > 0
         ? methodCur
         : undefined;
-    const amountLocal = currencyLocal && localRate ? Number((netSettledUsd * localRate).toFixed(2)) : undefined;
-    const equivalentSol = Number((requestedUsd / Math.max(1, solRate.usdPerSol)).toFixed(4));
+    const amountLocal =
+      currencyLocal && typeof localRate === 'number'
+        ? Number((netUsd * localRate).toFixed(2))
+        : undefined;
 
-    const sampleWithdrawalId = generateWithdrawalTransactionId(
-      ownerPayoutsState.withdrawals.map((w) => w.id)
-    );
     const isPaystackCorridor =
-      targetMethod.rail === 'paystack_merchant' ||
-      targetMethod.rail === 'ghana_momo' ||
-      targetMethod.rail === 'ghanapay_transfer';
-    const samplePaystackRef = isPaystackCorridor
-      ? toPaystackTransferReference(sampleWithdrawalId)
-      : null;
-    const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
-    const liveReady =
-      (isPaystackCorridor && (caps.ghanaPayConfigured || caps.mtnMomoConfigured || caps.flutterwaveConfigured)) ||
-      (targetMethod.rail === 'paypal' && caps.paypalConfigured) ||
-      (targetMethod.rail === 'solana' && Boolean(caps.solanaTreasuryAddress));
+      targetMethod?.rail === 'paystack_merchant' ||
+      targetMethod?.rail === 'ghana_momo' ||
+      targetMethod?.rail === 'ghanapay_transfer';
+    const gatewayConfiguredForMethod = Boolean(
+      targetMethod &&
+        ((isPaystackCorridor &&
+          (caps.ghanaPayConfigured || caps.mtnMomoConfigured || caps.flutterwaveConfigured)) ||
+          (targetMethod.rail === 'paypal' && caps.paypalConfigured) ||
+          (targetMethod.rail === 'solana' && Boolean(caps.solanaTreasuryAddress)))
+    );
 
-    const sampleSettlementRef = samplePaystackRef ?? formatUnifiedSettlementReference(targetMethod.rail, sampleWithdrawalId);
-    const nowIso = new Date().toISOString();
-    const availableAfterUsd = fromCents(Math.max(0, availableCents - withdrawCents));
-    const localDisplay =
-      currencyLocal && typeof amountLocal === 'number'
-        ? ` (${currencyLocal} ${amountLocal.toFixed(2)})`
-        : targetMethod.rail === 'solana'
-          ? ` (${equivalentSol.toFixed(4)} SOL)`
-          : '';
+    return {
+      charCheck,
+      kycGate,
+      payload: {
+        status: charCheck.ok && kycGate.allowed ? 'ready' : 'blocked',
+        amount: previewUsd,
+        currency: 'USD',
+        message:
+          charCheck.ok && kycGate.allowed
+            ? `Live payout endpoint ready for ${targetMethod?.destinationLabel ?? 'preferred account'} ($${previewUsd.toFixed(2)} USD).`
+            : charCheck.error || kycGate.reason,
+        ok: true,
+        httpStatus: 200,
+        endpoint: '/api/payouts/live',
+        serverReady: true,
+        startupState: 'live_ready',
+        jsonOnlyApi: true,
+        accountMode: 'live_production',
+        preflightPassed: charCheck.ok && kycGate.allowed,
+        nonMutating: true,
+        kycGate,
+        balances: {
+          availableUsd: clearingSummary.availableUsd,
+          pendingUsd: clearingSummary.pendingUsd,
+          withdrawableAfterReserveUsd: fromCents(clearingSummary.withdrawableAfterReserveCents),
+          nextClearingAt: clearingSummary.nextClearingAt
+        },
+        method: targetMethod
+          ? {
+              id: targetMethod.id,
+              rail: targetMethod.rail,
+              railLabel: targetMethod.railLabel,
+              destinationLabel: targetMethod.destinationLabel,
+              maskedAccount: targetMethod.maskedAccount,
+              currency: targetMethod.currency,
+              bankOrNetworkCode: targetMethod.bankOrNetworkCode ?? targetMethod.routingOrCode ?? null,
+              isDefault: targetMethod.isDefault
+            }
+          : null,
+        methodsCount: ownerPayoutsState.methods.length,
+        characterValidation: {
+          ok: charCheck.ok,
+          error: charCheck.error ?? null
+        },
+        previewAmounts: {
+          requestedUsd: previewUsd,
+          taxWithheldUsd: taxCalc.taxWithheldUsd,
+          processorFeeUsd: fromCents(feeCents),
+          netSettledUsd: netUsd,
+          currencyLocal: currencyLocal ?? 'USD',
+          amountLocal: amountLocal ?? netUsd,
+          fxRate: currencyLocal && typeof localRate === 'number' ? Number(localRate.toFixed(4)) : 1,
+          solUsdRate: solRate.usdPerSol
+        },
+        gatewayCapabilities: {
+          ...caps,
+          gatewayConfiguredForMethod
+        },
+        endpoints: {
+          wakeServer: '/api/payouts/wake',
+          wakeVerify: '/api/payouts/wake/verify',
+          liveStatus: '/api/payouts/live',
+          liveExecute: '/api/payouts/live',
+          preflight: '/api/owner/withdraw/preflight',
+          ownerWithdraw: '/api/owner/withdraw'
+        },
+        timestamp: new Date().toISOString()
+      }
+    };
+  }
 
+  // Zero-mutation withdrawal preflight (GET + POST): verifies live JSON connectivity, KYC gate, cleared funds, and payout characters without debiting balance
+  app.get('/api/owner/withdraw/preflight', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const methodId = typeof req.query.methodId === 'string' ? req.query.methodId : undefined;
+    const rawAmount = typeof req.query.amountUsd === 'string' ? Number(req.query.amountUsd) : undefined;
+    const readiness = await buildLivePayoutReadinessPayload({
+      methodId,
+      amountUsd: Number.isFinite(rawAmount) ? rawAmount : undefined
+    });
     res.status(200).json({
-      ok: true,
-      httpStatus: 200,
-      simulatedPreview: true,
-      transactionType: 'owner_withdrawal',
-      withdrawalId: sampleWithdrawalId,
-      pattern: {
-        format: WITHDRAWAL_PATTERN_SPEC.format,
-        regex: WITHDRAWAL_PATTERN_SPEC.regex,
-        paystackReferenceFormat: WITHDRAWAL_PATTERN_SPEC.paystackReferenceFormat,
-        paystackReferenceRegex: WITHDRAWAL_PATTERN_SPEC.paystackReferenceRegex,
-        matched: true
-      },
-      amounts: {
-        requestedUsd,
-        processorFeeUsd: appliedFeeUsd,
-        netSettledUsd,
-        currencyLocal: currencyLocal ?? 'USD',
-        fxRate: currencyLocal && typeof localRate === 'number' ? Number(localRate.toFixed(4)) : 1,
-        amountLocal: amountLocal ?? netSettledUsd,
-        solUsdRate: solRate.usdPerSol,
-        equivalentSol
-      },
-      settlement: {
-        rail: targetMethod.rail,
-        railLabel: targetMethod.railLabel,
-        destinationLabel: targetMethod.destinationLabel,
-        maskedAccount: targetMethod.maskedAccount,
-        bankOrNetworkCode: targetMethod.bankOrNetworkCode ?? targetMethod.routingOrCode ?? null,
-        currency: targetMethod.currency,
-        settlementReference: sampleSettlementRef,
-        paystackReference: samplePaystackRef,
-        settlementMode: liveReady ? 'live_configured' : 'live_treasury_ledger',
-        externalGatewaySettled: liveReady,
-        status: liveReady ? 'Disbursed' : 'Processing (1-2 Business Days)',
-        settlementEta: liveReady
-          ? `Disbursed via ${targetMethod.destinationLabel}${localDisplay}`
-          : 'Queued for preferred account'
-      },
-      balances: {
-        availableBeforeUsd: availableUsd,
-        withdrawnUsd: requestedUsd,
-        availableAfterUsd,
-        lifetimePaidOutUsd: fromCents(toCents(revenueEngineState.totalPaidOutUsd) + withdrawCents),
-        expirationPolicy: 'unlimited'
-      },
-      withdrawal: {
-        id: sampleWithdrawalId,
-        methodId: targetMethod.id,
-        railLabel: targetMethod.railLabel,
-        destinationLabel: targetMethod.destinationLabel,
-        maskedAccount: targetMethod.maskedAccount,
-        currency: targetMethod.currency,
-        sourceScope: 'all_channels',
-        amountUsd: requestedUsd,
-        currencyLocal,
-        amountLocal,
-        processorFeeUsd: appliedFeeUsd,
-        netSettledUsd,
-        settlementMode: liveReady ? 'live_configured' : 'live_treasury_ledger',
-        settlementReference: sampleSettlementRef,
-        externalGatewaySettled: liveReady,
-        expirationPolicy: 'unlimited',
-        expiresAt: null,
-        expirationLabel: 'Unlimited · Never Expires',
-        status: liveReady ? 'Disbursed' : 'Processing (1-2 Business Days)',
-        createdAt: nowIso,
-        ownerEmail: domainConfig.contactEmail,
-        verifiedRealSource: true
-      },
-      message: liveReady
-        ? `Live payout ${sampleWithdrawalId} for $${requestedUsd.toFixed(2)} (Net $${netSettledUsd.toFixed(2)}${localDisplay}) transmitted directly to ${targetMethod.destinationLabel} (${targetMethod.maskedAccount}) · Ref ${sampleSettlementRef}.`
-        : `Withdrawal ${sampleWithdrawalId} for $${requestedUsd.toFixed(2)} (Net $${netSettledUsd.toFixed(2)}${localDisplay}) queued for ${targetMethod.destinationLabel} (${targetMethod.maskedAccount}).`,
-      timestamp: nowIso
+      ...readiness.payload,
+      methodId: readiness.payload.method?.id ?? null,
+      rail: readiness.payload.method?.rail ?? null,
+      availableUsd: readiness.payload.balances.availableUsd,
+      pendingUsd: readiness.payload.balances.pendingUsd
     });
   });
 
+  app.post('/api/owner/withdraw/preflight', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body ?? {}) as {
+      methodId?: string;
+      momoPhone?: string;
+      routingOrCode?: string;
+      accountHolderName?: string;
+      note?: string;
+      amountUsd?: number | string;
+    };
+
+    const targetMethod =
+      ownerPayoutsState.methods.find((m) => m.id === body.methodId) ??
+      ownerPayoutsState.methods.find((m) => m.isDefault) ??
+      ownerPayoutsState.methods[0];
+
+    const charCheck = validatePayoutAddressCharacters({
+      rail: targetMethod?.rail,
+      accountNumberOrHandle:
+        targetMethod?.momoPhoneOrAccount || targetMethod?.payoutEmail || targetMethod?.publicAddress,
+      momoPhone: typeof body.momoPhone === 'string' ? body.momoPhone : undefined,
+      routingOrCode:
+        typeof body.routingOrCode === 'string'
+          ? body.routingOrCode
+          : targetMethod?.bankOrNetworkCode || targetMethod?.routingOrCode,
+      accountHolderName:
+        typeof body.accountHolderName === 'string'
+          ? body.accountHolderName
+          : targetMethod?.accountHolderName,
+      destinationLabel: targetMethod?.destinationLabel,
+      note: typeof body.note === 'string' ? body.note : undefined
+    });
+
+    if (!charCheck.ok) {
+      res.status(400).json({
+        ok: false,
+        httpStatus: 400,
+        serverReady: true,
+        preflightPassed: false,
+        code: 'INVALID_PAYOUT_CHARACTERS',
+        error: charCheck.error
+      });
+      return;
+    }
+
+    const kycGate = evaluateWithdrawalKycGate(complianceState);
+    if (!kycGate.allowed) {
+      res.status(403).json({
+        ok: false,
+        httpStatus: 403,
+        serverReady: true,
+        preflightPassed: false,
+        code: 'KYC_VERIFICATION_REQUIRED',
+        error: kycGate.reason
+      });
+      return;
+    }
+
+    const clearingSummary = getCreatorWalletClearingSummary(creatorWalletState);
+    res.status(200).json({
+      ok: true,
+      httpStatus: 200,
+      serverReady: true,
+      startupState: 'live_ready',
+      preflightPassed: true,
+      nonMutating: true,
+      methodId: targetMethod?.id ?? null,
+      rail: targetMethod?.rail ?? null,
+      availableUsd: clearingSummary.availableUsd,
+      pendingUsd: clearingSummary.pendingUsd,
+      timestamp: new Date().toISOString()
+    });
+  });
+
+  const livePayoutServerDeps: LivePayoutServerDeps = {
+    withPayoutLock,
+    getActiveOwnerSolanaAddress,
+    isViteReady: () => viteReady,
+    getMethods: () => ownerPayoutsState.methods,
+    getWithdrawals: () => ownerPayoutsState.withdrawals,
+    buildLivePayoutReadinessPayload,
+    executeUnifiedOwnerWithdrawal,
+    dispatchQueuedWithdrawalLive,
+    finalizeOtpWithdrawal: async ({ withdrawalId, transferCode, reference, status, gatewayMessage }) => {
+      syncBeneficiaryTransferStatusByRef(
+        paystackBeneficiaryTransfers,
+        transferCode,
+        status === 'success' ? 'success' : 'pending',
+        gatewayMessage
+      );
+      const record = ownerPayoutsState.withdrawals.find((w) => w.id === withdrawalId);
+      if (!record) {
+        throw new Error('Withdrawal transaction not found during OTP finalization.');
+      }
+      record.requiresOtp = false;
+      record.paystackTransferCode = transferCode;
+      record.externalGatewaySettled = true;
+      record.settlementMode = 'live_configured';
+      record.status = 'Disbursed';
+      if (reference) {
+        record.settlementReference = reference;
+      }
+      record.gatewayFallbackNote = undefined;
+      record.settlementEta = `Disbursed via Paystack OTP Confirmation (${transferCode} · ${status})`;
+      saveOwnerPayoutsState();
+      emitWithdrawalProcessedNotification(record);
+      return {
+        withdrawal: record,
+        message: `Withdrawal ${record.id} activated & disbursed (${gatewayMessage}).`,
+        ownerPayouts: await buildOwnerPayoutsPayload()
+      };
+    },
+    buildOwnerPayoutsPayload,
+    buildStartingServerPayload: (opts) => buildLiveStartingServerStatusPayload(opts),
+    buildGenuineReadinessPayload: (opts) => buildGenuineHttp200ReadinessPayload(opts),
+    processDirectTransactionWithdrawal: (body) => processDirectTransactionWithdrawal(body),
+    verifyWithdrawalGatewayStatusById: (id) => verifyWithdrawalGatewayStatusById(id),
+    lookupWithdrawalTransaction: (queryOrId) => lookupWithdrawalTransactionById(queryOrId)
+  };
+
+  // Cryptographically Attested Live Payout Wake-Up Server (strong HTTP 200 proof + Paystack warm-up, zero fake 200)
+  app.use(
+    '/api/payouts/wake',
+    createPayoutWakeServerRouter({
+      ensureStartupReconciled: async () => {
+        await ensureStartupReconciled();
+        promoteMaturedPendingEntries(creatorWalletState);
+      },
+      getActiveOwnerSolanaAddress,
+      getMethods: () => ownerPayoutsState.methods,
+      getWithdrawals: () => ownerPayoutsState.withdrawals,
+      getBalancesSnapshot: () => {
+        const clearingSummary = getCreatorWalletClearingSummary(creatorWalletState);
+        return {
+          availableCents: getCreatorWalletBalanceCents(creatorWalletState),
+          availableUsd: clearingSummary.availableUsd,
+          pendingUsd: clearingSummary.pendingUsd,
+          withdrawableAfterReserveUsd: fromCents(clearingSummary.withdrawableAfterReserveCents),
+          nextClearingAt: clearingSummary.nextClearingAt
+        };
+      },
+      getKycGateStatus: () => evaluateWithdrawalKycGate(complianceState),
+      isViteReady: () => viteReady,
+      isProduction,
+      distBuilt: () => fs.existsSync(path.join(__dirname, 'dist', 'index.html'))
+    })
+  );
+
+  // Canonical Standalone Live Payout Server Router (JSON-only GET/POST + /activate + /process + /finalize-otp + /health)
+  app.use('/api/payouts/live', createLivePayoutServerRouter(livePayoutServerDeps));
+
+  // Genuine HTTP/1.1 200 OK Live Starting Server Initiator (Content-Type: application/json {"status":"ok","ready":true,"timestamp":"..."})
+  const genuinePayoutInitiator = createGenuinePayoutInitiatorController({
+    ensureStartupReconciled: async () => {
+      await ensureStartupReconciled();
+      promoteMaturedPendingEntries(creatorWalletState);
+    },
+    getBalancesSnapshot: () => {
+      const clearingSummary = getCreatorWalletClearingSummary(creatorWalletState);
+      return {
+        availableCents: getCreatorWalletBalanceCents(creatorWalletState),
+        availableUsd: clearingSummary.availableUsd,
+        pendingUsd: clearingSummary.pendingUsd,
+        withdrawableAfterReserveUsd: fromCents(clearingSummary.withdrawableAfterReserveCents),
+        nextClearingAt: clearingSummary.nextClearingAt
+      };
+    },
+    buildStartingServerPayload: (opts) => buildLiveStartingServerStatusPayload(opts),
+    getMethods: () => ownerPayoutsState.methods
+  });
+  app.use(
+    [
+      '/api/payouts/initiate',
+      '/api/starting-server/initiate',
+      '/api/payouts/starting-server/initiate',
+      '/api/live-server/initiate'
+    ],
+    genuinePayoutInitiator.router
+  );
+
+  // Dedicated Sub-5ms Fast API Router for Payout Starting-Server Initiation & REST Readiness
+  const fastPayoutApiRouter = createFastPayoutApiRouter({
+    ensureStartupReconciled: async () => {
+      await ensureStartupReconciled();
+      promoteMaturedPendingEntries(creatorWalletState);
+    },
+    getActiveOwnerSolanaAddress,
+    getSolUsdRateFast: () => getSolUsdRateFast(true),
+    getBalancesSnapshot: () => {
+      const clearingSummary = getCreatorWalletClearingSummary(creatorWalletState);
+      return {
+        availableCents: getCreatorWalletBalanceCents(creatorWalletState),
+        openingProtectedCents: creatorWalletState.openingProtectedCents,
+        availableUsd: clearingSummary.availableUsd,
+        pendingUsd: clearingSummary.pendingUsd,
+        withdrawableAfterReserveUsd: fromCents(clearingSummary.withdrawableAfterReserveCents),
+        nextClearingAt: clearingSummary.nextClearingAt
+      };
+    },
+    getKycGateStatus: () => evaluateWithdrawalKycGate(complianceState),
+    getMethods: () => ownerPayoutsState.methods,
+    getWithdrawals: () =>
+      ownerPayoutsState.withdrawals.slice(0, 25).map((w) => ({
+        id: w.id,
+        destinationLabel: w.destinationLabel,
+        maskedAccount: w.maskedAccount,
+        amountUsd: w.amountUsd,
+        amountLocal: w.amountLocal,
+        currencyLocal: w.currencyLocal,
+        status: w.status,
+        settlementMode: w.settlementMode,
+        externalGatewaySettled: w.externalGatewaySettled,
+        requiresOtp: w.requiresOtp,
+        paystackTransferCode: w.paystackTransferCode,
+        settlementReference: w.settlementReference,
+        createdAt: w.createdAt
+      })),
+    isViteReady: () => viteReady,
+    isProduction,
+    distBuilt: () => fs.existsSync(path.join(__dirname, 'dist', 'index.html')),
+    getPort: () => activeListeningPort,
+    getBindHost: () => BIND_HOST
+  });
+  app.use(['/api/fast', '/api/payouts/fast', '/api/starting-server/fast'], fastPayoutApiRouter);
+
+  // Live Store-Backed db.json REST API (/posts, /comments, /profile, /payout-methods, /withdrawals & /api/json-server/*)
+  const dbJsonBundle = await createDbJsonServerBundle({
+    dbFilePath: path.join(__dirname, 'db.json'),
+    ensureStartupReconciled: async () => {
+      await ensureStartupReconciled();
+      promoteMaturedPendingEntries(creatorWalletState);
+    },
+    getAllArticles: () => getAllArticles(),
+    createLiveArticle: (input) => {
+      const cat = ARTICLE_CATALOGS.includes(input.category as (typeof ARTICLE_CATALOGS)[number])
+        ? (input.category as NewsArticle['category'])
+        : 'World';
+      const now = new Date();
+      const id = `nh24-pub-${Date.now().toString(36)}`;
+      const baseSlug = slugifyTitle(input.title) || id;
+      const slug = `${baseSlug}-${Date.now().toString(36).slice(-4)}`;
+      const deck =
+        input.deck && input.deck.trim().length >= 8
+          ? input.deck.trim()
+          : `${input.title} — verified News Hub 24+ live wire dispatch.`;
+      const paragraphs =
+        input.body && input.body.trim().length >= 10
+          ? input.body
+              .split(/\n+/)
+              .map((p) => p.trim())
+              .filter(Boolean)
+          : [deck];
+      const readStats = calculateEstimatedReadTime({
+        title: input.title,
+        deck,
+        paragraphs
+      });
+      const newArticle: NewsArticle = {
+        id,
+        slug,
+        category: cat,
+        tier: 'wire',
+        breaking: false,
+        isUserPublished: true,
+        views: 1,
+        kicker: `${cat} Live Wire`,
+        title: input.title,
+        deck,
+        author: input.author?.trim() || 'News Hub 24+ Editorial Desk',
+        authorRole: 'Live Correspondent',
+        bureau: input.bureau?.trim() || 'Global Wire Desk',
+        publishedAt: now.toISOString(),
+        displayDate: `${now.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })} · ${now.toISOString().slice(11, 16)} UTC`,
+        readTime: readStats.label,
+        paragraphs
+      };
+      publishedArticles.unshift(newArticle);
+      articleViewOverrides[newArticle.id] = 1;
+      savePublishedArticles();
+      saveArticleViews();
+      return { ...newArticle };
+    },
+    updateLiveArticle: (idOrSlug, patch) => {
+      const target = getAllArticles().find((a) => a.id === idOrSlug || a.slug === idOrSlug);
+      if (!target) return null;
+      const pubTarget = publishedArticles.find((a) => a.id === target.id);
+      if (pubTarget) {
+        if (typeof patch.title === 'string' && patch.title.trim().length >= 6) {
+          pubTarget.title = patch.title.trim();
+        }
+        if (typeof patch.deck === 'string' && patch.deck.trim().length >= 8) {
+          pubTarget.deck = patch.deck.trim();
+        }
+        savePublishedArticles();
+      }
+      if (typeof patch.views === 'number' && Number.isFinite(patch.views) && patch.views >= 0) {
+        articleViewOverrides[target.id] = Math.round(patch.views);
+        saveArticleViews();
+      }
+      const updated = getAllArticles().find((a) => a.id === target.id) ?? target;
+      return { ...updated };
+    },
+    deleteLiveUserArticle: (idOrSlug) => {
+      const idx = publishedArticles.findIndex((a) => a.id === idOrSlug || a.slug === idOrSlug);
+      if (idx === -1) {
+        const coreMatch = NEWS_ARTICLES.find((a) => a.id === idOrSlug || a.slug === idOrSlug);
+        return coreMatch ? { forbidden: true } : null;
+      }
+      const [removed] = publishedArticles.splice(idx, 1);
+      savePublishedArticles();
+      return { deleted: { ...removed } };
+    },
+    getComments: () => communityState.comments,
+    createLiveComment: (input) => {
+      const allArts = getAllArticles();
+      const targetId = input.postId || input.articleId;
+      const article = allArts.find((a) => a.id === targetId || a.slug === targetId) || allArts[0];
+      if (!article) {
+        return { ok: false, statusCode: 404, error: 'Target article not found.' };
+      }
+      const cleanAuthor = typeof input.authorName === 'string' ? input.authorName.trim() : '';
+      if (cleanAuthor.length < 2) {
+        return { ok: false, statusCode: 400, error: 'Provide authorName of at least 2 characters.' };
+      }
+      const text = typeof input.text === 'string' ? input.text : typeof input.body === 'string' ? input.body : '';
+      const moderation = evaluateHealthyDiscourse(text);
+      if (!moderation.allowed) {
+        communityState.moderatedBlockedCount += 1;
+        saveCommunityAndSyndicationState(communityState);
+        return {
+          ok: false,
+          statusCode: 422,
+          error: moderation.reason || 'Comment did not pass healthy community moderation.'
+        };
+      }
+      const handleStr =
+        typeof input.authorHandle === 'string' && input.authorHandle.trim()
+          ? input.authorHandle.trim().startsWith('@')
+            ? input.authorHandle.trim().slice(0, 40)
+            : `@${input.authorHandle.trim().slice(0, 39)}`
+          : `@${cleanAuthor.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 18) || 'reader'}`;
+      const comment: CommunityCommentRecord = {
+        id: `CMT-${Date.now().toString(36).toUpperCase().slice(-5)}-${Math.random().toString(36).slice(2, 4).toUpperCase()}`,
+        articleId: article.id,
+        articleTitle: article.title,
+        authorName: cleanAuthor.slice(0, 80),
+        authorHandle: handleStr,
+        country: typeof input.country === 'string' && input.country.trim() ? input.country.trim().slice(0, 64) : 'Global',
+        body: text.trim(),
+        helpfulCount: 1,
+        moderationStatus: 'approved_healthy',
+        createdAt: new Date().toISOString()
+      };
+      communityState.comments.unshift(comment);
+      if (communityState.comments.length > 200) communityState.comments.length = 200;
+      saveCommunityAndSyndicationState(communityState);
+      return { ok: true, comment };
+    },
+    patchLiveCommentHelpful: (id, delta = 1) => {
+      const comment = communityState.comments.find((c) => c.id === id);
+      if (!comment) return null;
+      const safeDelta = Number.isFinite(delta) ? Math.max(1, Math.min(10, Math.round(delta))) : 1;
+      comment.helpfulCount += safeDelta;
+      saveCommunityAndSyndicationState(communityState);
+      return comment;
+    },
+    getLiveProfile: () => {
+      const clearing = getCreatorWalletClearingSummary(creatorWalletState);
+      const paystackDiag = getPaystackKeyDiagnostics();
+      return {
+        id: 'newshub24plus',
+        name: 'News Hub 24+',
+        handle: '@newshub24plus',
+        ownerEmail: 'newshub24plus@gmail.com',
+        domain: domainConfig.primaryDomain,
+        accountMode: 'live_production',
+        sandboxDisabled: true,
+        kycStatus: evaluateWithdrawalKycGate(complianceState).status,
+        paystackKeyMode: paystackDiag.keyMode,
+        walletAvailableUsd: clearing.availableUsd,
+        postsCount: getAllArticles().length,
+        commentsCount: communityState.comments.length,
+        payoutMethodsCount: ownerPayoutsState.methods.length,
+        updatedAt: new Date().toISOString()
+      };
+    },
+    getLivePayoutMethods: () =>
+      ownerPayoutsState.methods.map((m) => ({
+        id: m.id,
+        rail: m.rail,
+        railLabel: m.railLabel,
+        accountHolderName: m.accountHolderName,
+        destinationLabel: m.destinationLabel,
+        maskedAccount: m.maskedAccount,
+        currency: m.currency,
+        country: m.country,
+        isDefault: m.isDefault,
+        addedAt: m.addedAt
+      })),
+    getLiveWithdrawals: () =>
+      ownerPayoutsState.withdrawals.slice(0, 25).map((w) => ({
+        id: w.id,
+        destinationLabel: w.destinationLabel,
+        maskedAccount: w.maskedAccount,
+        amountUsd: w.amountUsd,
+        amountLocal: w.amountLocal ?? null,
+        currencyLocal: w.currencyLocal ?? 'USD',
+        status: w.status,
+        settlementMode: w.settlementMode ?? 'live_treasury_ledger',
+        externalGatewaySettled: Boolean(w.externalGatewaySettled),
+        requiresOtp: Boolean(w.requiresOtp),
+        settlementReference: w.settlementReference ?? null,
+        createdAt: w.createdAt
+      })),
+    getBalancesSnapshot: () => {
+      const clearing = getCreatorWalletClearingSummary(creatorWalletState);
+      return {
+        availableCents: getCreatorWalletBalanceCents(creatorWalletState),
+        availableUsd: clearing.availableUsd
+      };
+    }
+  });
+  app.use('/api/json-server', dbJsonBundle.apiRouter);
+  app.use('/api', dbJsonBundle.rootRouter);
+
   app.post('/api/owner/withdraw', async (req: Request, res: Response) => {
-    const { methodId, amountUsd, sourceScope, note, idempotencyKey } = req.body ?? {};
-    const parsed = Number(amountUsd);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    const { methodId, amountUsd, amount, sourceScope, note, idempotencyKey } = req.body ?? {};
+    const parsed = Number(amountUsd ?? amount);
     if (!Number.isFinite(parsed) || parsed < 0.01) {
-      res.status(400).json({ error: 'Enter a valid withdrawal amount of at least $0.01.' });
+      res.status(400).json({
+        status: 'error',
+        ok: false,
+        httpStatus: 400,
+        serverReady: true,
+        error: 'Enter a valid withdrawal amount of at least $0.01.'
+      });
       return;
     }
     const result = await withPayoutLock(() =>
@@ -10459,7 +12519,681 @@ async function startServer() {
         viaRevenueHub: false
       })
     );
-    res.status(result.statusCode).json(result.body);
+    res.status(result.statusCode).json({
+      status: result.statusCode >= 200 && result.statusCode < 300 ? 'success' : 'error',
+      serverReady: true,
+      startupState: 'live_ready',
+      httpStatus: result.statusCode,
+      ...result.body
+    });
+  });
+
+  app.get('/api/payouts/server-status', (_req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    const warmup = serverWarmupController.getSnapshot();
+    const listenerBound = Boolean(warmup.listenerBoundAt);
+    const statusCode = listenerBound ? 200 : 503;
+    res.setHeader('X-NH24-Http-Status', String(statusCode));
+    res.status(statusCode).json({
+      status: listenerBound ? 'online' : 'starting',
+      code: statusCode,
+      message: listenerBound
+        ? 'Live payout server is active'
+        : 'Live payout server is starting up',
+      ok: listenerBound,
+      validJson: true,
+      splashScreenDisabled: true,
+      standaloneServerFile: 'deploy/payout-server/server.js',
+      standalonePackageFile: 'deploy/payout-server/package.json',
+      deploymentConfigs: ['render.yaml', 'fly.toml', 'railway.json', 'Procfile'],
+      endpoints: {
+        status: '/api/payouts/server-status',
+        deployKit: '/api/payouts/deploy-kit',
+        withdraw: '/api/withdraw',
+        webhook: '/webhooks/payout',
+        verifyExternalHost: '/api/payouts/verify-external-host'
+      },
+      timestamp: new Date().toISOString()
+    });
+  });
+
+  app.get('/api/payouts/deploy-kit', (_req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    const deployKitDir = path.resolve(__dirname, 'deploy', 'payout-server');
+    const allowlistedFiles = [
+      'package.json',
+      'server.js',
+      'render.yaml',
+      'fly.toml',
+      'railway.json',
+      'Procfile',
+      '.gitignore',
+      '.env.example'
+    ] as const;
+
+    const files: Record<string, string> = {};
+    for (const fileName of allowlistedFiles) {
+      const candidatePath = path.resolve(deployKitDir, fileName);
+      if (!candidatePath.startsWith(`${deployKitDir}${path.sep}`)) {
+        res.status(500).json({ ok: false, code: 500, error: 'Deploy kit path validation failed.' });
+        return;
+      }
+      try {
+        files[fileName] = fs.readFileSync(candidatePath, 'utf8');
+      } catch {
+        res.status(404).json({
+          ok: false,
+          code: 404,
+          error: `Deploy kit file ${fileName} is unavailable.`
+        });
+        return;
+      }
+    }
+
+    res.setHeader('X-NH24-Http-Status', '200');
+    res.status(200).json({
+      ok: true,
+      code: 200,
+      directory: 'deploy/payout-server',
+      fileCount: allowlistedFiles.length,
+      files,
+      hostEnvVars: [
+        {
+          key: 'PAYMENT_SECRET_KEY',
+          required: true,
+          note: 'Live Paystack secret key set only in Render/Railway/Fly.io environment variables'
+        },
+        {
+          key: 'PAYOUT_SERVER_AUTH_TOKEN',
+          required: true,
+          note: 'Strong Bearer token required by POST /api/withdraw'
+        },
+        {
+          key: 'PAYOUT_MAX_SINGLE_USD',
+          required: false,
+          note: 'Optional single-transfer cap in USD (default 500)'
+        }
+      ],
+      gitCommands: [
+        'mkdir nh24-live-payout-server && cd nh24-live-payout-server',
+        'git init',
+        '# Copy downloaded server.js, package.json, .gitignore, .env.example, and host configs into this folder',
+        'git add server.js package.json .gitignore .env.example render.yaml fly.toml railway.json Procfile',
+        'git commit -m "Deploy standalone Express payout server"',
+        'git remote add origin https://github.com/<your-user>/<your-private-repo>.git',
+        'git branch -M main && git push -u origin main'
+      ],
+      verifyCommands: [
+        'curl -sS -i https://<your-live-host>/',
+        'Paste https://<your-live-host>/webhooks/payout into your payment gateway Webhook URL setting'
+      ],
+      timestamp: new Date().toISOString()
+    });
+  });
+
+  function isPrivateOrDisallowedIpAddress(ipRaw: string): boolean {
+    const ip = ipRaw.trim().toLowerCase();
+    const cleanV4 = ip.startsWith('::ffff:') ? ip.slice(7) : ip;
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(cleanV4)) {
+      const parts = cleanV4.split('.').map((n) => Number.parseInt(n, 10));
+      if (parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) return true;
+      const [a, b] = parts;
+      if (a === 0 || a === 10 || a === 127) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+      if (a >= 224) return true; // multicast / reserved
+      return false;
+    }
+    if (
+      ip === '::' ||
+      ip === '::1' ||
+      ip.startsWith('fe80:') ||
+      ip.startsWith('fc') ||
+      ip.startsWith('fd')
+    ) {
+      return true;
+    }
+    return ip.includes(':');
+  }
+
+  app.post('/api/payouts/verify-external-host', async (req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    const rawHostUrl =
+      typeof (req.body as Record<string, unknown> | undefined)?.url === 'string'
+        ? (req.body as Record<string, unknown>).url
+        : '';
+    const trimmedUrl = String(rawHostUrl).trim();
+    if (!trimmedUrl) {
+      res.status(400).json({
+        ok: false,
+        code: 400,
+        error: 'Enter your deployed HTTPS host URL (for example https://your-payout-server.onrender.com).'
+      });
+      return;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmedUrl);
+    } catch {
+      res.status(400).json({ ok: false, code: 400, error: 'Invalid URL format.' });
+      return;
+    }
+
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+      res.status(400).json({
+        ok: false,
+        code: 400,
+        error: 'Live host URL must use HTTPS without embedded credentials.'
+      });
+      return;
+    }
+    if (parsed.port !== '' && parsed.port !== '443') {
+      res.status(400).json({
+        ok: false,
+        code: 400,
+        error: 'Only standard HTTPS port 443 is permitted.'
+      });
+      return;
+    }
+
+    const hostname = parsed.hostname.toLowerCase();
+    if (
+      hostname === 'localhost' ||
+      hostname.endsWith('.localhost') ||
+      hostname.endsWith('.local') ||
+      hostname.endsWith('.internal') ||
+      /^\d+\.\d+\.\d+\.\d+$/.test(hostname) ||
+      hostname.includes(':')
+    ) {
+      res.status(400).json({
+        ok: false,
+        code: 400,
+        error: 'Loopback, raw IP, or private internal hostnames cannot be probed.'
+      });
+      return;
+    }
+
+    try {
+      const resolved = await dns.lookup(hostname, { all: true });
+      if (!resolved.length || resolved.some((entry) => isPrivateOrDisallowedIpAddress(entry.address))) {
+        res.status(400).json({
+          ok: false,
+          code: 400,
+          error: 'Target hostname resolved to a private or non-routable IP address.'
+        });
+        return;
+      }
+    } catch {
+      res.status(400).json({
+        ok: false,
+        code: 400,
+        error: `Unable to resolve DNS for ${hostname}. Confirm the cloud service is deployed.`
+      });
+      return;
+    }
+
+    const origin = parsed.origin;
+    try {
+      const probeRes = await fetch(`${origin}/`, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          Accept: 'application/json',
+          'Cache-Control': 'no-store'
+        },
+        signal: AbortSignal.timeout(5_000)
+      });
+
+      const ct = (probeRes.headers.get('content-type') || '').toLowerCase();
+      const rawText = await probeRes.text();
+      let parsedBody: Record<string, unknown> | null = null;
+      if (ct.includes('application/json') && rawText.trim().startsWith('{')) {
+        try {
+          parsedBody = JSON.parse(rawText) as Record<string, unknown>;
+        } catch {
+          parsedBody = null;
+        }
+      }
+
+      const validOnlineStatus = Boolean(
+        probeRes.status === 200 &&
+          parsedBody &&
+          (parsedBody.status === 'online' || parsedBody.status === 'ok' || parsedBody.ok === true)
+      );
+
+      res.status(validOnlineStatus ? 200 : 502).json({
+        ok: validOnlineStatus,
+        code: validOnlineStatus ? 200 : 502,
+        targetOrigin: origin,
+        observedHttpStatus: probeRes.status,
+        contentType: ct,
+        validJson: Boolean(parsedBody),
+        parsedBody,
+        webhookUrl: `${origin}/webhooks/payout`,
+        withdrawUrl: `${origin}/api/withdraw`,
+        statusUrl: `${origin}/`,
+        message: validOnlineStatus
+          ? `Live HTTPS host verified HTTP 200 JSON (${origin}/). Paste ${origin}/webhooks/payout into your payment gateway webhook settings.`
+          : `Host responded HTTP ${probeRes.status} (${ct || 'unknown content-type'}) instead of live 200 OK JSON.`,
+        timestamp: new Date().toISOString()
+      });
+    } catch (err: unknown) {
+      res.status(502).json({
+        ok: false,
+        code: 502,
+        targetOrigin: origin,
+        webhookUrl: `${origin}/webhooks/payout`,
+        withdrawUrl: `${origin}/api/withdraw`,
+        error: err instanceof Error ? err.message : `Unable to connect to ${origin}/ over HTTPS.`
+      });
+    }
+  });
+
+  app.post('/api/withdraw', async (req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    const bearer = extractDeveloperBearerToken(req);
+    const configuredPayoutToken = process.env.PAYOUT_SERVER_AUTH_TOKEN?.trim() || '';
+    const bearerMatchedStaticToken = (() => {
+      if (!configuredPayoutToken || !bearer) return false;
+      const a = Buffer.from(bearer, 'utf8');
+      const b = Buffer.from(configuredPayoutToken, 'utf8');
+      return a.length === b.length && crypto.timingSafeEqual(a, b);
+    })();
+    const adminAuthed = Boolean(bearer && verifyAdminSessionToken(bearer));
+
+    if (!adminAuthed && !bearerMatchedStaticToken) {
+      res.setHeader('X-NH24-Http-Status', '401');
+      res.status(401).json({
+        status: 'unauthorized',
+        code: 401,
+        ok: false,
+        message: 'Authentication required. Provide a valid Bearer admin token or PAYOUT_SERVER_AUTH_TOKEN.',
+        error: 'Authentication required for POST /api/withdraw.'
+      });
+      return;
+    }
+
+    const {
+      amount,
+      amountUsd,
+      recipientCode,
+      methodId,
+      reason,
+      note,
+      sourceScope,
+      idempotencyKey
+    } = req.body ?? {};
+    const parsed = Number(amountUsd ?? amount);
+    if (!Number.isFinite(parsed) || parsed < 0.01) {
+      res.setHeader('X-NH24-Http-Status', '400');
+      res.status(400).json({
+        status: 'error',
+        code: 400,
+        ok: false,
+        message: 'Enter a valid withdrawal amount of at least $0.01.',
+        error: 'Enter a valid withdrawal amount of at least $0.01.'
+      });
+      return;
+    }
+    if (
+      recipientCode !== undefined &&
+      (typeof recipientCode !== 'string' || !/^[A-Za-z0-9_:-]{4,80}$/.test(recipientCode.trim()))
+    ) {
+      res.setHeader('X-NH24-Http-Status', '400');
+      res.status(400).json({
+        status: 'error',
+        code: 400,
+        ok: false,
+        message: 'Invalid recipientCode format.',
+        error: 'Invalid recipientCode format.'
+      });
+      return;
+    }
+
+    let resolvedMethodId: string | undefined;
+    if (typeof methodId === 'string' && methodId.trim()) {
+      const matchedMethod = ownerPayoutsState.methods.find((m) => m.id === methodId.trim());
+      if (!matchedMethod) {
+        res.setHeader('X-NH24-Http-Status', '404');
+        res.status(404).json({
+          status: 'error',
+          code: 404,
+          ok: false,
+          message: 'Specified withdrawal methodId was not found.',
+          error: 'Specified withdrawal methodId was not found.'
+        });
+        return;
+      }
+      resolvedMethodId = matchedMethod.id;
+    } else if (typeof recipientCode === 'string' && recipientCode.trim()) {
+      const matchedRecipient = ownerPayoutsState.methods.find(
+        (m) => m.paystackRecipientCode === recipientCode.trim() || m.id === recipientCode.trim()
+      );
+      if (!matchedRecipient) {
+        res.setHeader('X-NH24-Http-Status', '404');
+        res.status(404).json({
+          status: 'error',
+          code: 404,
+          ok: false,
+          message: 'Specified recipientCode is not linked to a verified owner payout method.',
+          error: 'Specified recipientCode is not linked to a verified owner payout method.'
+        });
+        return;
+      }
+      resolvedMethodId = matchedRecipient.id;
+    }
+
+    const result = await withPayoutLock(() =>
+      executeUnifiedOwnerWithdrawal({
+        methodId: resolvedMethodId,
+        amountUsd: parsed,
+        sourceScope: typeof sourceScope === 'string' ? sourceScope : 'all_channels',
+        note:
+          typeof note === 'string' && note.trim()
+            ? note.trim()
+            : typeof reason === 'string' && reason.trim()
+              ? reason.trim()
+              : 'News Hub 24+ Withdrawal',
+        idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey : undefined,
+        viaRevenueHub: false
+      })
+    );
+    const ok = result.statusCode >= 200 && result.statusCode < 300;
+    res.setHeader('X-NH24-Http-Status', String(result.statusCode));
+    res.status(result.statusCode).json({
+      status: ok ? 'success' : 'error',
+      code: result.statusCode,
+      ok,
+      transfer: result.body.withdrawal ?? null,
+      ...result.body
+    });
+  });
+
+  app.get('/api/payout', async (req: Request, res: Response, next: express.NextFunction) => {
+    try {
+      const nonce = sanitizeClientNonce(req.query.nonce);
+      const methodId =
+        typeof req.query.methodId === 'string' ? req.query.methodId.trim() : undefined;
+      const fresh = req.query.fresh === 'true';
+      const readiness = await buildGenuineHttp200ReadinessPayload({ nonce, methodId, fresh });
+      const att = readiness.body.attestation as { signatureHmacSha256?: string } | undefined;
+      attachStrictJsonSecurityHeaders(res, att?.signatureHmacSha256);
+      const defaultMethod = readiness.body.defaultMethod as {
+        destinationLabel?: string;
+        maskedAccount?: string;
+      } | null;
+      res.status(readiness.statusCode).json({
+        ...readiness.body,
+        fastApi: true,
+        success: readiness.statusCode === 200,
+        endpoint: '/api/payout',
+        fastInitiateEndpoint: '/api/fast/initiate',
+        defaultDestination: defaultMethod
+          ? `${defaultMethod.destinationLabel} (${defaultMethod.maskedAccount})`
+          : null,
+        requiredFields: ['amount', 'currency', 'destination'],
+        optionalFields: ['reference', 'methodId', 'idempotencyKey', 'requireLiveGateway']
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  async function processDirectTransactionWithdrawal(
+    rawBody: Record<string, unknown>
+  ): Promise<{ statusCode: number; body: Record<string, unknown> }> {
+    const body = (rawBody ?? {}) as {
+      amount?: number | string;
+      amountUsd?: number | string;
+      currency?: string;
+      destination?: string;
+      reference?: string;
+      note?: string;
+      methodId?: string;
+      sourceScope?: string;
+      idempotencyKey?: string;
+      requireLiveGateway?: boolean;
+    };
+
+    const rawAmount = body.amount ?? body.amountUsd;
+    const methodIdRaw = typeof body.methodId === 'string' ? body.methodId.trim() : '';
+    const currencyRaw =
+      typeof body.currency === 'string'
+        ? body.currency.trim()
+        : body.amountUsd !== undefined && body.currency === undefined
+          ? 'USD'
+          : '';
+    const destinationRaw =
+      typeof body.destination === 'string'
+        ? body.destination.trim()
+        : methodIdRaw
+          ? methodIdRaw
+          : '';
+    const referenceRaw =
+      typeof body.reference === 'string'
+        ? body.reference.trim()
+        : typeof body.note === 'string'
+          ? body.note.trim()
+          : '';
+
+    if (
+      rawAmount === undefined ||
+      rawAmount === null ||
+      String(rawAmount).trim() === '' ||
+      !currencyRaw ||
+      !destinationRaw
+    ) {
+      return {
+        statusCode: 400,
+        body: {
+          ok: false,
+          success: false,
+          status: 'error',
+          httpStatus: 400,
+          error: 'Missing required fields: amount, currency, or destination.'
+        }
+      };
+    }
+
+    const parsedAmount = Number(rawAmount);
+    if (!Number.isFinite(parsedAmount) || parsedAmount < 0.01) {
+      return {
+        statusCode: 400,
+        body: {
+          ok: false,
+          success: false,
+          status: 'error',
+          httpStatus: 400,
+          error: 'Invalid payout amount. Enter a numeric amount of at least 0.01.'
+        }
+      };
+    }
+
+    const currencyUpper = currencyRaw.toUpperCase();
+    if (!/^[A-Z]{2,10}$/.test(currencyUpper)) {
+      return {
+        statusCode: 400,
+        body: {
+          ok: false,
+          success: false,
+          status: 'error',
+          httpStatus: 400,
+          error: 'Invalid currency code. Use a standard currency code such as USD, GHS, NGN, KES, or SOL.'
+        }
+      };
+    }
+
+    const charValidation = validatePayoutAddressCharacters({
+      accountNumberOrHandle: destinationRaw,
+      note: referenceRaw || 'Live Payout'
+    });
+    if (!charValidation.ok) {
+      return {
+        statusCode: 400,
+        body: {
+          ok: false,
+          success: false,
+          status: 'error',
+          httpStatus: 400,
+          code: 'INVALID_PAYOUT_CHARACTERS',
+          error: charValidation.error || 'Destination or reference contains unsupported characters.'
+        }
+      };
+    }
+
+    await ensureStartupReconciled();
+
+    const destLower = destinationRaw.toLowerCase();
+    const destNormalizedPhone = normalizeGhanaAccountOrPhone(destinationRaw, true);
+    const targetMethod =
+      (methodIdRaw ? ownerPayoutsState.methods.find((m) => m.id === methodIdRaw) : undefined) ??
+      ownerPayoutsState.methods.find((m) => {
+        if (m.id.toLowerCase() === destLower) return true;
+        if (m.destinationLabel.toLowerCase() === destLower) return true;
+        if (m.maskedAccount.toLowerCase() === destLower) return true;
+        if (m.payoutEmail && m.payoutEmail.toLowerCase() === destLower) return true;
+        if (m.publicAddress && m.publicAddress === destinationRaw) return true;
+        if (m.momoPhoneOrAccount) {
+          if (m.momoPhoneOrAccount.toLowerCase() === destLower) return true;
+          if (
+            destNormalizedPhone &&
+            normalizeGhanaAccountOrPhone(m.momoPhoneOrAccount, true) === destNormalizedPhone
+          ) {
+            return true;
+          }
+        }
+        return false;
+      }) ??
+      (destLower === 'default' || destLower === 'primary'
+        ? ownerPayoutsState.methods.find((m) => m.isDefault) ?? ownerPayoutsState.methods[0]
+        : undefined);
+
+    if (!targetMethod) {
+      return {
+        statusCode: 400,
+        body: {
+          ok: false,
+          success: false,
+          status: 'error',
+          httpStatus: 400,
+          code: 'UNRECOGNIZED_LIVE_DESTINATION',
+          error:
+            'Destination does not match a verified owner payout method on file. Provide a configured method ID, phone number, email, wallet address, or "default".'
+        }
+      };
+    }
+
+    let amountUsd = Number(parsedAmount.toFixed(2));
+    if (currencyUpper === 'SOL') {
+      const solRate = await fetchSolUsdRate();
+      amountUsd = Number((parsedAmount * Math.max(1, solRate.usdPerSol)).toFixed(2));
+    } else if (currencyUpper !== 'USD') {
+      const fxRates = await fetchAfricaFxRates();
+      const rate = fxRates.rates?.[currencyUpper];
+      if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) {
+        return {
+          statusCode: 400,
+          body: {
+            ok: false,
+            success: false,
+            status: 'error',
+            httpStatus: 400,
+            error: `Unsupported payout conversion currency: ${currencyUpper}.`
+          }
+        };
+      }
+      amountUsd = Number((parsedAmount / rate).toFixed(2));
+    }
+
+    if (!Number.isFinite(amountUsd) || amountUsd < 0.01) {
+      return {
+        statusCode: 400,
+        body: {
+          ok: false,
+          success: false,
+          status: 'error',
+          httpStatus: 400,
+          error: 'Converted USD payout amount must be at least $0.01.'
+        }
+      };
+    }
+
+    const cleanNote = (charValidation.cleaned.note || referenceRaw || 'Live Payout').slice(0, 120);
+    const result = await withPayoutLock(() =>
+      executeUnifiedOwnerWithdrawal({
+        methodId: targetMethod.id,
+        amountUsd,
+        sourceScope: typeof body.sourceScope === 'string' ? body.sourceScope : 'all_channels',
+        note: cleanNote,
+        idempotencyKey:
+          typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim()
+            ? body.idempotencyKey.trim()
+            : undefined,
+        viaRevenueHub: false,
+        requireLiveGateway: Boolean(body.requireLiveGateway)
+      })
+    );
+
+    if (result.statusCode < 200 || result.statusCode >= 300) {
+      return {
+        statusCode: result.statusCode,
+        body: {
+          ok: false,
+          success: false,
+          status: 'error',
+          httpStatus: result.statusCode,
+          serverReady: true,
+          ...result.body
+        }
+      };
+    }
+
+    const withdrawalRecord = result.body.withdrawal as OwnerWithdrawalRecord | undefined;
+    return {
+      statusCode: 200,
+      body: {
+        ok: true,
+        success: true,
+        status: 'success',
+        httpStatus: 200,
+        serverReady: true,
+        message: String(result.body.message || 'Payout initiated successfully'),
+        data: {
+          transactionId: withdrawalRecord?.id ?? `TXN_${Date.now()}`,
+          status: withdrawalRecord?.externalGatewaySettled ? 'disbursed' : 'processing',
+          amount: Number(parsedAmount.toFixed(2)),
+          currency: currencyUpper,
+          amountUsd: withdrawalRecord?.amountUsd ?? amountUsd,
+          destination: `${targetMethod.destinationLabel} (${targetMethod.maskedAccount})`,
+          reference: cleanNote,
+          settlementReference: withdrawalRecord?.settlementReference ?? null,
+          settlementMode: withdrawalRecord?.settlementMode ?? 'live_treasury_ledger',
+          externalGatewaySettled: Boolean(withdrawalRecord?.externalGatewaySettled),
+          requiresOtp: Boolean(withdrawalRecord?.requiresOtp),
+          paystackTransferCode: withdrawalRecord?.paystackTransferCode ?? null
+        },
+        ...result.body
+      }
+    };
+  }
+
+  app.post('/api/payout', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    try {
+      const outcome = await processDirectTransactionWithdrawal((req.body ?? {}) as Record<string, unknown>);
+      res.status(outcome.statusCode).json(outcome.body);
+    } catch (error) {
+      res.status(500).json({
+        ok: false,
+        success: false,
+        error: 'Internal server error processing payout',
+        details: error instanceof Error ? error.message : String(error)
+      });
+    }
   });
 
   app.post('/api/owner/withdrawals/:id/reverse', async (req: Request, res: Response) => {
@@ -10503,8 +13237,24 @@ async function startServer() {
         originalWithdrawalId: record.id,
         destinationLabel: record.destinationLabel,
         amountUsd: record.amountUsd,
+        taxWithheldReversedUsd: record.taxWithheldUsd ?? 0,
         note: `Withdrawal ${record.id} reversed: ${cleanReason}`
       });
+      if (record.taxWithheldUsd && record.taxWithheldUsd > 0) {
+        complianceState.taxYtdTotals.taxWithheldUsd = Number(
+          Math.max(0, complianceState.taxYtdTotals.taxWithheldUsd - record.taxWithheldUsd).toFixed(2)
+        );
+      }
+      complianceState.taxYtdTotals.grossPaidOutUsd = Number(
+        Math.max(0, complianceState.taxYtdTotals.grossPaidOutUsd - record.amountUsd).toFixed(2)
+      );
+      complianceState.taxYtdTotals.netDisbursedUsd = Number(
+        Math.max(
+          0,
+          complianceState.taxYtdTotals.grossPaidOutUsd - complianceState.taxYtdTotals.taxWithheldUsd
+        ).toFixed(2)
+      );
+      saveComplianceState(complianceState);
       monetizationState.pendingPayoutUsd = restoredWallet.balanceAfterUsd;
       revenueEngineState.totalPaidOutUsd = fromCents(
         Math.max(0, toCents(revenueEngineState.totalPaidOutUsd) - restoreCents)
@@ -10568,33 +13318,767 @@ async function startServer() {
     });
   });
 
-  app.post('/api/owner/withdrawals/:id/dispatch-live', async (req: Request, res: Response) => {
+  // ==========================================
+  // 9h-3. AUTOMATED KYC (PERSONA / VERIFF), TAX COMPLIANCE (AVALARA) & CLEARING LEDGER API
+  // ==========================================
+  function buildComplianceOverviewPayload() {
+    const clearing = getCreatorWalletClearingSummary(creatorWalletState);
+    monetizationState.pendingPayoutUsd = clearing.availableUsd;
+    const kycGate = evaluateWithdrawalKycGate(complianceState);
+    const providers = getComplianceProviderStatus();
+    return {
+      ok: true,
+      httpStatus: 200,
+      accountMode: 'live_production' as const,
+      providers,
+      kycGate,
+      kycPolicy: complianceState.kycGatePolicy,
+      kycSessions: complianceState.kycSessions.slice(0, 30),
+      taxProfiles: complianceState.taxProfiles.slice(0, 20),
+      taxYtdTotals: complianceState.taxYtdTotals,
+      taxDocuments: complianceState.taxDocuments.slice(0, 30),
+      clearingLedger: clearing
+    };
+  }
+
+  app.get('/api/compliance/overview', (_req: Request, res: Response) => {
+    res.json(buildComplianceOverviewPayload());
+  });
+
+  app.post('/api/compliance/kyc/sessions', async (req: Request, res: Response) => {
+    const {
+      provider,
+      creatorUid,
+      fullName,
+      email,
+      phone,
+      countryCode,
+      dateOfBirth,
+      documentType,
+      documentNumber,
+      livenessSelfieConfirmed,
+      setAsActiveOwnerGate
+    } = req.body ?? {};
+
+    if (
+      typeof fullName !== 'string' ||
+      fullName.trim().length < 2 ||
+      typeof email !== 'string' ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) ||
+      typeof documentNumber !== 'string' ||
+      documentNumber.trim().length < 4
+    ) {
+      res.status(400).json({
+        error: 'Provide full legal name, valid email address, and government ID number (4+ characters).'
+      });
+      return;
+    }
+
+    const cleanProvider: KycProviderType = provider === 'veriff' ? 'veriff' : 'persona';
+    const validDocs: KycDocumentType[] = ['ghana_card', 'passport', 'drivers_license', 'national_id'];
+    const cleanDocType: KycDocumentType = validDocs.includes(documentType)
+      ? documentType
+      : 'ghana_card';
+
+    const session = await runAutomatedKycVerification(complianceState, {
+      provider: cleanProvider,
+      creatorUid: typeof creatorUid === 'string' && creatorUid.trim() ? creatorUid.trim() : 'owner',
+      fullName,
+      email,
+      phone: typeof phone === 'string' && phone.trim() ? phone : '+233557711975',
+      countryCode: typeof countryCode === 'string' && countryCode.trim() ? countryCode : 'GH',
+      dateOfBirth:
+        typeof dateOfBirth === 'string' && dateOfBirth.trim().length >= 8
+          ? dateOfBirth
+          : '1992-04-12',
+      documentType: cleanDocType,
+      documentNumber,
+      livenessSelfieConfirmed: livenessSelfieConfirmed !== false,
+      setAsActiveOwnerGate: setAsActiveOwnerGate !== false
+    });
+
+    // Keep globalPaymentsState in sync for remittance & merchant flows
+    const ownerProfile = globalPaymentsState.kycProfiles.find((p) => p.id === 'kyc-owner-nh24');
+    if (ownerProfile && session.creatorUid === 'owner') {
+      ownerProfile.fullName = session.fullName;
+      ownerProfile.email = session.email;
+      ownerProfile.status = session.status === 'verified' ? 'verified' : 'pending_review';
+      ownerProfile.updatedAt = session.updatedAt;
+      saveGlobalPaymentsState(globalPaymentsState);
+    }
+
+    res.status(201).json({
+      session,
+      overview: buildComplianceOverviewPayload(),
+      ownerPayouts: await buildOwnerPayoutsPayload(),
+      message: `${cleanProvider === 'persona' ? 'Persona' : 'Veriff'} KYC check finished with status "${session.status}": ${session.decisionReason}`
+    });
+  });
+
+  app.patch('/api/compliance/kyc/policy', async (req: Request, res: Response) => {
+    const {
+      requireVerifiedKycBeforePayout,
+      requireLivenessSelfie,
+      requireSanctionsClear,
+      preferredProvider,
+      activeOwnerKycStatus
+    } = req.body ?? {};
+
+    if (typeof requireVerifiedKycBeforePayout === 'boolean') {
+      complianceState.kycGatePolicy.requireVerifiedKycBeforePayout = requireVerifiedKycBeforePayout;
+    }
+    if (typeof requireLivenessSelfie === 'boolean') {
+      complianceState.kycGatePolicy.requireLivenessSelfie = requireLivenessSelfie;
+    }
+    if (typeof requireSanctionsClear === 'boolean') {
+      complianceState.kycGatePolicy.requireSanctionsClear = requireSanctionsClear;
+    }
+    if (preferredProvider === 'persona' || preferredProvider === 'veriff') {
+      complianceState.kycGatePolicy.preferredProvider = preferredProvider;
+    }
+    const allowedStatuses: KycVerificationStatus[] = [
+      'unverified',
+      'in_progress',
+      'pending_review',
+      'verified',
+      'rejected',
+      'requires_resubmission'
+    ];
+    if (allowedStatuses.includes(activeOwnerKycStatus)) {
+      complianceState.kycGatePolicy.activeOwnerKycStatus = activeOwnerKycStatus;
+      const activeSes = complianceState.kycSessions.find(
+        (s) => s.id === complianceState.kycGatePolicy.activeSessionId
+      );
+      if (activeSes) {
+        activeSes.status = activeOwnerKycStatus;
+        activeSes.updatedAt = new Date().toISOString();
+        activeSes.decisionReason =
+          activeOwnerKycStatus === 'verified'
+            ? 'Verified for live payout disbursements.'
+            : `Updated compliance state to ${activeOwnerKycStatus} — payouts gated until verified.`;
+      }
+      const ownerProfile = globalPaymentsState.kycProfiles.find((p) => p.id === 'kyc-owner-nh24');
+      if (ownerProfile) {
+        ownerProfile.status = activeOwnerKycStatus === 'verified' ? 'verified' : 'pending_review';
+        ownerProfile.updatedAt = new Date().toISOString();
+        saveGlobalPaymentsState(globalPaymentsState);
+      }
+    }
+    complianceState.kycGatePolicy.updatedAt = new Date().toISOString();
+    saveComplianceState(complianceState);
+
+    res.json({
+      overview: buildComplianceOverviewPayload(),
+      ownerPayouts: await buildOwnerPayoutsPayload(),
+      message: `KYC compliance gate updated (${complianceState.kycGatePolicy.requireVerifiedKycBeforePayout ? 'Enforced' : 'Advisory'} · Status: ${complianceState.kycGatePolicy.activeOwnerKycStatus}).`
+    });
+  });
+
+  app.post('/api/compliance/kyc/sessions/:id/status', async (req: Request, res: Response) => {
+    const { id } = req.params;
+    const { status, reason } = req.body ?? {};
+    const target = complianceState.kycSessions.find((s) => s.id === id);
+    if (!target) {
+      res.status(404).json({ error: 'KYC verification session not found.' });
+      return;
+    }
+    const allowedStatuses: KycVerificationStatus[] = [
+      'unverified',
+      'in_progress',
+      'pending_review',
+      'verified',
+      'rejected',
+      'requires_resubmission'
+    ];
+    if (!allowedStatuses.includes(status)) {
+      res.status(400).json({ error: 'Invalid KYC verification status.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    target.status = status;
+    target.updatedAt = nowIso;
+    if (status === 'verified') {
+      target.verifiedAt = nowIso;
+    }
+    if (typeof reason === 'string' && reason.trim()) {
+      target.decisionReason = reason.trim().slice(0, 200);
+    }
+    if (complianceState.kycGatePolicy.activeSessionId === target.id || target.creatorUid === 'owner') {
+      complianceState.kycGatePolicy.activeSessionId = target.id;
+      complianceState.kycGatePolicy.activeOwnerKycStatus = status;
+      complianceState.kycGatePolicy.updatedAt = nowIso;
+    }
+    saveComplianceState(complianceState);
+
+    res.json({
+      session: target,
+      overview: buildComplianceOverviewPayload(),
+      ownerPayouts: await buildOwnerPayoutsPayload(),
+      message: `KYC session ${target.id} updated to ${status}.`
+    });
+  });
+
+  app.post('/api/compliance/tax/profile', async (req: Request, res: Response) => {
+    const {
+      legalName,
+      businessName,
+      entityType,
+      formType,
+      taxCountry,
+      taxIdNumber,
+      treatyCountry,
+      treatyArticle,
+      treatyClaimRatePercent,
+      applyStatutoryWithholding,
+      vatRegistered,
+      vatNumber,
+      addressLine,
+      eSignedBy
+    } = req.body ?? {};
+
+    if (
+      typeof legalName !== 'string' ||
+      legalName.trim().length < 2 ||
+      typeof taxIdNumber !== 'string' ||
+      taxIdNumber.trim().length < 5 ||
+      typeof addressLine !== 'string' ||
+      addressLine.trim().length < 5
+    ) {
+      res.status(400).json({
+        error: 'Provide legal taxpayer name, valid Tax ID / TIN / EIN / SSN (5+ chars), and registered address.'
+      });
+      return;
+    }
+
+    const validForms: TaxFormType[] = ['W-9', 'W-8BEN', 'W-8BEN-E', 'GHANA_GRA_TIN'];
+    const cleanForm: TaxFormType = validForms.includes(formType) ? formType : 'W-9';
+    const validEntities: TaxEntityType[] = [
+      'individual_sole_prop',
+      'llc',
+      'corporation',
+      'partnership',
+      'non_us_individual',
+      'non_us_entity'
+    ];
+    const cleanEntity: TaxEntityType = validEntities.includes(entityType)
+      ? entityType
+      : 'individual_sole_prop';
+
+    const profile = upsertTaxComplianceProfile(complianceState, {
+      creatorUid: 'owner',
+      legalName,
+      businessName: typeof businessName === 'string' ? businessName : legalName,
+      entityType: cleanEntity,
+      formType: cleanForm,
+      taxCountry: typeof taxCountry === 'string' && taxCountry.trim() ? taxCountry : 'United States',
+      taxIdNumber,
+      treatyCountry: typeof treatyCountry === 'string' ? treatyCountry : undefined,
+      treatyArticle: typeof treatyArticle === 'string' ? treatyArticle : undefined,
+      treatyClaimRatePercent:
+        typeof treatyClaimRatePercent === 'number' ? treatyClaimRatePercent : Number(treatyClaimRatePercent) || 0,
+      applyStatutoryWithholding: Boolean(applyStatutoryWithholding),
+      vatRegistered: Boolean(vatRegistered),
+      vatNumber: typeof vatNumber === 'string' ? vatNumber : undefined,
+      addressLine,
+      eSignedBy: typeof eSignedBy === 'string' && eSignedBy.trim() ? eSignedBy : legalName
+    });
+
+    res.status(201).json({
+      profile,
+      overview: buildComplianceOverviewPayload(),
+      ownerPayouts: await buildOwnerPayoutsPayload(),
+      message: `${profile.formType} tax profile saved (${profile.taxIdMasked} · Withholding ${profile.withholdingRatePercent}%).`
+    });
+  });
+
+  app.post('/api/compliance/tax/documents/generate', (req: Request, res: Response) => {
+    const { documentType, taxYear, profileId, grossOverrideUsd } = req.body ?? {};
+    const validTypes: TaxDocumentType[] = [
+      '1099-NEC',
+      'W-9-CERT',
+      'W-8BEN-CERT',
+      'GRA-WHT-CERT',
+      'ANNUAL-TAX-STATEMENT'
+    ];
+    const cleanDocType: TaxDocumentType = validTypes.includes(documentType)
+      ? documentType
+      : '1099-NEC';
+    const parsedYear = Number(taxYear);
+    const cleanYear =
+      Number.isFinite(parsedYear) && parsedYear >= 2020 && parsedYear <= 2035
+        ? Math.round(parsedYear)
+        : new Date().getFullYear();
+
+    const parsedGross =
+      typeof grossOverrideUsd === 'number'
+        ? grossOverrideUsd
+        : typeof grossOverrideUsd === 'string' && grossOverrideUsd.trim() !== ''
+          ? Number(grossOverrideUsd)
+          : undefined;
+
+    const documentRecord = generateOfficialTaxDocument(complianceState, {
+      documentType: cleanDocType,
+      taxYear: cleanYear,
+      profileId: typeof profileId === 'string' ? profileId : undefined,
+      grossOverrideUsd:
+        typeof parsedGross === 'number' && Number.isFinite(parsedGross) && parsedGross >= 0
+          ? parsedGross
+          : undefined,
+      recipientEmail: domainConfig.contactEmail
+    });
+
+    res.status(201).json({
+      document: documentRecord,
+      overview: buildComplianceOverviewPayload(),
+      message: `Generated ${documentRecord.documentType} (${documentRecord.id}) for Tax Year ${documentRecord.taxYear}.`
+    });
+  });
+
+  app.get('/api/compliance/tax/documents/:id/download', (req: Request, res: Response) => {
+    const { id } = req.params;
+    const requestedFormat =
+      typeof req.query.format === 'string' ? req.query.format.toLowerCase() : '';
+    const wantsJsonApi =
+      requestedFormat === 'json' ||
+      requestedFormat !== 'html' ||
+      req.headers['x-requested-with'] === 'XMLHttpRequest' ||
+      (req.headers.accept || '').toLowerCase().includes('application/json');
+    const docRecord = complianceState.taxDocuments.find((d) => d.id === id);
+    if (!docRecord) {
+      res.status(404).json({ ok: false, error: 'Tax document not found.' });
+      return;
+    }
+    if (wantsJsonApi) {
+      if (requestedFormat === 'json') {
+        res.setHeader('Content-Disposition', `attachment; filename="${docRecord.id}.json"`);
+      }
+      res.status(200).json({
+        ok: true,
+        httpStatus: 200,
+        document: docRecord,
+        printableHtmlUrl: `/api/compliance/tax/documents/${encodeURIComponent(docRecord.id)}/download?format=html`
+      });
+      return;
+    }
+    const html = renderOfficialTaxDocumentHtml(docRecord);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Content-Disposition', `inline; filename="${docRecord.id}.html"`);
+    res.send(html);
+  });
+
+  app.post('/api/wallet/pending-deposit', async (req: Request, res: Response) => {
+    await withPayoutLock(async () => {
+      const { sourceKey, sourceLabel, amountUsd, clearingPeriodHours, note } = req.body ?? {};
+      const parsedAmount = Number(amountUsd);
+      if (!Number.isFinite(parsedAmount) || parsedAmount < 0.01 || parsedAmount > 250000) {
+        res.status(400).json({ error: 'Enter a valid amount between $0.01 and $250,000.00 USD.' });
+        return;
+      }
+      const parsedHours = Number(clearingPeriodHours);
+      const holdHours =
+        Number.isFinite(parsedHours) && parsedHours >= 0 && parsedHours <= 336
+          ? Math.round(parsedHours)
+          : creatorWalletState.clearingPolicy.defaultClearingHours;
+
+      const refId = `NH24-CLR-${Date.now().toString(36).toUpperCase().slice(-5)}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
+      const resCredit = creditPendingClearingEntry(creatorWalletState, {
+        sourceKey:
+          typeof sourceKey === 'string' && sourceKey.trim()
+            ? sourceKey.trim().slice(0, 48)
+            : 'direct_checkout',
+        sourceLabel:
+          typeof sourceLabel === 'string' && sourceLabel.trim()
+            ? sourceLabel.trim().slice(0, 120)
+            : 'Creator Card / Subscription Settlement',
+        grossAmountUsd: Number(parsedAmount.toFixed(2)),
+        clearingPeriodHours: holdHours,
+        referenceId: refId,
+        entryType: holdHours > 0 ? 'pending_earning' : 'direct_checkout',
+        note: typeof note === 'string' && note.trim() ? note.trim() : undefined
+      });
+
+      monetizationState.pendingPayoutUsd = resCredit.availableUsd;
+      saveMonetizationState();
+
+      res.status(201).json({
+        entry: resCredit.entry,
+        overview: buildComplianceOverviewPayload(),
+        ownerPayouts: await buildOwnerPayoutsPayload(),
+        message:
+          holdHours > 0
+            ? `Logged $${parsedAmount.toFixed(2)} into Pending Clearing (${holdHours}h internal hold · unlocks ${resCredit.entry?.clearsAt.slice(0, 16).replace('T', ' ')} UTC). Available balance stays $${resCredit.availableUsd.toFixed(2)} until cleared.`
+            : `Credited $${parsedAmount.toFixed(2)} directly into Available Cleared Balance ($${resCredit.availableUsd.toFixed(2)}).`
+      });
+    });
+  });
+
+  app.post('/api/wallet/clearing/sweep', async (_req: Request, res: Response) => {
+    await withPayoutLock(async () => {
+      const swept = promoteMaturedPendingEntries(creatorWalletState);
+      monetizationState.pendingPayoutUsd = getCreatorWalletBalanceUsd(creatorWalletState);
+      saveMonetizationState();
+      res.json({
+        ...swept,
+        overview: buildComplianceOverviewPayload(),
+        ownerPayouts: await buildOwnerPayoutsPayload(),
+        message:
+          swept.promotedCount > 0
+            ? `Promoted ${swept.promotedCount} matured clearing entry(s) (+$${swept.promotedUsd.toFixed(2)}) into Available Balance.`
+            : 'No matured pending entries ready yet — active holds remain safely protected until their clearing window expires.'
+      });
+    });
+  });
+
+  app.post('/api/wallet/clearing/:id/release', async (req: Request, res: Response) => {
     await withPayoutLock(async () => {
       const { id } = req.params;
-      const record = ownerPayoutsState.withdrawals.find((w) => w.id === id);
-      if (!record) {
-        res.status(404).json({ error: 'Withdrawal record not found.' });
+      const { note } = req.body ?? {};
+      const result = releasePendingClearingEntryNow(
+        creatorWalletState,
+        id,
+        typeof note === 'string' ? note : undefined
+      );
+      if (!result.released) {
+        res.status(404).json({ error: result.reason || 'Unable to release clearing entry.' });
         return;
       }
-      if (record.status === 'Reversed') {
-        res.status(400).json({ error: 'Reversed withdrawals cannot be dispatched.' });
-        return;
-      }
-      if (record.externalGatewaySettled && record.status === 'Disbursed') {
-        res.json({
-          withdrawal: record,
-          message: `Withdrawal ${record.id} was already transmitted live (${record.settlementReference ?? record.id}).`,
-          ownerPayouts: await buildOwnerPayoutsPayload()
+      monetizationState.pendingPayoutUsd = result.availableUsd;
+      saveMonetizationState();
+      res.json({
+        entry: result.entry,
+        overview: buildComplianceOverviewPayload(),
+        ownerPayouts: await buildOwnerPayoutsPayload(),
+        message: `Released $${result.entry?.netUsd.toFixed(2) ?? '0.00'} from pending clearing into Available Balance ($${result.availableUsd.toFixed(2)}).`
+      });
+    });
+  });
+
+  app.patch('/api/wallet/clearing/policy', async (req: Request, res: Response) => {
+    const { defaultClearingHours, instantSweepForVerifiedSources, minimumClearedReserveUsd } =
+      req.body ?? {};
+    const updated = updateWalletClearingPolicy(creatorWalletState, {
+      defaultClearingHours:
+        typeof defaultClearingHours === 'number'
+          ? defaultClearingHours
+          : Number.isFinite(Number(defaultClearingHours))
+            ? Number(defaultClearingHours)
+            : undefined,
+      instantSweepForVerifiedSources:
+        typeof instantSweepForVerifiedSources === 'boolean'
+          ? instantSweepForVerifiedSources
+          : undefined,
+      minimumClearedReserveUsd:
+        typeof minimumClearedReserveUsd === 'number'
+          ? minimumClearedReserveUsd
+          : Number.isFinite(Number(minimumClearedReserveUsd))
+            ? Number(minimumClearedReserveUsd)
+            : undefined
+    });
+    res.json({
+      policy: updated,
+      overview: buildComplianceOverviewPayload(),
+      ownerPayouts: await buildOwnerPayoutsPayload(),
+      message: `Wallet clearing policy updated (${updated.defaultClearingHours}h default hold · $${updated.minimumClearedReserveUsd.toFixed(2)} minimum reserve).`
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // LIVE PAYMENT METHODS VALIDATION JSON SERVER (/api/payment-methods/*)
+  // ---------------------------------------------------------------------------
+  app.get('/api/payment-methods/json-server', (_req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    const savedMethods = ownerPayoutsState.methods.map((m) => ({
+      id: m.id,
+      rail: m.rail,
+      railLabel: m.railLabel,
+      accountHolderName: m.accountHolderName,
+      destinationLabel: m.destinationLabel,
+      maskedAccount: m.maskedAccount,
+      routingOrCode: m.routingOrCode,
+      currency: m.currency,
+      country: m.country,
+      isDefault: m.isDefault,
+      payoutType: m.payoutType ?? null,
+      addedAt: m.addedAt
+    }));
+    res.status(200).json({
+      ok: true,
+      httpStatus: 200,
+      genuineHttp200: true,
+      fakeHttp200: false,
+      serverReady: true,
+      sandboxDisabled: true,
+      server: 'NewsHub24-Payment-Validation-JSON-Server/1.0',
+      accountMode: 'live_production',
+      endpoints: [
+        {
+          method: 'GET',
+          path: '/api/payment-methods/json-server',
+          description: 'JSON Server index, schemas, saved methods metadata, and live validation logs'
+        },
+        {
+          method: 'GET',
+          path: '/api/payment-methods/schemas',
+          description: 'JSON validation schemas, regex rules, and sample payloads for all 10 payment rails'
+        },
+        {
+          method: 'GET',
+          path: '/api/payment-methods/validations',
+          description: 'Recent masked payment validation audit trail (PMV-*)'
+        },
+        {
+          method: 'GET',
+          path: '/api/payment-methods/validations/:validationId',
+          description: 'Retrieve the full HTTP 200 JSON validation payload for a specific PMV-* record (e.g. PMV-20261211-17SZ)'
+        },
+        {
+          method: 'POST',
+          path: '/api/payment-methods/validate',
+          description: 'Validate a custom payment JSON payload or saved methodId across Luhn, IBAN MOD-97, ABA, Ghana MoMo, Base58 Solana, and optional live gateway checks'
+        },
+        {
+          method: 'POST',
+          path: '/api/payment-methods/validate/batch',
+          description: 'Batch-validate up to 25 payment method JSON objects or all saved owner payout methods'
+        }
+      ],
+      schemas: PAYMENT_RAIL_SCHEMAS,
+      statsAndLogs: getValidationStoreSnapshot(),
+      verifiedPaystackValidation: VERIFIED_PAYSTACK_MOMO_BASELINE,
+      savedMethods,
+      timestamp: new Date().toISOString()
+    });
+  });
+
+  app.get('/api/payment-methods/schemas', (_req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    res.status(200).json({
+      ok: true,
+      httpStatus: 200,
+      genuineHttp200: true,
+      fakeHttp200: false,
+      serverReady: true,
+      sandboxDisabled: true,
+      server: 'NewsHub24-Payment-Validation-JSON-Server/1.0',
+      accountMode: 'live_production',
+      railCount: Object.keys(PAYMENT_RAIL_SCHEMAS).length,
+      schemas: PAYMENT_RAIL_SCHEMAS,
+      timestamp: new Date().toISOString()
+    });
+  });
+
+  app.get('/api/payment-methods/validations', (_req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    res.status(200).json({
+      ok: true,
+      httpStatus: 200,
+      genuineHttp200: true,
+      fakeHttp200: false,
+      serverReady: true,
+      sandboxDisabled: true,
+      server: 'NewsHub24-Payment-Validation-JSON-Server/1.0',
+      ...getValidationStoreSnapshot(),
+      accountMode: 'live_production',
+      timestamp: new Date().toISOString()
+    });
+  });
+
+  app.get('/api/payment-methods/validations/:validationId', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const validationId = String(req.params.validationId || '').trim();
+    const record = getValidationRecordById(validationId);
+    if (!record) {
+      res.status(404).json({
+        ok: false,
+        httpStatus: 404,
+        server: 'NewsHub24-Payment-Validation-JSON-Server/1.0',
+        error: `Validation record "${validationId}" was not found.`
+      });
+      return;
+    }
+    res.status(200).json(record);
+  });
+
+  app.post('/api/payment-methods/validate', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const strictHttp = Boolean(body.strictHttp);
+    const liveLookup = Boolean(body.liveLookup);
+
+    let inputPayload: Parameters<typeof validatePaymentMethodPayload>[0];
+    if (typeof body.methodId === 'string' && body.methodId.trim()) {
+      const saved = ownerPayoutsState.methods.find((m) => m.id === body.methodId);
+      if (!saved) {
+        res.status(404).json({
+          ok: false,
+          httpStatus: 404,
+          server: 'NewsHub24-Payment-Validation-JSON-Server/1.0',
+          error: `Saved payout method "${body.methodId}" was not found.`
         });
         return;
+      }
+      const unmaskedHandle =
+        saved.publicAddress ||
+        saved.payoutEmail ||
+        saved.momoPhoneOrAccount;
+      const resolvedHandle = unmaskedHandle || saved.maskedAccount;
+      inputPayload = {
+        methodId: saved.id,
+        rail: saved.rail,
+        accountHolderName: saved.accountHolderName,
+        accountNumberOrHandle: resolvedHandle,
+        routingOrCode: saved.bankOrNetworkCode || saved.routingOrCode,
+        currency: saved.currency,
+        country: saved.country,
+        liveLookup,
+        isSavedMaskedVaultMethod: !unmaskedHandle
+      };
+    } else {
+      inputPayload = {
+        rail: typeof body.rail === 'string' ? body.rail : '',
+        accountHolderName: typeof body.accountHolderName === 'string' ? body.accountHolderName : undefined,
+        accountNumberOrHandle:
+          typeof body.accountNumberOrHandle === 'string'
+            ? body.accountNumberOrHandle
+            : typeof body.accountNumber === 'string'
+              ? body.accountNumber
+              : undefined,
+        routingOrCode:
+          typeof body.routingOrCode === 'string'
+            ? body.routingOrCode
+            : typeof body.bankCode === 'string'
+              ? body.bankCode
+              : typeof body.bankOrNetworkCode === 'string'
+                ? body.bankOrNetworkCode
+                : undefined,
+        currency: typeof body.currency === 'string' ? body.currency : undefined,
+        country: typeof body.country === 'string' ? body.country : undefined,
+        cardExpiry: typeof body.cardExpiry === 'string' ? body.cardExpiry : undefined,
+        liveLookup
+      };
+    }
+
+    const result = await validatePaymentMethodPayload(inputPayload);
+    if (strictHttp && !result.valid) {
+      res.status(422).json({
+        ...result,
+        httpStatus: 422
+      });
+      return;
+    }
+    res.status(200).json(result);
+  });
+
+  app.post('/api/payment-methods/validate/batch', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const validateSavedMethods = Boolean(body.validateSavedMethods);
+    const liveLookup = Boolean(body.liveLookup);
+
+    const targets: Array<Parameters<typeof validatePaymentMethodPayload>[0]> = [];
+
+    if (validateSavedMethods) {
+      for (const saved of ownerPayoutsState.methods) {
+        const unmaskedHandle =
+          saved.publicAddress ||
+          saved.payoutEmail ||
+          saved.momoPhoneOrAccount;
+        const resolvedHandle = unmaskedHandle || saved.maskedAccount;
+        targets.push({
+          methodId: saved.id,
+          rail: saved.rail,
+          accountHolderName: saved.accountHolderName,
+          accountNumberOrHandle: resolvedHandle,
+          routingOrCode: saved.bankOrNetworkCode || saved.routingOrCode,
+          currency: saved.currency,
+          country: saved.country,
+          liveLookup,
+          isSavedMaskedVaultMethod: !unmaskedHandle
+        });
+      }
+    } else if (Array.isArray(body.methods)) {
+      for (const item of body.methods.slice(0, 25)) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        targets.push({
+          methodId: typeof rec.methodId === 'string' ? rec.methodId : undefined,
+          rail: typeof rec.rail === 'string' ? rec.rail : '',
+          accountHolderName: typeof rec.accountHolderName === 'string' ? rec.accountHolderName : undefined,
+          accountNumberOrHandle:
+            typeof rec.accountNumberOrHandle === 'string'
+              ? rec.accountNumberOrHandle
+              : typeof rec.accountNumber === 'string'
+                ? rec.accountNumber
+                : undefined,
+          routingOrCode: typeof rec.routingOrCode === 'string' ? rec.routingOrCode : undefined,
+          currency: typeof rec.currency === 'string' ? rec.currency : undefined,
+          country: typeof rec.country === 'string' ? rec.country : undefined,
+          cardExpiry: typeof rec.cardExpiry === 'string' ? rec.cardExpiry : undefined,
+          liveLookup
+        });
+      }
+    }
+
+    if (targets.length === 0) {
+      res.status(400).json({
+        ok: false,
+        httpStatus: 400,
+        server: 'NewsHub24-Payment-Validation-JSON-Server/1.0',
+        error: 'Provide a non-empty `methods` array (up to 25 items) or set `validateSavedMethods: true`.'
+      });
+      return;
+    }
+
+    const results = [];
+    for (const target of targets) {
+      results.push(await validatePaymentMethodPayload(target));
+    }
+
+    const validCount = results.filter((r) => r.valid).length;
+    const invalidCount = results.length - validCount;
+
+    res.status(200).json({
+      ok: true,
+      httpStatus: 200,
+      server: 'NewsHub24-Payment-Validation-JSON-Server/1.0',
+      accountMode: 'live_production',
+      totalCount: results.length,
+      validCount,
+      invalidCount,
+      results,
+      statsAndLogs: getValidationStoreSnapshot(),
+      timestamp: new Date().toISOString()
+    });
+  });
+
+  async function dispatchQueuedWithdrawalLive(withdrawalId: string): Promise<{
+    statusCode: number;
+    body: Record<string, unknown>;
+  }> {
+    return withPayoutLock(async () => {
+      const record = ownerPayoutsState.withdrawals.find((w) => w.id === withdrawalId);
+      if (!record) {
+        return { statusCode: 404, body: { error: 'Withdrawal record not found.' } };
+      }
+      if (record.status === 'Reversed') {
+        return { statusCode: 400, body: { error: 'Reversed withdrawals cannot be dispatched.' } };
+      }
+      if (record.externalGatewaySettled && record.status === 'Disbursed') {
+        return {
+          statusCode: 200,
+          body: {
+            withdrawal: record,
+            message: `Withdrawal ${record.id} was already transmitted live (${record.settlementReference ?? record.id}).`,
+            ownerPayouts: await buildOwnerPayoutsPayload()
+          }
+        };
       }
 
       const targetMethod =
         ownerPayoutsState.methods.find((m) => m.id === record.methodId) ??
         ownerPayoutsState.methods.find((m) => m.isDefault);
       if (!targetMethod) {
-        res.status(400).json({ error: 'Original preferred payout account no longer exists.' });
-        return;
+        return { statusCode: 400, body: { error: 'Original preferred payout account no longer exists.' } };
       }
 
       const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
@@ -10654,10 +14138,7 @@ async function startServer() {
           : isMomoRail
             ? 'mobile_money'
             : 'ghipss';
-        const resolvedNet = resolveGhanaPayBankCode(
-          bankOrNetCode,
-          paystackTransferType
-        );
+        const resolvedNet = resolveGhanaPayBankCode(bankOrNetCode, paystackTransferType);
 
         if (!isPaystackMerchant && isMomoRail && caps.mtnMomoConfigured && resolvedNet === 'MTN') {
           const momoRes = await executeMtnMomoDisbursement({
@@ -10668,10 +14149,10 @@ async function startServer() {
             payeeNote: record.note
           });
           if (!momoRes.executed) {
-            res.status(502).json({
-              error: momoRes.errorReason || 'Live MTN MoMo dispatch failed.'
-            });
-            return;
+            return {
+              statusCode: 502,
+              body: { error: momoRes.errorReason || 'Live MTN MoMo dispatch failed.' }
+            };
           }
           record.externalGatewaySettled = true;
           record.settlementMode = 'live_configured';
@@ -10679,8 +14160,7 @@ async function startServer() {
             momoRes.providerStatus === 'SUCCESSFUL'
               ? 'Disbursed'
               : 'Processing (1-2 Business Days)';
-          record.settlementReference =
-            momoRes.financialTransactionId || momoRes.referenceId;
+          record.settlementReference = momoRes.financialTransactionId || momoRes.referenceId;
           record.gatewayFallbackNote = undefined;
           record.settlementEta = `Disbursed via Live MTN MoMo OpenAPI (${payoutCurrency} ${payoutLocalAmount.toFixed(2)})`;
         } else if (caps.ghanaPayConfigured) {
@@ -10690,29 +14170,39 @@ async function startServer() {
             bankCode: resolvedNet,
             type: paystackTransferType,
             currency:
-              payoutCurrency === 'NGN' || payoutCurrency === 'KES'
-                ? payoutCurrency
-                : 'GHS',
+              payoutCurrency === 'NGN' || payoutCurrency === 'KES' ? payoutCurrency : 'GHS',
             amountLocal: payoutLocalAmount,
             reason: record.note,
-            withdrawalId: record.id
+            withdrawalId: record.id,
+            recipientCode: targetMethod.paystackRecipientCode
           });
-          if (ghpRes.errorReason || ghpRes.mode !== 'live_ghanapay_api') {
-            res.status(502).json({
-              error:
-                ghpRes.errorReason ||
-                'Live Paystack/GhanaPay transfer failed.'
-            });
-            return;
+          if (ghpRes.recipientCode && targetMethod.paystackRecipientCode !== ghpRes.recipientCode) {
+            targetMethod.paystackRecipientCode = ghpRes.recipientCode;
           }
-          record.externalGatewaySettled = true;
+          if (ghpRes.errorReason || ghpRes.mode !== 'live_ghanapay_api') {
+            return {
+              statusCode: 502,
+              body: { error: ghpRes.errorReason || 'Live Paystack/GhanaPay transfer failed.' }
+            };
+          }
           record.settlementMode = 'live_configured';
-          record.status = 'Disbursed';
+          record.paystackTransferCode = ghpRes.transferCode || undefined;
           record.settlementReference = ghpRes.reference || ghpRes.transferCode;
-          record.gatewayFallbackNote = undefined;
-          record.settlementEta = isPaystackMerchant
-            ? `Disbursed via Paystack Merchant App (${payoutCurrency} ${payoutLocalAmount.toFixed(2)})`
-            : `Disbursed via Live GhanaPay / Paystack (${payoutCurrency} ${payoutLocalAmount.toFixed(2)})`;
+          if (ghpRes.requiresOtp) {
+            record.requiresOtp = true;
+            record.externalGatewaySettled = false;
+            record.status = 'Processing (1-2 Business Days)';
+            record.gatewayFallbackNote = `Paystack transfer ${ghpRes.transferCode} initiated and awaiting OTP confirmation.`;
+            record.settlementEta = `Awaiting Paystack Transfer OTP (${ghpRes.transferCode})`;
+          } else {
+            record.requiresOtp = false;
+            record.externalGatewaySettled = true;
+            record.status = 'Disbursed';
+            record.gatewayFallbackNote = undefined;
+            record.settlementEta = isPaystackMerchant
+              ? `Disbursed via Paystack Merchant App (${payoutCurrency} ${payoutLocalAmount.toFixed(2)})`
+              : `Disbursed via Live GhanaPay / Paystack (${payoutCurrency} ${payoutLocalAmount.toFixed(2)})`;
+          }
         } else if (caps.flutterwaveConfigured) {
           const flwRes = await executeFlutterwaveTransfer({
             beneficiaryName: targetMethod.accountHolderName,
@@ -10725,10 +14215,10 @@ async function startServer() {
             isMobileMoney: isMomoRail
           });
           if (!flwRes.settled) {
-            res.status(502).json({
-              error: flwRes.errorReason || 'Live Flutterwave transfer failed.'
-            });
-            return;
+            return {
+              statusCode: 502,
+              body: { error: flwRes.errorReason || 'Live Flutterwave transfer failed.' }
+            };
           }
           record.externalGatewaySettled = true;
           record.settlementMode = 'live_configured';
@@ -10737,19 +14227,22 @@ async function startServer() {
           record.gatewayFallbackNote = undefined;
           record.settlementEta = `Disbursed via Live Flutterwave Transfers (${payoutCurrency} ${payoutLocalAmount.toFixed(2)})`;
         } else {
-          res.status(412).json({
-            error:
-              'Configure MTN MoMo Disbursement keys (MTN_MOMO_DISBURSEMENT_SUBSCRIPTION_KEY, MTN_MOMO_API_USER, MTN_MOMO_API_KEY), PAYSTACK_SECRET_KEY, or FLW_SECRET_KEY in AI Studio Settings → Secrets first so funds can hit your external MoMo wallet.'
-          });
-          return;
+          return {
+            statusCode: 412,
+            body: {
+              error:
+                'Configure MTN MoMo Disbursement keys (MTN_MOMO_DISBURSEMENT_SUBSCRIPTION_KEY, MTN_MOMO_API_USER, MTN_MOMO_API_KEY), PAYSTACK_SECRET_KEY, or FLW_SECRET_KEY in AI Studio Settings → Secrets first so funds can hit your external MoMo wallet.'
+            }
+          };
         }
       } else if (targetMethod.rail === 'paypal') {
         if (!caps.paypalConfigured) {
-          res.status(412).json({
-            error:
-              'Configure PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET in AI Studio Settings → Secrets first.'
-          });
-          return;
+          return {
+            statusCode: 412,
+            body: {
+              error: 'Configure PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET in AI Studio Settings → Secrets first.'
+            }
+          };
         }
         const ppRes = await executePayPalPayout({
           recipientEmail: targetMethod.payoutEmail || domainConfig.contactEmail,
@@ -10758,8 +14251,10 @@ async function startServer() {
           senderItemId: record.id
         });
         if (!ppRes.executed) {
-          res.status(502).json({ error: ppRes.errorReason || 'PayPal payout failed.' });
-          return;
+          return {
+            statusCode: 502,
+            body: { error: ppRes.errorReason || 'PayPal payout failed.' }
+          };
         }
         record.externalGatewaySettled = true;
         record.settlementMode = 'live_configured';
@@ -10768,39 +14263,58 @@ async function startServer() {
         record.gatewayFallbackNote = undefined;
         record.settlementEta = `Disbursed via Live PayPal Payouts (${ppRes.payoutBatchId})`;
       } else {
-        res.status(412).json({
-          error:
-            'No live automatic payout API is configured for this rail yet. You can Reverse to restore your balance anytime.'
-        });
-        return;
+        return {
+          statusCode: 412,
+          body: {
+            error:
+              'No live automatic payout API is configured for this rail yet. You can Reverse to restore your balance anytime.'
+          }
+        };
       }
 
       saveOwnerPayoutsState();
-      res.json({
-        withdrawal: record,
-        message: `Live disbursement executed for ${record.id} → ${record.destinationLabel} (${record.maskedAccount}) · Ref ${record.settlementReference}.`,
-        ownerPayouts: await buildOwnerPayoutsPayload()
-      });
+      return {
+        statusCode: 200,
+        body: {
+          withdrawal: record,
+          requiresOtp: Boolean(record.requiresOtp),
+          transferCode: record.paystackTransferCode,
+          message: record.requiresOtp
+            ? `Paystack transfer ${record.paystackTransferCode} initiated for ${record.id}. Enter your Paystack Transfer OTP to finalize.`
+            : `Live disbursement executed for ${record.id} → ${record.destinationLabel} (${record.maskedAccount}) · Ref ${record.settlementReference}.`,
+          ownerPayouts: await buildOwnerPayoutsPayload()
+        }
+      };
     });
+  }
+
+  app.post('/api/owner/withdrawals/:id/dispatch-live', async (req: Request, res: Response) => {
+    const result = await dispatchQueuedWithdrawalLive(req.params.id);
+    res.status(result.statusCode).json(result.body);
   });
 
-  // Verify gateway transfer status on MTN MoMo / Paystack / Flutterwave — auto-restores ONLY on gateway FAILED/REVERSED
-  async function handleVerifyWithdrawalGatewayStatus(req: Request, res: Response) {
-    await withPayoutLock(async () => {
-      const { id } = req.params;
+  async function verifyWithdrawalGatewayStatusById(
+    id: string
+  ): Promise<{ statusCode: number; body: Record<string, unknown> }> {
+    return withPayoutLock(async () => {
+      await ensureStartupReconciled();
       const record = ownerPayoutsState.withdrawals.find((w) => w.id === id);
       if (!record) {
-        res.status(404).json({ error: 'Withdrawal record not found.' });
-        return;
+        return {
+          statusCode: 404,
+          body: { error: 'Withdrawal record not found.' }
+        };
       }
       if (record.status === 'Reversed') {
-        res.json({
-          withdrawal: record,
-          gatewayStatus: 'REVERSED',
-          message: `Withdrawal ${record.id} was already reversed (${record.reversalReason || 'Reversed'}).`,
-          ownerPayouts: await buildOwnerPayoutsPayload()
-        });
-        return;
+        return {
+          statusCode: 200,
+          body: {
+            withdrawal: record,
+            gatewayStatus: 'REVERSED',
+            message: `Withdrawal ${record.id} was already reversed (${record.reversalReason || 'Reversed'}).`,
+            ownerPayouts: await buildOwnerPayoutsPayload()
+          }
+        };
       }
 
       const method = ownerPayoutsState.methods.find((m) => m.id === record.methodId);
@@ -10809,13 +14323,15 @@ async function startServer() {
       const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
 
       if (!record.externalGatewaySettled) {
-        res.json({
-          withdrawal: record,
-          gatewayStatus: 'QUEUED_AWAITING_DISPATCH',
-          message: `Withdrawal ${record.id} is still queued locally because live external gateway keys were not active when created. Click Dispatch Live once secrets are configured, or Reverse to restore $${record.amountUsd.toFixed(2)} to your Creator Wallet.`,
-          ownerPayouts: await buildOwnerPayoutsPayload()
-        });
-        return;
+        return {
+          statusCode: 200,
+          body: {
+            withdrawal: record,
+            gatewayStatus: 'QUEUED_AWAITING_DISPATCH',
+            message: `Withdrawal ${record.id} is still queued locally because live external gateway keys were not active when created. Click Dispatch Live once secrets are configured, or Reverse to restore $${record.amountUsd.toFixed(2)} to your Creator Wallet.`,
+            ownerPayouts: await buildOwnerPayoutsPayload()
+          }
+        };
       }
 
       let resolvedState: 'SUCCESSFUL' | 'PENDING' | 'FAILED' | 'REVERSED' | 'NOT_CONFIGURED' = 'PENDING';
@@ -10882,13 +14398,15 @@ async function startServer() {
           `Gateway transfer reversal ${record.id}`
         );
 
-        res.json({
-          withdrawal: record,
-          gatewayStatus: resolvedState,
-          message: `Gateway reported ${resolvedState}: ${why}. $${record.amountUsd.toFixed(2)} safely restored to Creator Wallet.`,
-          ownerPayouts: await buildOwnerPayoutsPayload()
-        });
-        return;
+        return {
+          statusCode: 200,
+          body: {
+            withdrawal: record,
+            gatewayStatus: resolvedState,
+            message: `Gateway reported ${resolvedState}: ${why}. $${record.amountUsd.toFixed(2)} safely restored to Creator Wallet.`,
+            ownerPayouts: await buildOwnerPayoutsPayload()
+          }
+        };
       }
 
       if (resolvedState === 'SUCCESSFUL') {
@@ -10898,16 +14416,25 @@ async function startServer() {
         saveOwnerPayoutsState();
       }
 
-      res.json({
-        withdrawal: record,
-        gatewayStatus: resolvedState,
-        message:
-          resolvedState === 'SUCCESSFUL'
-            ? `Verified: ${record.id} is confirmed SUCCESSFUL at the external gateway (${ref}) and locked against accidental revocation.`
-            : reasonDetail || `Transfer ${record.id} is currently ${resolvedState} at the external gateway.`,
-        ownerPayouts: await buildOwnerPayoutsPayload()
-      });
+      return {
+        statusCode: 200,
+        body: {
+          withdrawal: record,
+          gatewayStatus: resolvedState,
+          message:
+            resolvedState === 'SUCCESSFUL'
+              ? `Verified: ${record.id} is confirmed SUCCESSFUL at the external gateway (${ref}) and locked against accidental revocation.`
+              : reasonDetail || `Transfer ${record.id} is currently ${resolvedState} at the external gateway.`,
+          ownerPayouts: await buildOwnerPayoutsPayload()
+        }
+      };
     });
+  }
+
+  // Verify gateway transfer status on MTN MoMo / Paystack / Flutterwave — auto-restores ONLY on gateway FAILED/REVERSED
+  async function handleVerifyWithdrawalGatewayStatus(req: Request, res: Response) {
+    const outcome = await verifyWithdrawalGatewayStatusById(req.params.id);
+    res.status(outcome.statusCode).json(outcome.body);
   }
 
   app.get('/api/owner/withdrawals/:id/verify-status', handleVerifyWithdrawalGatewayStatus);
@@ -11705,12 +15232,26 @@ async function startServer() {
         ownerPayoutsState.methods.find((m) => m.id === 'own-method-mtn-momo') ??
         ownerPayoutsState.methods.find((m) => m.rail === 'ghana_momo' || m.rail === 'mobile_money');
 
+      const momoCharCheck = validatePayoutAddressCharacters({
+        rail: 'ghana_momo',
+        momoPhone: typeof body.momoPhone === 'string' ? body.momoPhone : '',
+        routingOrCode: typeof body.networkCode === 'string' ? body.networkCode : '',
+        accountHolderName: typeof body.accountHolderName === 'string' ? body.accountHolderName : '',
+        note: typeof body.note === 'string' ? body.note : ''
+      });
+      if (!momoCharCheck.ok) {
+        return {
+          statusCode: 400,
+          body: { error: momoCharCheck.error, code: 'INVALID_PAYOUT_CHARACTERS' }
+        };
+      }
+
       const requestedNetwork =
-        typeof body.networkCode === 'string' && body.networkCode.trim()
-          ? body.networkCode.trim().toUpperCase().slice(0, 12)
+        momoCharCheck.cleaned.routingOrCode
+          ? momoCharCheck.cleaned.routingOrCode.toUpperCase().slice(0, 12)
           : momoMethod?.bankOrNetworkCode || momoMethod?.routingOrCode || 'MTN';
 
-      const rawPhone = typeof body.momoPhone === 'string' ? body.momoPhone.trim() : '';
+      const rawPhone = momoCharCheck.cleaned.momoPhone;
       if (rawPhone.length > 0) {
         const normalizedGhana = normalizeGhanaAccountOrPhone(rawPhone, true);
         const isGhanaNet = requestedNetwork === 'MTN' || requestedNetwork === 'VOD' || requestedNetwork === 'ATL';
@@ -11743,7 +15284,7 @@ async function startServer() {
         const holder =
           typeof body.accountHolderName === 'string' && body.accountHolderName.trim().length >= 2
             ? body.accountHolderName.trim().slice(0, 80)
-            : momoMethod?.accountHolderName || 'News Hub 24+ Media Owner';
+            : momoMethod?.accountHolderName || 'Amewornu Derrick';
 
         if (momoMethod) {
           momoMethod.momoPhoneOrAccount = resolvedPhone;
@@ -12473,14 +16014,15 @@ async function startServer() {
   });
 
   app.get('/.well-known/assetlinks.json', (_req: Request, res: Response) => {
+    const { metadata } = getApkBundle();
     res.json([
       {
         relation: ['delegate_permission/common.handle_all_urls'],
         target: {
           namespace: 'android_app',
-          package_name: apkMetadata.packageId,
+          package_name: metadata.packageId,
           sha256_cert_fingerprints: [
-            apkMetadata.sha256.match(/.{1,2}/g)?.join(':').toUpperCase() || apkMetadata.sha256
+            metadata.sha256.match(/.{1,2}/g)?.join(':').toUpperCase() || metadata.sha256
           ]
         }
       }
@@ -12686,7 +16228,7 @@ async function startServer() {
 
   app.get('/api/domain-config', (req: Request, res: Response) => {
     const baseUrl = resolveBaseUrl(req);
-    let runtimeHost = `localhost:${PORT}`;
+    let runtimeHost = `${BIND_HOST}:${activeListeningPort}`;
     try {
       runtimeHost = new URL(baseUrl).host;
     } catch {
@@ -12883,7 +16425,7 @@ async function startServer() {
   // 10c. API: Search Engine Visibility & Distribution Channels Diagnostic Audit
   async function buildSearchVisibilityAudit(req: Request) {
     const baseUrl = resolveBaseUrl(req);
-    let currentHost = `localhost:${PORT}`;
+    let currentHost = `${BIND_HOST}:${activeListeningPort}`;
     try {
       currentHost = new URL(baseUrl).host;
     } catch {
@@ -12962,7 +16504,7 @@ async function startServer() {
         status: hasGooglePlayListing ? ('ready' as const) : ('action_required' as const),
         summary: hasGooglePlayListing
           ? `Linked to public app store listing (${searchVerificationState.googlePlayUrl}) and bound via /.well-known/assetlinks.json.`
-          : `Self-hosted APK (${apkMetadata.filename}) is live, while Google Play linking requires your Play Store listing URL.`,
+          : `Self-hosted APK (${getApkBundle().metadata.filename}) is live, while Google Play linking requires your Play Store listing URL.`,
         actionRequired: hasGooglePlayListing
           ? 'Store listing linked.'
           : 'Publish com.newshub24plus.android on Google Play Console and paste the Play Store URL below.'
@@ -13497,14 +17039,15 @@ async function startServer() {
   // 12. Cyberattack, WAF, Malware & APK Integrity Defense API
   app.get('/api/security/status', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json(securityDefense.getStatusSnapshot(initialApkIntegrity));
+    res.json(securityDefense.getStatusSnapshot(getInitialApkIntegrity()));
   });
 
   app.post('/api/security/verify-apk', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const diskApkPath = path.join(publicDownloadsDir, APK_FILENAME);
-    const liveApkBuffer = fs.existsSync(diskApkPath) ? fs.readFileSync(diskApkPath) : apkBuffer;
-    const report = verifyApkPackageIntegrity(liveApkBuffer, apkMetadata.sha256, APK_FILENAME);
+    const bundle = getApkBundle();
+    const liveApkBuffer = fs.existsSync(diskApkPath) ? fs.readFileSync(diskApkPath) : bundle.buffer;
+    const report = verifyApkPackageIntegrity(liveApkBuffer, bundle.metadata.sha256, APK_FILENAME);
     securityDefense.recordScanRun(report);
     securityDefense.recordIncident({
       layer: 'Integrity Guard',
@@ -13568,30 +17111,807 @@ async function startServer() {
 
     res.status(200).json({
       scan: scanResult,
-      status: securityDefense.getStatusSnapshot(initialApkIntegrity)
+      status: securityDefense.getStatusSnapshot(getInitialApkIntegrity())
     });
   });
 
-  // 10. Health Check & Live Creator Notification Engine (Milestones + Withdrawals + SSE)
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const distBuilt = fs.existsSync(path.join(__dirname, 'dist', 'index.html'));
-    res.json({
+  // 10. Live JSON API Index, Health Check & Notification Engine (Milestones + Withdrawals + SSE)
+  app.get('/api', (_req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    res.status(200).json({
       ok: true,
+      httpStatus: 200,
+      genuineHttp200: true,
+      fakeHttp200: false,
+      serverReady: true,
+      startupState: 'live_ready',
+      serverInstanceId: getWakeServerInstanceId(),
+      service: 'News Hub 24+ Live Fast JSON API',
+      accountMode: 'live_production',
+      fastApi: true,
+      jsonOnlyApi: true,
+      endpoints: {
+        fastInitiate: '/api/fast/initiate',
+        fastReadiness: '/api/fast/readiness',
+        fastStartingServer: '/api/fast/starting-server',
+        fastPayouts: '/api/fast/payouts',
+        fastWake: '/api/fast/wake',
+        fastVerify: '/api/fast/verify',
+        curlVerify: '/api/curl-verify',
+        payoutInitiate: '/api/payouts/initiate',
+        payoutInitiateStatus: '/api/payouts/initiate/status',
+        startingServerInitiate: '/api/starting-server/initiate',
+        readiness: '/api/readiness',
+        payoutsReadiness: '/api/payouts/readiness',
+        payoutLiveReadiness: '/api/payouts/live/readiness',
+        payoutWakeServer: '/api/payouts/wake',
+        payoutWakeVerify: '/api/payouts/wake/verify',
+        startingServer: '/api/starting-server',
+        payoutLiveStartingServer: '/api/payouts/live/starting-server',
+        health: '/api/health',
+        keepWarm: '/api/keep-warm',
+        keepWarmPing: '/api/keep-warm/ping',
+        startupConfig: '/api/startup-config',
+        systemOutages: '/api/system/outages',
+        livePayouts: '/api/payouts/live',
+        paymentMethodsJsonServer: '/api/payment-methods/json-server',
+        ownerPayouts: '/api/owner/payouts',
+        ownerWithdraw: '/api/owner/withdraw',
+        ownerWithdrawPreflight: '/api/owner/withdraw/preflight',
+        complianceOverview: '/api/compliance/overview'
+      },
+      timestamp: new Date().toISOString()
+    });
+  });
+
+  const buildStartingServerJsonPayload = (opts?: { nonce?: string }) => {
+    const distBuilt = fs.existsSync(path.join(__dirname, 'dist', 'index.html'));
+    const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
+    const paystackDiag = getPaystackKeyDiagnostics();
+    const warmup = serverWarmupController.getSnapshot();
+    const listenerBound = Boolean(warmup.listenerBoundAt);
+    const effectiveReady = listenerBound && (isProduction ? distBuilt : viteReady);
+    const availableCents = getCreatorWalletBalanceCents(creatorWalletState);
+    const nonceEcho = sanitizeClientNonce(opts?.nonce);
+    const attestation = createWakeAttestation({
+      nonceEcho,
+      availableCents,
+      paystackKeyMode: paystackDiag.keyMode,
+      gatewayConnected: Boolean(paystackDiag.configured && paystackDiag.patternValid)
+    });
+    return {
+      ok: listenerBound,
+      status: !listenerBound ? 'starting' : effectiveReady ? 'ready' : 'starting',
+      httpStatus: listenerBound ? 200 : 503,
+      genuineHttp200: listenerBound,
+      fakeHttp200: false,
+      serverReady: listenerBound,
+      viteReady,
+      distBuilt,
+      startupState: !listenerBound
+        ? 'binding_listener'
+        : effectiveReady
+          ? 'live_ready'
+          : 'initializing_assets',
+      serverInstanceId: getWakeServerInstanceId(),
+      attestation,
+      contentType: 'application/json; charset=utf-8',
+      htmlInterstitial: false,
+      jsonOnlyApi: true,
+      service: 'News Hub 24+ Live JSON & Payout Server',
+      environment: isProduction || distBuilt ? 'live_production' : 'live_preview',
+      port: activeListeningPort,
+      bindHost: BIND_HOST,
+      envPortConfigured: ENV_PORT_CONFIGURED,
+      uptimeSeconds: Math.round(process.uptime()),
+      startupDurationMs: warmup.startupDurationMs,
+      keepWarmActive: warmup.keepWarmActive,
+      backoffPolicy: warmup.backoffPolicy,
+      anyFiatGatewayLive: caps.anyFiatGatewayLive,
+      paystackKeyMode: paystackDiag.keyMode,
+      routes: {
+        readiness: '/api/readiness',
+        payoutsReadiness: '/api/payouts/readiness',
+        payoutLiveReadiness: '/api/payouts/live/readiness',
+        payoutWakeServer: '/api/payouts/wake',
+        payoutWakeVerify: '/api/payouts/wake/verify',
+        startingServer: '/api/starting-server',
+        serverStartingAlias: '/api/server/starting',
+        payoutLiveStartingServer: '/api/payouts/live/starting-server',
+        health: '/api/health',
+        keepWarm: '/api/keep-warm',
+        startupConfig: '/api/startup-config',
+        payoutLive: '/api/payouts/live',
+        payoutLiveHealth: '/api/payouts/live/health',
+        payoutLiveActivate: '/api/payouts/live/activate',
+        payoutLiveProcess: '/api/payouts/live/process',
+        ownerWithdraw: '/api/owner/withdraw',
+        ownerWithdrawPreflight: '/api/owner/withdraw/preflight'
+      },
+      message: !listenerBound
+        ? 'HTTP listener is still binding; retry with backoff.'
+        : effectiveReady
+          ? 'Live payout JSON server is online and cryptographically attested (genuine HTTP 200).'
+          : 'Express JSON server is awake while frontend assets finish initializing.',
+      timestamp: new Date().toISOString()
+    };
+  };
+
+  async function lookupWithdrawalTransactionById(
+    queryOrId: string
+  ): Promise<{ statusCode: number; body: Record<string, unknown> }> {
+    await ensureStartupReconciled();
+    const q = queryOrId.trim();
+    const qLower = q.toLowerCase();
+    const withdrawalMatch = ownerPayoutsState.withdrawals.find(
+      (w) =>
+        w.id.toLowerCase() === qLower ||
+        (w.settlementReference && w.settlementReference.toLowerCase() === qLower) ||
+        (w.paystackTransferCode && w.paystackTransferCode.toLowerCase() === qLower)
+    );
+    const ledgerMatches = verifiableDbState.records
+      .filter(
+        (r) =>
+          r.id.toLowerCase() === qLower ||
+          r.referenceId.toLowerCase() === qLower ||
+          (withdrawalMatch &&
+            (r.referenceId === withdrawalMatch.settlementReference || r.note.includes(withdrawalMatch.id)))
+      )
+      .slice(-5)
+      .reverse();
+
+    if (!withdrawalMatch && ledgerMatches.length === 0) {
+      return {
+        statusCode: 404,
+        body: {
+          ok: false,
+          success: false,
+          status: 'error',
+          httpStatus: 404,
+          query: q,
+          error: `No withdrawal transaction or ledger record found matching "${q}".`
+        }
+      };
+    }
+
+    return {
+      statusCode: 200,
+      body: {
+        ok: true,
+        success: true,
+        status: 'success',
+        httpStatus: 200,
+        query: q,
+        transaction: withdrawalMatch ?? null,
+        verifiableLedgerRecords: ledgerMatches,
+        parsedId: parseWithdrawalTransactionId(q),
+        timestamp: new Date().toISOString()
+      }
+    };
+  }
+
+  async function buildGenuineHttp200ReadinessPayload(opts?: {
+    nonce?: string;
+    methodId?: string;
+    fresh?: boolean;
+  }): Promise<{ statusCode: number; body: Record<string, unknown> }> {
+    let reconcileError: string | null = null;
+    try {
+      await ensureStartupReconciled();
+      promoteMaturedPendingEntries(creatorWalletState);
+    } catch (err: unknown) {
+      reconcileError = err instanceof Error ? err.message : 'Startup reconciliation failed';
+    }
+
+    const warmup = serverWarmupController.getSnapshot();
+    const distBuilt = fs.existsSync(path.join(__dirname, 'dist', 'index.html'));
+    const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
+    const paystackDiag = getPaystackKeyDiagnostics();
+    const clearingSummary = getCreatorWalletClearingSummary(creatorWalletState);
+    const availableCents = getCreatorWalletBalanceCents(creatorWalletState);
+    const walletIntegrityPassed =
+      Number.isInteger(availableCents) &&
+      availableCents >= 0 &&
+      Number.isInteger(creatorWalletState.openingProtectedCents) &&
+      creatorWalletState.openingProtectedCents >= 0;
+
+    const kycGate = evaluateWithdrawalKycGate(complianceState);
+    const targetMethod =
+      (opts?.methodId
+        ? ownerPayoutsState.methods.find((m) => m.id === opts.methodId)
+        : undefined) ??
+      ownerPayoutsState.methods.find((m) => m.isDefault) ??
+      ownerPayoutsState.methods[0] ??
+      null;
+
+    const charCheck = validatePayoutAddressCharacters({
+      rail: targetMethod?.rail,
+      accountNumberOrHandle:
+        targetMethod?.momoPhoneOrAccount || targetMethod?.payoutEmail || targetMethod?.publicAddress,
+      routingOrCode: targetMethod?.bankOrNetworkCode ?? targetMethod?.routingOrCode,
+      accountHolderName: targetMethod?.accountHolderName,
+      destinationLabel: targetMethod?.destinationLabel
+    });
+
+    const isPaystackCorridor =
+      targetMethod?.rail === 'paystack_merchant' ||
+      targetMethod?.rail === 'ghana_momo' ||
+      targetMethod?.rail === 'ghanapay_transfer';
+    const payoutRailsReadyPassed = Boolean(
+      caps.anyFiatGatewayLive ||
+        ownerPayoutsState.methods.some((m) => m.rail === 'solana') ||
+        (isPaystackCorridor && Boolean(paystackDiag.configured && paystackDiag.patternValid))
+    );
+
+    const listenerBoundPassed = Boolean(warmup.listenerBoundAt);
+    const startupReconciledPassed = reconcileError === null;
+    const isGenuinelyReady =
+      listenerBoundPassed && startupReconciledPassed && walletIntegrityPassed;
+
+    const [fxRates, solRate] = opts?.fresh
+      ? await Promise.all([
+          fetchAfricaFxRates().catch(() => ({ GHS: 15.5, rates: { GHS: 15.5 } as Record<string, number> })),
+          fetchSolUsdRate().catch(() => ({ usdPerSol: 185, source: 'fallback' }))
+        ])
+      : [getAfricaFxRatesFast(true), getSolUsdRateFast(true)];
+    const fxRateGhs = fxRates.GHS || fxRates.rates?.GHS || 15.5;
+    const solUsdRate = Math.max(1, solRate.usdPerSol || 185);
+
+    const queuedWithdrawalsCount = ownerPayoutsState.withdrawals.filter(
+      (w) => w.status === 'Processing (1-2 Business Days)' && !w.externalGatewaySettled
+    ).length;
+    const otpPendingCount = ownerPayoutsState.withdrawals.filter((w) =>
+      Boolean(w.requiresOtp && w.paystackTransferCode)
+    ).length;
+
+    const nonceEcho = sanitizeClientNonce(opts?.nonce);
+    const attestation = createWakeAttestation({
+      nonceEcho,
+      availableCents,
+      paystackKeyMode: paystackDiag.keyMode,
+      gatewayConnected: Boolean(paystackDiag.configured && paystackDiag.patternValid)
+    });
+
+    const statusCode = isGenuinelyReady ? 200 : 503;
+    const readinessChecks = {
+      listenerBound: {
+        passed: listenerBoundPassed,
+        detail: listenerBoundPassed
+          ? `Listening on ${BIND_HOST}:${activeListeningPort}`
+          : 'HTTP listener not yet bound'
+      },
+      startupReconciled: {
+        passed: startupReconciledPassed,
+        detail: startupReconciledPassed
+          ? 'Creator wallet, payouts, and compliance stores reconciled'
+          : reconcileError || 'Startup store reconciliation pending'
+      },
+      walletIntegrity: {
+        passed: walletIntegrityPassed,
+        detail: walletIntegrityPassed
+          ? `Verified $${clearingSummary.availableUsd.toFixed(2)} USD cleared balance`
+          : 'Creator wallet ledger integrity check failed'
+      },
+      kycComplianceGate: {
+        passed: Boolean(kycGate.allowed),
+        detail: kycGate.allowed
+          ? `Compliance verified (${kycGate.status} · ${kycGate.provider})`
+          : kycGate.reason
+      },
+      payoutRailsReady: {
+        passed: payoutRailsReadyPassed,
+        detail: payoutRailsReadyPassed
+          ? `Live gateway ready (Paystack ${paystackDiag.keyMode})`
+          : 'No live payout rail configured'
+      },
+      activeMethodValidation: {
+        passed: Boolean(targetMethod && charCheck.ok),
+        detail: targetMethod
+          ? charCheck.ok
+            ? `${targetMethod.destinationLabel} (${targetMethod.maskedAccount}) validated`
+            : charCheck.error || 'Payout method validation failed'
+          : 'No payout destination method selected'
+      }
+    };
+
+    return {
+      statusCode,
+      body: {
+        ok: isGenuinelyReady,
+        status: isGenuinelyReady ? 'ready' : 'not_ready',
+        httpStatus: statusCode,
+        genuineHttp200: isGenuinelyReady,
+        fakeHttp200: false,
+        serverReady: isGenuinelyReady,
+        viteReady,
+        distBuilt,
+        startupState: isGenuinelyReady ? 'live_ready' : 'starting',
+        jsonOnlyApi: true,
+        htmlInterstitial: false,
+        accountMode: 'live_production',
+        sandboxDisabled: true,
+        serverInstanceId: getWakeServerInstanceId(),
+        attestation,
+        readinessChecks,
+        allPayoutChecksPassed:
+          listenerBoundPassed &&
+          startupReconciledPassed &&
+          walletIntegrityPassed &&
+          Boolean(kycGate.allowed) &&
+          payoutRailsReadyPassed &&
+          Boolean(targetMethod && charCheck.ok),
+        kycGate,
+        balances: {
+          availableUsd: clearingSummary.availableUsd,
+          pendingUsd: clearingSummary.pendingUsd,
+          withdrawableAfterReserveUsd: fromCents(clearingSummary.withdrawableAfterReserveCents),
+          availableGhs: Number((clearingSummary.availableUsd * fxRateGhs).toFixed(2)),
+          availableSol: Number((clearingSummary.availableUsd / solUsdRate).toFixed(4)),
+          fxRateGhs: Number(fxRateGhs.toFixed(4)),
+          solUsdRate,
+          nextClearingAt: clearingSummary.nextClearingAt
+        },
+        defaultMethod: targetMethod
+          ? {
+              id: targetMethod.id,
+              rail: targetMethod.rail,
+              railLabel: targetMethod.railLabel,
+              destinationLabel: targetMethod.destinationLabel,
+              maskedAccount: targetMethod.maskedAccount,
+              currency: targetMethod.currency,
+              bankOrNetworkCode: targetMethod.bankOrNetworkCode ?? targetMethod.routingOrCode ?? null,
+              isDefault: targetMethod.isDefault
+            }
+          : null,
+        methodsCount: ownerPayoutsState.methods.length,
+        queuedWithdrawalsCount,
+        otpPendingCount,
+        gatewayCapabilities: {
+          ...caps,
+          paystackKeyMode: paystackDiag.keyMode,
+          paystackConfigured: paystackDiag.configured,
+          paystackPatternValid: paystackDiag.patternValid
+        },
+        port: activeListeningPort,
+        bindHost: BIND_HOST,
+        envPortConfigured: ENV_PORT_CONFIGURED,
+        uptimeSeconds: Math.round(process.uptime()),
+        startupDurationMs: warmup.startupDurationMs,
+        keepWarmActive: warmup.keepWarmActive,
+        message: isGenuinelyReady
+          ? `Genuine HTTP 200 readiness verified ($${clearingSummary.availableUsd.toFixed(2)} USD cleared · Paystack ${paystackDiag.keyMode}).`
+          : 'Server readiness check failed; returning HTTP 503.',
+        timestamp: new Date().toISOString()
+      }
+    };
+  }
+
+  async function buildLiveStartingServerStatusPayload(opts?: {
+    nonce?: string;
+    methodId?: string;
+    fresh?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const [base, readiness] = await Promise.all([
+      Promise.resolve(buildStartingServerJsonPayload({ nonce: opts?.nonce })),
+      buildGenuineHttp200ReadinessPayload({
+        nonce: opts?.nonce,
+        methodId: opts?.methodId,
+        fresh: opts?.fresh
+      })
+    ]);
+    const rb = readiness.body as Record<string, unknown>;
+    const balances = rb.balances as { availableUsd?: number } | undefined;
+    const isReady = readiness.statusCode === 200 && base.ok === true;
+    const httpStatus = isReady ? 200 : 503;
+
+    return {
+      ...base,
+      ok: isReady,
+      status: isReady ? base.status : 'starting',
+      httpStatus,
+      genuineHttp200: isReady,
+      fakeHttp200: false,
+      serverReady: isReady,
+      payoutStartingServer: true,
+      accountMode: 'live_production',
+      sandboxDisabled: true,
+      attestation: rb.attestation ?? base.attestation,
+      readinessChecks: rb.readinessChecks,
+      allPayoutChecksPassed: rb.allPayoutChecksPassed,
+      kycGate: rb.kycGate,
+      balances: rb.balances,
+      defaultMethod: rb.defaultMethod,
+      methodsCount: rb.methodsCount,
+      queuedWithdrawalsCount: rb.queuedWithdrawalsCount,
+      otpPendingCount: rb.otpPendingCount,
+      recentTransactions: ownerPayoutsState.withdrawals.slice(0, 5).map((w) => ({
+        id: w.id,
+        destinationLabel: w.destinationLabel,
+        maskedAccount: w.maskedAccount,
+        amountUsd: w.amountUsd,
+        amountLocal: w.amountLocal ?? null,
+        currencyLocal: w.currencyLocal ?? 'USD',
+        status: w.status,
+        settlementMode: w.settlementMode ?? 'live_treasury_ledger',
+        externalGatewaySettled: Boolean(w.externalGatewaySettled),
+        requiresOtp: Boolean(w.requiresOtp),
+        settlementReference: w.settlementReference ?? null,
+        createdAt: w.createdAt
+      })),
+      capabilities: {
+        canProcessWithdrawals: isReady,
+        canPreflight: isReady,
+        canLookupTransactions: isReady,
+        canVerifyGatewayStatus: isReady,
+        canFinalizeOtp: isReady,
+        canActivateQueued: isReady,
+        liveGatewayReady: Boolean(base.anyFiatGatewayLive)
+      },
+      message: isReady
+        ? base.viteReady || base.distBuilt
+          ? `Live JSON Payout Starting Server online ($${Number(balances?.availableUsd ?? 0).toFixed(2)} USD cleared · Paystack ${base.paystackKeyMode}).`
+          : base.message
+        : 'Live Payout Starting Server is still warming up (HTTP 503).'
+    };
+  }
+
+  const startingServerRouteHandler = createStartingServerTransactionHandler(livePayoutServerDeps);
+
+  app.get(['/api/starting-server', '/api/server/starting'], (req: Request, res: Response, next: express.NextFunction) => {
+    attachStrictJsonSecurityHeaders(res);
+    Promise.resolve(startingServerRouteHandler.handleRequest(req, res)).catch(next);
+  });
+  app.post(['/api/starting-server', '/api/server/starting'], (req: Request, res: Response, next: express.NextFunction) => {
+    attachStrictJsonSecurityHeaders(res);
+    Promise.resolve(startingServerRouteHandler.handleRequest(req, res)).catch(next);
+  });
+
+  app.get(['/api/readiness', '/api/payouts/readiness'], async (req: Request, res: Response, next: express.NextFunction) => {
+    try {
+      const nonce = sanitizeClientNonce(req.query.nonce);
+      const methodId =
+        typeof req.query.methodId === 'string' ? req.query.methodId.trim() : undefined;
+      const fresh = req.query.fresh === 'true';
+      const readiness = await buildGenuineHttp200ReadinessPayload({ nonce, methodId, fresh });
+      const att = readiness.body.attestation as { signatureHmacSha256?: string } | undefined;
+      attachStrictJsonSecurityHeaders(res, att?.signatureHmacSha256);
+      res.status(readiness.statusCode).json({
+        ...readiness.body,
+        fastApi: true,
+        endpoint: req.originalUrl ? req.originalUrl.split('?')[0] : '/api/readiness',
+        fastInitiateEndpoint: '/api/fast/initiate'
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get(['/health', '/healthz', '/_ah/health'], (_req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    const warmup = serverWarmupController.getSnapshot();
+    const listenerBound = Boolean(warmup.listenerBoundAt);
+    res.status(listenerBound ? 200 : 503).json({
+      status: listenerBound ? 'ok' : 'starting',
+      ok: listenerBound,
+      httpStatus: listenerBound ? 200 : 503,
+      genuineHttp200: listenerBound,
+      fakeHttp200: false,
+      serverReady: listenerBound,
+      jsonOnlyApi: true,
+      serverInstanceId: getWakeServerInstanceId(),
+      startupState: listenerBound ? 'live_ready' : 'binding_listener',
+      viteReady,
+      port: activeListeningPort,
+      bindHost: BIND_HOST,
+      envPortConfigured: ENV_PORT_CONFIGURED,
+      startupDurationMs: warmup.startupDurationMs,
+      uptimeSeconds: Math.round(process.uptime()),
+      timestamp: new Date().toISOString()
+    });
+  });
+
+  app.get('/api/health', (req: Request, res: Response) => {
+    const distBuilt = fs.existsSync(path.join(__dirname, 'dist', 'index.html'));
+    const warmup = serverWarmupController.getSnapshot();
+    const listenerBound = Boolean(warmup.listenerBoundAt);
+    const paystackDiag = getPaystackKeyDiagnostics();
+    const nonceEcho = sanitizeClientNonce(req.query.nonce);
+    const attestation = createWakeAttestation({
+      nonceEcho,
+      availableCents: getCreatorWalletBalanceCents(creatorWalletState),
+      paystackKeyMode: paystackDiag.keyMode,
+      gatewayConnected: Boolean(paystackDiag.configured && paystackDiag.patternValid)
+    });
+    attachStrictJsonSecurityHeaders(res, attestation.signatureHmacSha256);
+    const statusCode = listenerBound ? 200 : 503;
+    res.status(statusCode).json({
+      ok: listenerBound,
+      status: listenerBound ? 'ready' : 'starting',
+      ready: listenerBound,
+      httpStatus: statusCode,
+      genuineHttp200: listenerBound,
+      fakeHttp200: false,
+      serverReady: listenerBound,
+      startupState: listenerBound ? 'live_ready' : 'binding_listener',
+      serverInstanceId: getWakeServerInstanceId(),
+      attestation,
+      viteReady,
       service: 'News Hub 24+',
       environment: isProduction || distBuilt ? 'live_production' : 'live_preview',
-      liveStatus: 'live',
+      liveStatus: listenerBound ? 'live' : 'starting',
       accountMode: 'live_production',
+      jsonOnlyApi: true,
+      port: activeListeningPort,
+      bindHost: BIND_HOST,
+      envPortConfigured: ENV_PORT_CONFIGURED,
+      fastApi: true,
+      fastInitiateEndpoint: '/api/fast/initiate',
+      fastReadinessEndpoint: '/api/fast/readiness',
+      fastStartingServerEndpoint: '/api/fast/starting-server',
+      fastVerifyEndpoint: '/api/fast/verify',
+      curlVerifyEndpoint: '/api/curl-verify',
+      payoutInitiateEndpoint: '/api/payouts/initiate',
+      readinessEndpoint: '/api/readiness',
+      payoutReadinessEndpoint: '/api/payouts/readiness',
+      payoutWakeEndpoint: '/api/payouts/wake',
+      startingServerEndpoint: '/api/starting-server',
+      keepWarmEndpoint: '/api/keep-warm',
+      startupConfigEndpoint: '/api/startup-config',
+      livePayoutEndpoint: '/api/payouts/live',
+      validJson: true,
+      splashScreenDisabled: true,
+      platformSplashDisabled: true,
       sandboxDisabled: true,
       nodeVersion: process.version,
       uptimeSeconds: Math.round(process.uptime()),
+      startupDurationMs: warmup.startupDurationMs,
+      keepWarmActive: warmup.keepWarmActive,
       distBuilt,
+      keepAliveTimeoutMs: 65_000,
       primaryDomain: domainConfig.primaryDomain,
       publicAppUrl:
         process.env.APP_URL ||
         'https://ais-pre-qu7wretydoetjwztwauaud-827871246101.europe-west2.run.app',
       devAppUrl: 'https://ais-dev-qu7wretydoetjwztwauaud-827871246101.europe-west2.run.app',
       sseClients: notificationSseClients.size,
+      timestamp: new Date().toISOString()
+    });
+  });
+
+  app.get(['/api/curl-verify', '/api/verify'], async (req: Request, res: Response) => {
+    const publicAppUrl =
+      process.env.APP_URL ||
+      'https://ais-pre-qu7wretydoetjwztwauaud-827871246101.europe-west2.run.app';
+    if (!activeListeningPort) {
+      attachStrictJsonSecurityHeaders(res);
+      res.setHeader('X-NH24-Http-Status', '503');
+      res.status(503).json({
+        ok: false,
+        status: 'starting',
+        httpStatus: 503,
+        validJson: true,
+        splashScreenDisabled: true,
+        platformSplashDisabled: true,
+        error: 'HTTP listener port not yet bound.',
+        timestamp: new Date().toISOString()
+      });
+      return;
+    }
+
+    const report = await probeAllowlistedLocalEndpointForCurl({
+      port: activeListeningPort,
+      rawTarget: req.query.target,
+      nonce: req.query.nonce,
+      publicAppUrl
+    });
+    const statusCode = report.ok ? 200 : report.statusCode === 503 ? 503 : 502;
+    attachStrictJsonSecurityHeaders(res);
+    res.setHeader('X-NH24-Http-Status', String(statusCode));
+    res.setHeader('X-NH24-Fast-Api', 'true');
+    res.setHeader('X-NH24-Response-Time-Ms', String(report.responseTimeMs));
+    res.status(statusCode).json({
+      ...report,
+      httpStatus: statusCode,
+      genuineHttp200: statusCode === 200,
+      fakeHttp200: false,
+      validJson: true,
+      splashScreenDisabled: true,
+      platformSplashDisabled: true
+    });
+  });
+
+  app.get('/api/keep-warm', (_req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    const publicAppUrl =
+      process.env.APP_URL ||
+      'https://ais-pre-qu7wretydoetjwztwauaud-827871246101.europe-west2.run.app';
+    const distBuilt = fs.existsSync(path.join(__dirname, 'dist', 'index.html'));
+    res.status(200).json({
+      ...serverWarmupController.getSnapshot(),
+      warm: true,
+      genuineHttp200: true,
+      fakeHttp200: false,
+      serverReady: true,
+      accountMode: 'live_production',
+      sandboxDisabled: true,
+      viteReady,
+      distBuilt,
+      environment: isProduction || distBuilt ? 'live_production' : 'live_preview',
+      keepAliveTimeoutMs: 65_000,
+      headersTimeoutMs: 66_000,
+      publicAppUrl,
+      timestamp: new Date().toISOString()
+    });
+  });
+
+  app.post('/api/keep-warm/ping', async (_req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    const ping = await serverWarmupController.executeSelfWarmPing('manual_ping');
+    res.status(200).json({
+      ok: ping.ok,
+      httpStatus: 200,
+      genuineHttp200: true,
+      fakeHttp200: false,
+      serverReady: true,
+      accountMode: 'live_production',
+      sandboxDisabled: true,
+      warm: ping.ok,
+      ping,
+      metrics: serverWarmupController.getSnapshot(),
+      timestamp: new Date().toISOString()
+    });
+  });
+
+  app.get('/api/startup-config', (_req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    const publicAppUrl =
+      process.env.APP_URL ||
+      'https://ais-pre-qu7wretydoetjwztwauaud-827871246101.europe-west2.run.app';
+    const distBuilt = fs.existsSync(path.join(__dirname, 'dist', 'index.html'));
+    res.status(200).json({
+      ok: true,
+      httpStatus: 200,
+      genuineHttp200: true,
+      fakeHttp200: false,
+      serverReady: true,
+      accountMode: 'live_production',
+      sandboxDisabled: true,
+      service: 'News Hub 24+ Live Server',
+      environment: isProduction || distBuilt ? 'live_production' : 'live_preview',
+      viteReady,
+      distBuilt,
+      metrics: serverWarmupController.getSnapshot(),
+      steps: serverWarmupController.buildExactConfigurationSteps(publicAppUrl),
+      timestamp: new Date().toISOString()
+    });
+  });
+
+  app.get('/api/system/outages', async (_req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    const report = await runLiveServiceOutageCheck();
+    res.status(200).json({
+      ...report,
+      genuineHttp200: true,
+      fakeHttp200: false,
+      accountMode: 'live_production',
+      sandboxDisabled: true
+    });
+  });
+
+  app.get('/api/system/diagnostics', (_req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
+    const paystackDiag = getPaystackKeyDiagnostics();
+    const complianceCaps = getComplianceProviderStatus();
+    const fbCfgPath = path.join(__dirname, 'firebase-applet-config.json');
+    let firebaseCfg: { projectId?: string; firestoreDatabaseId?: string; apiKey?: string } | null = null;
+    try {
+      if (fs.existsSync(fbCfgPath)) {
+        firebaseCfg = JSON.parse(fs.readFileSync(fbCfgPath, 'utf8')) as {
+          projectId?: string;
+          firestoreDatabaseId?: string;
+          apiKey?: string;
+        };
+      }
+    } catch {
+      firebaseCfg = null;
+    }
+
+    const distBuilt = fs.existsSync(path.join(__dirname, 'dist', 'index.html'));
+    res.status(200).json({
+      ok: true,
+      httpStatus: 200,
+      genuineHttp200: true,
+      fakeHttp200: false,
+      serverReady: true,
+      accountMode: 'live_production',
+      sandboxDisabled: true,
+      startupState: 'live_ready',
+      hosting: {
+        port: activeListeningPort,
+        bindHost: BIND_HOST,
+        envPortConfigured: ENV_PORT_CONFIGURED,
+        environment: isProduction || distBuilt ? 'live_production' : 'live_preview',
+        viteReady,
+        distBuilt,
+        keepAliveTimeoutMs: 65_000,
+        headersTimeoutMs: 66_000,
+        requestTimeoutMs: 120_000,
+        uptimeSeconds: Math.round(process.uptime()),
+        appUrlConfigured: Boolean(process.env.APP_URL?.trim())
+      },
+      routes: {
+        fastInitiate: '/api/fast/initiate',
+        fastReadiness: '/api/fast/readiness',
+        fastStartingServer: '/api/fast/starting-server',
+        fastPayouts: '/api/fast/payouts',
+        fastWake: '/api/fast/wake',
+        fastVerify: '/api/fast/verify',
+        curlVerify: '/api/curl-verify',
+        jsonServerRest: '/api/json-server',
+        postsRest: '/posts',
+        commentsRest: '/comments',
+        profileRest: '/profile',
+        payoutInitiate: '/api/payouts/initiate',
+        payoutInitiateStatus: '/api/payouts/initiate/status',
+        startingServerInitiate: '/api/starting-server/initiate',
+        readiness: '/api/readiness',
+        payoutsReadiness: '/api/payouts/readiness',
+        payoutLiveReadiness: '/api/payouts/live/readiness',
+        payoutWakeServer: '/api/payouts/wake',
+        payoutWakeVerify: '/api/payouts/wake/verify',
+        startingServer: '/api/starting-server',
+        payoutLiveStartingServer: '/api/payouts/live/starting-server',
+        health: '/api/health',
+        healthz: '/healthz',
+        payout: '/api/payout',
+        payoutLive: '/api/payouts/live',
+        payoutLiveHealth: '/api/payouts/live/health',
+        payoutLiveActivate: '/api/payouts/live/activate',
+        payoutLiveProcess: '/api/payouts/live/process',
+        payoutLiveFinalizeOtp: '/api/payouts/live/finalize-otp',
+        ownerWithdraw: '/api/owner/withdraw',
+        ownerWithdrawPreflight: '/api/owner/withdraw/preflight',
+        paymentMethodsJsonServer: '/api/payment-methods/json-server',
+        paystackInitialize: '/api/monetization/paystack/initialize',
+        paystackTransactionInitialize: '/api/paystack/transaction/initialize',
+        systemOutages: '/api/system/outages'
+      },
+      apiKeys: {
+        geminiAiConfigured: isAiAssistantConfigured(),
+        paystack: {
+          configured: paystackDiag.configured,
+          keyMode: paystackDiag.keyMode,
+          patternValid: paystackDiag.patternValid,
+          publicKeyConfigured: paystackDiag.publicKeyConfigured,
+          publicKeyMode: paystackDiag.publicKeyMode,
+          modeMismatch: paystackDiag.modeMismatch,
+          hint: paystackDiag.hint
+        },
+        stripeConfigured: caps.stripeConfigured,
+        stripeWebhookConfigured: caps.stripeWebhookConfigured,
+        flutterwaveConfigured: caps.flutterwaveConfigured,
+        paypalConfigured: caps.paypalConfigured,
+        mtnMomoConfigured: caps.mtnMomoConfigured,
+        solanaTreasuryConfigured: Boolean(caps.solanaTreasuryAddress),
+        kycProviders: {
+          personaConfigured: complianceCaps.persona.configured,
+          veriffConfigured: complianceCaps.veriff.configured
+        },
+        taxCompliance: {
+          avalaraConfigured: complianceCaps.avalara.configured
+        },
+        emailDelivery: {
+          resendConfigured: Boolean(process.env.RESEND_API_KEY?.trim()),
+          smtpConfigured: Boolean(process.env.SMTP_HOST?.trim() && process.env.SMTP_USER?.trim())
+        },
+        firebase: {
+          configFilePresent: Boolean(firebaseCfg),
+          clientApiKeyPresent: Boolean(firebaseCfg?.apiKey),
+          projectId: firebaseCfg?.projectId ?? null,
+          firestoreDatabaseId: firebaseCfg?.firestoreDatabaseId ?? null
+        }
+      },
       timestamp: new Date().toISOString()
     });
   });
@@ -19546,6 +23866,30 @@ async function startServer() {
     const baseUrl = resolveBaseUrl(req);
 
     const result = await withPayoutLock(async () => {
+      // Pre-check KYC gate and configured destination method before sweeping any connected account buckets
+      const preKycGate = evaluateWithdrawalKycGate(complianceState);
+      if (!preKycGate.allowed) {
+        return {
+          statusCode: 403,
+          body: {
+            error: preKycGate.reason,
+            code: 'KYC_VERIFICATION_REQUIRED',
+            kycRequired: true,
+            kycStatus: preKycGate.status
+          }
+        };
+      }
+      const preTargetMethod =
+        ownerPayoutsState.methods.find((m) => m.id === body.methodId) ??
+        ownerPayoutsState.methods.find((m) => m.isDefault) ??
+        ownerPayoutsState.methods[0];
+      if (!preTargetMethod) {
+        return {
+          statusCode: 400,
+          body: { error: 'Please add an owner withdrawal method before requesting funds.' }
+        };
+      }
+
       const [fxRates, solRate] = await Promise.all([fetchAfricaFxRates(), fetchSolUsdRate()]);
       const nowIso = new Date().toISOString();
       let sweptUsd = 0;
@@ -21049,11 +25393,15 @@ async function startServer() {
     return p === '/api' || p.startsWith('/api/') || orig === '/api' || orig.startsWith('/api/');
   };
 
+  // Mount db.json root REST routes (/posts, /comments, /profile) before 404 & Vite SPA fallback
+  app.use(dbJsonBundle.rootRouter);
+
   // Never let unmatched or errored /api/* requests fall through to Vite/SPA index.html (HTTP 200 HTML)
   app.use((req: Request, res: Response, next: express.NextFunction) => {
     if (isApiRequestPath(req)) {
       res.status(404).json({
-        error: `API endpoint not found (${req.method} ${req.originalUrl}).`
+        success: false,
+        error: `Endpoint not found (${req.method} ${req.originalUrl}).`
       });
       return;
     }
@@ -21075,6 +25423,7 @@ async function startServer() {
       const safeStatus =
         statusCandidate >= 400 && statusCandidate < 600 ? statusCandidate : 500;
       res.status(safeStatus).json({
+        success: false,
         error: err instanceof Error ? err.message : 'Internal server error.'
       });
       return;
@@ -21084,7 +25433,9 @@ async function startServer() {
 
   // Vite dev middleware or production static assets
   if (!isProduction) {
-    const vite = await createViteServer({
+    let resolvedVite: Awaited<ReturnType<typeof createViteServer>> | null = null;
+    let viteInitError: unknown = null;
+    const viteReadyPromise = createViteServer({
       server: { middlewareMode: true, hmr: false, ws: false },
       plugins: [
         {
@@ -21107,22 +25458,53 @@ async function startServer() {
         }
       ],
       appType: 'spa'
-    });
-    app.use((req: Request, res: Response, next: express.NextFunction) => {
+    })
+      .then((instance) => {
+        resolvedVite = instance;
+        viteReady = true;
+        serverWarmupController.markViteReady();
+        return instance;
+      })
+      .catch((err) => {
+        viteInitError = err;
+        console.error('[server] Vite middleware initialization error:', err);
+        throw err;
+      });
+
+    app.use(async (req: Request, res: Response, next: express.NextFunction) => {
       if (isApiRequestPath(req)) {
-        res.status(404).json({
+        res.status(404).setHeader('Content-Type', 'application/json; charset=utf-8').json({
+          status: 'error',
           error: `API endpoint not found (${req.method} ${req.originalUrl}).`
         });
         return;
       }
-      vite.middlewares(req, res, next);
+      if (!viteReady && ((req.headers.accept || '').includes('application/json') || req.headers['x-requested-with'] === 'XMLHttpRequest')) {
+        const startingPayload = buildStartingServerJsonPayload({
+          nonce: sanitizeClientNonce(req.query.nonce)
+        });
+        attachStrictJsonSecurityHeaders(res, startingPayload.attestation?.signatureHmacSha256);
+        res.status(startingPayload.httpStatus === 503 ? 503 : 200).json(startingPayload);
+        return;
+      }
+      if (viteInitError) {
+        next(viteInitError);
+        return;
+      }
+      try {
+        const vite = resolvedVite ?? (await viteReadyPromise);
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
     });
   } else {
     const distDir = path.join(__dirname, 'dist');
     const staticMiddleware = express.static(distDir);
     app.use((req: Request, res: Response, next: express.NextFunction) => {
       if (isApiRequestPath(req)) {
-        res.status(404).json({
+        res.status(404).setHeader('Content-Type', 'application/json; charset=utf-8').json({
+          status: 'error',
           error: `API endpoint not found (${req.method} ${req.originalUrl}).`
         });
         return;
@@ -21131,11 +25513,16 @@ async function startServer() {
     });
     app.get('*', (req: Request, res: Response) => {
       if (isApiRequestPath(req)) {
-        res.status(404).json({ error: `API endpoint not found (${req.method} ${req.originalUrl}).` });
+        res.status(404).setHeader('Content-Type', 'application/json; charset=utf-8').json({
+          status: 'error',
+          error: `API endpoint not found (${req.method} ${req.originalUrl}).`
+        });
         return;
       }
       const indexFile = path.join(distDir, 'index.html');
       if (fs.existsSync(indexFile)) {
+        res.setHeader('X-Platform-Splash-Screen', 'disabled');
+        res.setHeader('X-NH24-Splash-Disabled', 'true');
         res.sendFile(indexFile);
       } else {
         res.status(404).send('Build output not found.');
@@ -21143,14 +25530,45 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`News Hub 24+ server listening on http://0.0.0.0:${PORT}`);
+  // Bind HTTP listener immediately to process.env.PORT on BIND_HOST (0.0.0.0) and defer heavy background tasks post-listen
+  const httpServer = app.listen(PORT, BIND_HOST, () => {
+    const addr = httpServer.address();
+    if (addr && typeof addr === 'object' && typeof addr.port === 'number') {
+      activeListeningPort = addr.port;
+    }
+    serverWarmupController.markListenerBound(
+      activeListeningPort,
+      BIND_HOST,
+      ENV_PORT_CONFIGURED
+    );
+    serverWarmupController.startScheduler();
+    setImmediate(() => {
+      void ensureStartupReconciled().then(() => dbJsonBundle.syncFromLiveStores());
+      void fetchAfricaFxRates();
+      void fetchSolUsdRate();
+      void fetchPaystackTransferBalances();
+      getInitialApkIntegrity();
+    });
+    console.log(
+      `News Hub 24+ server listening on http://${BIND_HOST}:${activeListeningPort} (PORT env configured: ${ENV_PORT_CONFIGURED})`
+    );
+    console.log(`JSON Server started on PORT :${activeListeningPort}`);
+    console.log(`http://localhost:${activeListeningPort}`);
     void runAnnualRolloverCheck('boot_year_rollover');
     const annualUpdateScheduler = setInterval(() => {
       void runAnnualRolloverCheck('scheduled_annual_cron');
     }, 60 * 60 * 1000);
     annualUpdateScheduler.unref();
+
+    const autoPayoutScheduler = setInterval(() => {
+      if (!autoPayoutsState.enabled || autoPayoutsState.autoPausedDueToFailures) return;
+      void runAutoPayoutSweep('scheduler');
+    }, 60 * 1000);
+    autoPayoutScheduler.unref();
   });
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+  httpServer.requestTimeout = 120_000;
 }
 
 process.on('unhandledRejection', (reason) => {

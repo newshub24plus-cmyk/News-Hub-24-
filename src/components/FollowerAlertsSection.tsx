@@ -7,7 +7,7 @@ import {
   syncFollowerEmailSubscriptionToFirestore,
   type TargetContinentFirestore
 } from '../lib/firebase';
-import { safeReadJson } from '../lib/safeJson';
+import { apiFetch, safeReadJson } from '../lib/safeJson';
 
 export interface AlertStatusSummary {
   subscriberCount: number;
@@ -74,7 +74,7 @@ export function FollowerAlertsSection({
 
     setSubmitting(true);
     try {
-      const res = await fetch('/api/alerts/subscribe', {
+      const res = await apiFetch('/api/alerts/subscribe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -125,7 +125,7 @@ export function FollowerAlertsSection({
           : ['World', 'Economy'];
 
       try {
-        const netRes = await fetch('/api/continental-network/follow', {
+        const netRes = await apiFetch('/api/continental-network/follow', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

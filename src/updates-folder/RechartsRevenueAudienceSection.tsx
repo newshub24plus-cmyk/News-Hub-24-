@@ -13,7 +13,7 @@ import {
   YAxis
 } from 'recharts';
 import type { CreatorProfileDashboardResponse } from './CreatorProfileDashboardSection';
-import { safeReadJsonOrNull } from '../lib/safeJson';
+import { apiFetch, safeReadJsonOrNull } from '../lib/safeJson';
 
 export interface RechartsDailyTrendPoint {
   date: string;
@@ -141,7 +141,7 @@ export function RechartsRevenueAudienceSection({
   const fetchTrends = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/analytics/revenue-watch-trends', { cache: 'no-store' });
+      const res = await apiFetch('/api/analytics/revenue-watch-trends', { cache: 'no-store' });
       const json = await safeReadJsonOrNull<RechartsRevenueAudienceResponse>(res);
       if (json) {
         setData(json);

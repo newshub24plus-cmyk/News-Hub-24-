@@ -4,7 +4,7 @@ import type { NewsArticle } from '../data/newsData';
 import type { CreatorProfileDashboardResponse } from './CreatorProfileDashboardSection';
 import { D3RevenueWatchTrendChart } from './D3RevenueWatchTrendChart';
 import { RechartsRevenueAudienceSection } from './RechartsRevenueAudienceSection';
-import { safeReadJson } from '../lib/safeJson';
+import { apiFetch, safeReadJson } from '../lib/safeJson';
 
 export type AnalyticsTimeframe = 'day' | 'week' | 'month' | 'annual';
 
@@ -122,7 +122,7 @@ export function PerformanceDashboardSection({
     setExportStatus(null);
 
     try {
-      const response = await fetch('/api/analytics', {
+      const response = await apiFetch('/api/analytics', {
         method: 'GET',
         headers: { Accept: 'application/json' },
         cache: 'no-store'

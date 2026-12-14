@@ -1,6 +1,6 @@
 import { Check, Copy, Download, ExternalLink, Globe, RefreshCw, ShieldCheck } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
-import { safeReadJson } from '../lib/safeJson';
+import { apiFetch, safeReadJson } from '../lib/safeJson';
 
 export interface DomainConfigState {
   primaryDomain: string;
@@ -70,7 +70,7 @@ export function OfficialDomainSection({
     setSaveFeedback(null);
     setSaving(true);
     try {
-      const res = await fetch('/api/domain-config', {
+      const res = await apiFetch('/api/domain-config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ domain: domainInput.trim() })
@@ -94,7 +94,7 @@ export function OfficialDomainSection({
   const handleVerifyDns = async () => {
     setVerifyingDns(true);
     try {
-      const res = await fetch('/api/domain-config/verify-dns', { method: 'POST' });
+      const res = await apiFetch('/api/domain-config/verify-dns', { method: 'POST' });
       const payload = await safeReadJson<DnsVerificationResult>(res);
       setDnsResult(payload);
     } catch {

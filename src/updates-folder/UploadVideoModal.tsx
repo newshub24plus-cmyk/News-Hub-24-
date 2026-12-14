@@ -7,7 +7,7 @@ import {
   type VideoReelItem
 } from '../data/newsData';
 import type { RevenueEngineResponse } from './VideoReelsHubSection';
-import { safeReadJson } from '../lib/safeJson';
+import { apiFetch, safeReadJson } from '../lib/safeJson';
 
 interface UploadVideoModalProps {
   isOpen: boolean;
@@ -98,7 +98,7 @@ export function UploadVideoModal({ isOpen, onClose, onUploaded }: UploadVideoMod
       abortRef.current.abort();
     }
     if (activeUploadIdRef.current) {
-      await fetch(`/api/videos/upload/${encodeURIComponent(activeUploadIdRef.current)}`, {
+      await apiFetch(`/api/videos/upload/${encodeURIComponent(activeUploadIdRef.current)}`, {
         method: 'DELETE'
       }).catch(() => {});
       activeUploadIdRef.current = null;
@@ -129,7 +129,7 @@ export function UploadVideoModal({ isOpen, onClose, onUploaded }: UploadVideoMod
 
     try {
       // 1. Initialize unlimited chunked session (no file-size limit)
-      const initRes = await fetch('/api/videos/upload/init', {
+      const initRes = await apiFetch('/api/videos/upload/init', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
@@ -162,7 +162,7 @@ export function UploadVideoModal({ isOpen, onClose, onUploaded }: UploadVideoMod
         const end = Math.min(selectedFile.size, offset + chunkSize);
         const slice = selectedFile.slice(offset, end);
 
-        const chunkRes = await fetch(
+        const chunkRes = await apiFetch(
           `/api/videos/upload/${encodeURIComponent(uploadId)}/chunk?offset=${offset}`,
           {
             method: 'PUT',
@@ -184,7 +184,7 @@ export function UploadVideoModal({ isOpen, onClose, onUploaded }: UploadVideoMod
       }
 
       // 3. Finalize video into monetized Video Hub
-      const completeRes = await fetch(
+      const completeRes = await apiFetch(
         `/api/videos/upload/${encodeURIComponent(uploadId)}/complete`,
         {
           method: 'POST',

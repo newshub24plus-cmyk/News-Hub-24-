@@ -16,7 +16,9 @@ import {
   ThumbsUp,
   X
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { AccountAuthPage, type AccountAuthMode } from './components/AccountAuthPage';
 import { ArticleModal } from './components/ArticleModal';
 import { AuthorProfileDrawer, type SelectedAuthorTarget } from './components/AuthorProfileDrawer';
 import { BreakingNewsBanner } from './components/BreakingNewsBanner';
@@ -91,7 +93,16 @@ import {
   syncPostReactionToFirestore,
   type GlobalSeoSettings
 } from './lib/firebase';
-import { safeReadJson, safeReadJsonOrNull } from './lib/safeJson';
+import {
+  apiFetch,
+  getServerWakeState,
+  safeReadJson,
+  safeReadJsonOrNull,
+  startClientKeepWarmHeartbeat,
+  subscribeServerWakeState,
+  waitForLiveServerJsonReady,
+  type ServerWakeState
+} from './lib/safeJson';
 import {
   APK_RELEASE_HISTORY,
   ARTICLE_CATALOGS,
@@ -141,6 +152,13 @@ const UPDATES_HASH_TARGETS = new Set([
   'agency'
 ]);
 
+const ACCOUNT_HASH_TO_MODE: Record<string, AccountAuthMode> = {
+  login: 'login',
+  signup: 'signup',
+  logout: 'logout',
+  account: 'login'
+};
+
 type CatalogTab = NewsCategory | 'Saved';
 
 const CATEGORIES: CatalogTab[] = ['All', 'Saved', ...ARTICLE_CATALOGS];
@@ -182,14 +200,38 @@ export default function App() {
     return 'light';
   });
 
-  const [activeView, setActiveView] = useState<'stories' | 'updates'>(() => {
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(auth.currentUser);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [lastLoggedOutReceipt, setLastLoggedOutReceipt] = useState<{
+    signedOutAt: string;
+    previousEmail?: string | null;
+  } | null>(null);
+  const prevAuthUidRef = useRef<string | null>(auth.currentUser?.uid ?? null);
+
+  const [activeView, setActiveView] = useState<'stories' | 'updates' | 'account'>(() => {
     if (typeof window === 'undefined') return 'stories';
     const params = new URLSearchParams(window.location.search);
-    const cleanHash = window.location.hash.replace(/^#/, '');
+    const cleanHash = window.location.hash.replace(/^#/, '').toLowerCase();
+    if (params.get('view') === 'account' || cleanHash in ACCOUNT_HASH_TO_MODE) {
+      return 'account';
+    }
     if (params.get('view') === 'updates' || Boolean(params.get('reel')) || UPDATES_HASH_TARGETS.has(cleanHash)) {
       return 'updates';
     }
     return 'stories';
+  });
+  const [accountMode, setAccountMode] = useState<AccountAuthMode>(() => {
+    if (typeof window === 'undefined') return 'login';
+    const params = new URLSearchParams(window.location.search);
+    const cleanHash = window.location.hash.replace(/^#/, '').toLowerCase();
+    if (cleanHash in ACCOUNT_HASH_TO_MODE) {
+      return ACCOUNT_HASH_TO_MODE[cleanHash];
+    }
+    const modeParam = params.get('mode')?.toLowerCase();
+    if (modeParam === 'signup' || modeParam === 'logout' || modeParam === 'login') {
+      return modeParam;
+    }
+    return 'login';
   });
   const [pendingUpdatesHash, setPendingUpdatesHash] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
@@ -223,6 +265,7 @@ export default function App() {
   const [uploadVideoModalOpen, setUploadVideoModalOpen] = useState<boolean>(false);
   const [featuredReelId, setFeaturedReelId] = useState<string | null>(null);
   const [publishNotice, setPublishNotice] = useState<string | null>(null);
+  const [serverWakeState, setServerWakeState] = useState<ServerWakeState>(() => getServerWakeState());
 
   const [apkInfo, setApkInfo] = useState<ApkInfoResponse>(FALLBACK_APK_INFO);
   const [apkInfoLoading, setApkInfoLoading] = useState<boolean>(true);
@@ -327,7 +370,7 @@ export default function App() {
 
   const refreshAnalytics = () => {
     setTrendsRefreshKey((k) => k + 1);
-    fetch('/api/analytics')
+    apiFetch('/api/analytics')
       .then((res) => (res.ok ? safeReadJson<AnalyticsResponse>(res) : Promise.reject(new Error('Failed to load analytics'))))
       .then((data: AnalyticsResponse) => {
         setAnalytics(data);
@@ -339,7 +382,7 @@ export default function App() {
   };
 
   const refreshOwnerPayouts = useCallback(() => {
-    fetch('/api/owner/payouts')
+    apiFetch('/api/owner/payouts')
       .then((res) => (res.ok ? safeReadJsonOrNull<OwnerPayoutsResponse>(res) : null))
       .then((data: OwnerPayoutsResponse | null) => {
         if (data) setOwnerPayouts(data);
@@ -350,7 +393,7 @@ export default function App() {
   }, []);
 
   const refreshRewardsSummary = useCallback(() => {
-    fetch('/api/rewards/summary')
+    apiFetch('/api/rewards/summary')
       .then((res) => (res.ok ? safeReadJsonOrNull<RewardsSummaryResponse>(res) : null))
       .then((data: RewardsSummaryResponse | null) => {
         if (data) setRewardsData(data);
@@ -361,7 +404,7 @@ export default function App() {
   }, []);
 
   const refreshNotifications = useCallback(() => {
-    fetch('/api/notifications')
+    apiFetch('/api/notifications')
       .then((res) => (res.ok ? safeReadJsonOrNull<NotificationsStateResponse>(res) : null))
       .then((data: NotificationsStateResponse | null) => {
         if (data) setNotificationsState(data);
@@ -373,7 +416,7 @@ export default function App() {
 
   const refreshSearchVisibilityAudit = useCallback(async () => {
     try {
-      const res = await fetch('/api/search-visibility-audit');
+      const res = await apiFetch('/api/search-visibility-audit');
       if (!res.ok) return;
       const data = await safeReadJsonOrNull<SearchVisibilityAuditResponse>(res);
       if (data) setSearchVisibilityAudit(data);
@@ -384,7 +427,7 @@ export default function App() {
 
   const refreshCommunityState = useCallback(async () => {
     try {
-      const res = await fetch('/api/community/state');
+      const res = await apiFetch('/api/community/state');
       if (!res.ok) return;
       const data = await safeReadJsonOrNull<CommunitySnapshotResponse>(res);
       if (data) setCommunityState(data);
@@ -395,7 +438,7 @@ export default function App() {
 
   const refreshContinentalNetwork = useCallback(async () => {
     try {
-      const res = await fetch('/api/continental-network/status');
+      const res = await apiFetch('/api/continental-network/status');
       if (!res.ok) return;
       const data = await safeReadJsonOrNull<ContinentalNetworkStatusResponse>(res);
       if (data) setContinentalNetwork(data);
@@ -406,7 +449,7 @@ export default function App() {
 
   const refreshDeployStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/deploy/status');
+      const res = await apiFetch('/api/deploy/status');
       if (!res.ok) return;
       const data = await safeReadJsonOrNull<DeployStatusResponse>(res);
       if (data) setDeployStatus(data);
@@ -416,7 +459,7 @@ export default function App() {
   }, []);
 
   const refreshEmailAlertsOverview = useCallback(() => {
-    fetch('/api/alerts/status')
+    apiFetch('/api/alerts/status')
       .then((res) => (res.ok ? safeReadJsonOrNull<EmailAlertsOverview>(res) : null))
       .then((data: EmailAlertsOverview | null) => {
         if (data) setEmailAlertsOverview(data);
@@ -427,7 +470,7 @@ export default function App() {
   }, []);
 
   const refreshCreatorProfile = useCallback(() => {
-    fetch('/api/creator/profile-dashboard')
+    apiFetch('/api/creator/profile-dashboard')
       .then((res) => (res.ok ? safeReadJsonOrNull<CreatorProfileDashboardResponse>(res) : null))
       .then((data: CreatorProfileDashboardResponse | null) => {
         if (data) setCreatorProfile(data);
@@ -440,7 +483,7 @@ export default function App() {
 
   const refreshCommercialPublic = useCallback(async () => {
     try {
-      const res = await fetch('/api/commercials/public');
+      const res = await apiFetch('/api/commercials/public');
       if (!res.ok) return;
       const data = await safeReadJsonOrNull<PublicCommercialData>(res);
       if (data) setCommercialData(data);
@@ -480,111 +523,132 @@ export default function App() {
   }, [liveToastNotification]);
 
   useEffect(() => {
-    fetch('/api/notifications')
+    let cancelled = false;
+    let es: EventSource | null = null;
+
+    apiFetch('/api/notifications')
       .then((res) => (res.ok ? safeReadJsonOrNull<NotificationsStateResponse>(res) : null))
       .then((data: NotificationsStateResponse | null) => {
-        if (data) setNotificationsState(data);
+        if (!cancelled && data) setNotificationsState(data);
       })
       .catch(() => {
         // Ignore non-fatal initial load error
       });
 
-    if (typeof EventSource === 'undefined') return;
-    const es = new EventSource('/api/notifications/stream');
+    const stopKeepWarm = startClientKeepWarmHeartbeat(45_000);
+    const stopWakeSub = subscribeServerWakeState((next) => {
+      if (!cancelled) setServerWakeState(next);
+    });
 
-    es.onopen = () => {
-      setSseConnected(true);
-    };
+    if (typeof EventSource === 'undefined') {
+      return () => {
+        cancelled = true;
+        stopKeepWarm();
+        stopWakeSub();
+      };
+    }
 
-    es.addEventListener('init', (event) => {
-      try {
-        const data = JSON.parse((event as MessageEvent<string>).data) as NotificationsStateResponse;
-        setNotificationsState(data);
+    void waitForLiveServerJsonReady(25_000).then((wake) => {
+      if (cancelled || !wake.ready) return;
+      es = new EventSource('/api/notifications/stream');
+
+      es.onopen = () => {
         setSseConnected(true);
-      } catch {
-        // Ignore malformed init frame
-      }
-    });
+      };
 
-    es.addEventListener('sync', (event) => {
-      try {
-        const data = JSON.parse((event as MessageEvent<string>).data) as NotificationsStateResponse;
-        setNotificationsState(data);
-      } catch {
-        // Ignore malformed sync frame
-      }
-    });
+      es.addEventListener('init', (event) => {
+        try {
+          const data = JSON.parse((event as MessageEvent<string>).data) as NotificationsStateResponse;
+          setNotificationsState(data);
+          setSseConnected(true);
+        } catch {
+          // Ignore malformed init frame
+        }
+      });
 
-    es.addEventListener('notification', (event) => {
-      try {
-        const payload = JSON.parse((event as MessageEvent<string>).data) as {
-          notification: CreatorNotificationItem;
-          unreadCount: number;
-          metrics: NotificationsStateResponse['metrics'];
-        };
-        const incoming = payload.notification;
-        setNotificationsState((prev) => {
-          if (!prev) return prev;
-          const exists = prev.notifications.some((n) => n.id === incoming.id);
-          const nextList = exists
-            ? prev.notifications.map((n) => (n.id === incoming.id ? incoming : n))
-            : [incoming, ...prev.notifications].slice(0, 80);
-          return {
-            ...prev,
-            notifications: nextList,
-            unreadCount: payload.unreadCount,
-            metrics: payload.metrics
+      es.addEventListener('sync', (event) => {
+        try {
+          const data = JSON.parse((event as MessageEvent<string>).data) as NotificationsStateResponse;
+          setNotificationsState(data);
+        } catch {
+          // Ignore malformed sync frame
+        }
+      });
+
+      es.addEventListener('notification', (event) => {
+        try {
+          const payload = JSON.parse((event as MessageEvent<string>).data) as {
+            notification: CreatorNotificationItem;
+            unreadCount: number;
+            metrics: NotificationsStateResponse['metrics'];
           };
-        });
-        setLiveToastNotification(incoming);
+          const incoming = payload.notification;
+          setNotificationsState((prev) => {
+            if (!prev) return prev;
+            const exists = prev.notifications.some((n) => n.id === incoming.id);
+            const nextList = exists
+              ? prev.notifications.map((n) => (n.id === incoming.id ? incoming : n))
+              : [incoming, ...prev.notifications].slice(0, 80);
+            return {
+              ...prev,
+              notifications: nextList,
+              unreadCount: payload.unreadCount,
+              metrics: payload.metrics
+            };
+          });
+          setLiveToastNotification(incoming);
 
-        if (
-          typeof window !== 'undefined' &&
-          'Notification' in window &&
-          Notification.permission === 'granted' &&
-          localStorage.getItem('nh24-browser-notify') === 'true'
-        ) {
-          try {
-            new Notification(incoming.title, {
-              body: incoming.message,
-              tag: incoming.id
-            });
-          } catch {
-            // Ignore browser notification failure
+          if (
+            typeof window !== 'undefined' &&
+            'Notification' in window &&
+            Notification.permission === 'granted' &&
+            localStorage.getItem('nh24-browser-notify') === 'true'
+          ) {
+            try {
+              new Notification(incoming.title, {
+                body: incoming.message,
+                tag: incoming.id
+              });
+            } catch {
+              // Ignore browser notification failure
+            }
           }
-        }
 
-        if (auth.currentUser?.emailVerified) {
-          void syncCreatorNotificationToFirestore(auth.currentUser, {
-            id: incoming.id,
-            type: incoming.type,
-            title: incoming.title,
-            message: incoming.message,
-            metricDate: incoming.metricDate,
-            actualAmountUsd: incoming.actualAmountUsd,
-            thresholdUsd: incoming.thresholdUsd,
-            verifiedRealFunds: incoming.verifiedRealFunds,
-            referenceId: incoming.referenceId,
-            read: incoming.read
-          }).catch(() => {});
+          if (auth.currentUser?.emailVerified) {
+            void syncCreatorNotificationToFirestore(auth.currentUser, {
+              id: incoming.id,
+              type: incoming.type,
+              title: incoming.title,
+              message: incoming.message,
+              metricDate: incoming.metricDate,
+              actualAmountUsd: incoming.actualAmountUsd,
+              thresholdUsd: incoming.thresholdUsd,
+              verifiedRealFunds: incoming.verifiedRealFunds,
+              referenceId: incoming.referenceId,
+              read: incoming.read
+            }).catch(() => {});
+          }
+        } catch {
+          // Ignore malformed notification frame
         }
-      } catch {
-        // Ignore malformed notification frame
-      }
+      });
+
+      es.onerror = () => {
+        setSseConnected(false);
+      };
     });
-
-    es.onerror = () => {
-      setSseConnected(false);
-    };
 
     return () => {
-      es.close();
+      cancelled = true;
+      stopKeepWarm();
+      stopWakeSub();
+      es?.close();
       setSseConnected(false);
     };
   }, []);
 
   const handleMarkNotificationRead = useCallback(async (id: string, read: boolean) => {
-    const res = await fetch(`/api/notifications/${encodeURIComponent(id)}/read`, {
+    const res = await apiFetch(`/api/notifications/${encodeURIComponent(id)}/read`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ read })
@@ -616,7 +680,7 @@ export default function App() {
   }, []);
 
   const handleMarkAllNotificationsRead = useCallback(async () => {
-    const res = await fetch('/api/notifications/mark-all-read', { method: 'POST' });
+    const res = await apiFetch('/api/notifications/mark-all-read', { method: 'POST' });
     if (res.ok) {
       const payload = await safeReadJsonOrNull<NotificationsStateResponse>(res);
       if (payload) setNotificationsState(payload);
@@ -624,7 +688,7 @@ export default function App() {
   }, []);
 
   const handleClearReadNotifications = useCallback(async () => {
-    const res = await fetch('/api/notifications/clear', { method: 'DELETE' });
+    const res = await apiFetch('/api/notifications/clear', { method: 'DELETE' });
     if (res.ok) {
       const payload = await safeReadJsonOrNull<NotificationsStateResponse>(res);
       if (payload) setNotificationsState(payload);
@@ -638,7 +702,7 @@ export default function App() {
       notifyOnWithdrawalProcessed: boolean;
       notifyOnVerifiedSettlement: boolean;
     }) => {
-      const res = await fetch('/api/notifications/settings', {
+      const res = await apiFetch('/api/notifications/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(next)
@@ -700,6 +764,31 @@ export default function App() {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   };
 
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+      const wasSignedOut = prevAuthUidRef.current === null;
+      prevAuthUidRef.current = nextUser?.uid ?? null;
+      setFirebaseUser(nextUser);
+      setAuthReady(true);
+      if (nextUser) {
+        setLastLoggedOutReceipt(null);
+        if (wasSignedOut && typeof window !== 'undefined') {
+          const cleanHash = window.location.hash.replace(/^#/, '').toLowerCase();
+          const params = new URLSearchParams(window.location.search);
+          if (cleanHash in ACCOUNT_HASH_TO_MODE || params.get('view') === 'account') {
+            setActiveView('stories');
+            const url = new URL(window.location.href);
+            url.searchParams.delete('view');
+            url.searchParams.delete('mode');
+            url.hash = '';
+            window.history.replaceState({}, '', url.toString());
+          }
+        }
+      }
+    });
+    return unsubscribe;
+  }, []);
+
   const openUpdatesFolder = useCallback((hash?: string) => {
     setActiveView('updates');
     setMobileMenuOpen(false);
@@ -708,6 +797,7 @@ export default function App() {
     if (typeof window !== 'undefined') {
       const url = new URL(window.location.href);
       url.searchParams.set('view', 'updates');
+      url.searchParams.delete('mode');
       if (cleanHash) {
         url.hash = `#${cleanHash}`;
       } else {
@@ -720,6 +810,21 @@ export default function App() {
     }
   }, []);
 
+  const openAccountPage = useCallback((mode: AccountAuthMode = 'login') => {
+    setActiveView('account');
+    setAccountMode(mode);
+    setMobileMenuOpen(false);
+    setPendingUpdatesHash(null);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.set('view', 'account');
+      url.searchParams.set('mode', mode);
+      url.hash = `#${mode}`;
+      window.history.replaceState({}, '', url.toString());
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, []);
+
   const openStoriesFrontPage = useCallback((storySectionHash?: string) => {
     setActiveView('stories');
     setMobileMenuOpen(false);
@@ -727,6 +832,7 @@ export default function App() {
     if (typeof window !== 'undefined') {
       const url = new URL(window.location.href);
       url.searchParams.delete('view');
+      url.searchParams.delete('mode');
       url.hash = storySectionHash ? `#${storySectionHash.replace(/^#/, '')}` : '';
       window.history.replaceState({}, '', url.toString());
       if (storySectionHash) {
@@ -743,8 +849,18 @@ export default function App() {
   useEffect(() => {
     const syncRouteFromBrowser = () => {
       const params = new URLSearchParams(window.location.search);
-      const cleanHash = window.location.hash.replace(/^#/, '');
-      if (UPDATES_HASH_TARGETS.has(cleanHash)) {
+      const cleanHash = window.location.hash.replace(/^#/, '').toLowerCase();
+      if (cleanHash in ACCOUNT_HASH_TO_MODE || params.get('view') === 'account') {
+        const modeParam = params.get('mode')?.toLowerCase();
+        const nextMode: AccountAuthMode =
+          cleanHash in ACCOUNT_HASH_TO_MODE
+            ? ACCOUNT_HASH_TO_MODE[cleanHash]
+            : modeParam === 'signup' || modeParam === 'logout'
+              ? modeParam
+              : 'login';
+        setActiveView('account');
+        setAccountMode(nextMode);
+      } else if (UPDATES_HASH_TARGETS.has(cleanHash)) {
         setActiveView('updates');
         setPendingUpdatesHash(cleanHash);
       } else if (params.get('view') === 'updates') {
@@ -809,7 +925,7 @@ export default function App() {
         const dedupeKey = `nh24-ref-tracked:${mappedAttribution}:${storySlug || reelParam || 'home'}`;
         if (!sessionStorage.getItem(dedupeKey)) {
           sessionStorage.setItem(dedupeKey, '1');
-          fetch('/api/revenue-engine/click', {
+          apiFetch('/api/revenue-engine/click', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -893,7 +1009,7 @@ export default function App() {
         : `${window.location.origin}${window.location.pathname}`
     );
 
-    fetch('/api/articles')
+    apiFetch('/api/articles')
       .then((res) => (res.ok ? safeReadJson<{ articles?: NewsArticle[] }>(res) : Promise.reject(new Error('Failed to load articles'))))
       .then((data: { articles?: NewsArticle[] }) => {
         if (Array.isArray(data.articles) && data.articles.length > 0) {
@@ -910,7 +1026,7 @@ export default function App() {
         // Keep static initial articles fallback
       });
 
-    fetch('/api/apk-info')
+    apiFetch('/api/apk-info')
       .then((res) => (res.ok ? safeReadJson<ApkInfoResponse>(res) : Promise.reject(new Error('Failed to load APK info'))))
       .then((data: ApkInfoResponse) => {
         setApkInfo(data);
@@ -920,7 +1036,7 @@ export default function App() {
         setApkInfoLoading(false);
       });
 
-    fetch('/api/search-index-status')
+    apiFetch('/api/search-index-status')
       .then((res) => (res.ok ? safeReadJson<SearchIndexStatusResponse>(res) : Promise.reject(new Error('Failed to load index status'))))
       .then((data: SearchIndexStatusResponse) => {
         setSearchStatus(data);
@@ -929,7 +1045,7 @@ export default function App() {
         // Keep static fallback rendering cleanly
       });
 
-    fetch('/api/base44-link')
+    apiFetch('/api/base44-link')
       .then((res) => (res.ok ? safeReadJson<Base44LinkResponse>(res) : Promise.reject(new Error('Failed to load Base44 link'))))
       .then((data: Base44LinkResponse) => {
         setBase44Link(data);
@@ -940,7 +1056,7 @@ export default function App() {
 
     refreshAnalytics();
 
-    fetch('/api/monetization')
+    apiFetch('/api/monetization')
       .then((res) => (res.ok ? safeReadJson<MonetizationStateResponse>(res) : Promise.reject(new Error('Failed to load monetization state'))))
       .then((data: MonetizationStateResponse) => {
         setMonetization(data);
@@ -949,7 +1065,7 @@ export default function App() {
         // Ignore non-fatal fetch error
       });
 
-    fetch('/api/revenue-engine')
+    apiFetch('/api/revenue-engine')
       .then((res) => (res.ok ? safeReadJson<RevenueEngineResponse>(res) : Promise.reject(new Error('Failed to load revenue engine'))))
       .then((data: RevenueEngineResponse) => {
         setRevenueEngine(data);
@@ -958,7 +1074,7 @@ export default function App() {
         // Ignore non-fatal fetch error
       });
 
-    fetch('/api/platform-thresholds')
+    apiFetch('/api/platform-thresholds')
       .then((res) => (res.ok ? safeReadJson<PlatformThresholdsResponse>(res) : Promise.reject(new Error('Failed to load platform thresholds'))))
       .then((data: PlatformThresholdsResponse) => {
         setPlatformThresholds(data);
@@ -967,7 +1083,7 @@ export default function App() {
         // Ignore non-fatal fetch error
       });
 
-    fetch('/api/domain-config')
+    apiFetch('/api/domain-config')
       .then((res) => (res.ok ? safeReadJson<DomainConfigResponse>(res) : Promise.reject(new Error('Failed to load domain config'))))
       .then((data: DomainConfigResponse) => {
         setDomainConfig(data);
@@ -986,7 +1102,7 @@ export default function App() {
     void refreshContinentalNetwork();
     void refreshDeployStatus();
 
-    fetch('/api/auto-update/status')
+    apiFetch('/api/auto-update/status')
       .then((res) => (res.ok ? safeReadJsonOrNull<AutoUpdateStatusResponse>(res) : null))
       .then((data: AutoUpdateStatusResponse | null) => {
         if (data?.currentRelease) setAutoUpdateStatus(data);
@@ -996,7 +1112,7 @@ export default function App() {
       });
 
     // Load Dynamic Global SEO Settings (Server + Firestore override if present)
-    fetch('/api/seo-settings')
+    apiFetch('/api/seo-settings')
       .then((res) => (res.ok ? safeReadJsonOrNull<{ settings?: GlobalSeoSettings }>(res) : null))
       .then((data: { settings?: GlobalSeoSettings } | null) => {
         if (data?.settings) {
@@ -1018,7 +1134,7 @@ export default function App() {
       });
 
     // Load Front-Page Updates Database summary (Express + Firestore)
-    fetch('/api/frontpage-updates')
+    apiFetch('/api/frontpage-updates')
       .then((res) => (res.ok ? safeReadJsonOrNull<{ count?: number }>(res) : null))
       .then((data: { count?: number } | null) => {
         if (typeof data?.count === 'number') {
@@ -1047,7 +1163,7 @@ export default function App() {
     const flwTxId = urlParams.get('transaction_id');
 
     if (commercialOrderId && flwStatus !== 'cancelled') {
-      fetch('/api/commercials/orders/verify', {
+      apiFetch('/api/commercials/orders/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1083,7 +1199,7 @@ export default function App() {
           window.history.replaceState({}, '', cleanUrl);
         });
     } else if (stripeSessionId) {
-      fetch('/api/monetization/stripe/verify-session', {
+      apiFetch('/api/monetization/stripe/verify-session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId: stripeSessionId })
@@ -1115,7 +1231,7 @@ export default function App() {
           window.history.replaceState({}, '', cleanUrl);
         });
     } else if (flwGateway === 'flutterwave' && flwTxId && flwStatus === 'successful') {
-      fetch('/api/monetization/flutterwave/verify', {
+      apiFetch('/api/monetization/flutterwave/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ transactionId: flwTxId })
@@ -1148,7 +1264,7 @@ export default function App() {
         });
     } else if (flwGateway === 'paystack' && (urlParams.get('reference') || urlParams.get('trxref'))) {
       const psRef = urlParams.get('reference') || urlParams.get('trxref') || '';
-      fetch('/api/monetization/paystack/verify', {
+      apiFetch('/api/monetization/paystack/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reference: psRef })
@@ -1199,7 +1315,7 @@ export default function App() {
     }
     const unsubscribeToken = urlParams.get('unsubscribe');
     if (unsubscribeToken && unsubscribeToken !== 'manage') {
-      fetch(`/api/alerts/unsubscribe?token=${encodeURIComponent(unsubscribeToken)}`)
+      apiFetch(`/api/alerts/unsubscribe?token=${encodeURIComponent(unsubscribeToken)}`)
         .then((res) => safeReadJson<{ message?: string; error?: string }>(res))
         .then((payload: { message?: string; error?: string }) => {
           setUnsubscribeBanner(payload.message || payload.error || 'Updated email alert preferences.');
@@ -1231,7 +1347,7 @@ export default function App() {
     }
     const slug = selectedContinent.toLowerCase();
     let cancelled = false;
-    fetch(`/api/continental-network/feed/${encodeURIComponent(slug)}?track=1`)
+    apiFetch(`/api/continental-network/feed/${encodeURIComponent(slug)}?track=1`)
       .then((res) => (res.ok ? safeReadJsonOrNull<{ stories?: ContinentalRankedStory[] }>(res) : null))
       .then((data: { stories?: ContinentalRankedStory[] } | null) => {
         if (!cancelled && Array.isArray(data?.stories)) {
@@ -1308,7 +1424,7 @@ export default function App() {
       targetLabel?: string
     ): Promise<RevenueEventItem | null> => {
       try {
-        const res = await fetch('/api/revenue-engine/click', {
+        const res = await apiFetch('/api/revenue-engine/click', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1350,7 +1466,7 @@ export default function App() {
       milestone: 'qualified_view' | 'watch_slice' | 'instream_ad_complete'
     ): Promise<RevenueEventItem | null> => {
       try {
-        const res = await fetch('/api/revenue-engine/video-watch', {
+        const res = await apiFetch('/api/revenue-engine/video-watch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1388,7 +1504,7 @@ export default function App() {
 
   const handleReadingEngage = useCallback(
     (articleId: string, seconds: number) => {
-      fetch('/api/rewards/accrue', {
+      apiFetch('/api/rewards/accrue', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ type: 'article_read', articleId, seconds })
@@ -1420,7 +1536,7 @@ export default function App() {
     updateCanonicalUrl(url.toString());
     document.title = `${article.title} – News Hub 24+.com`;
 
-    fetch(`/api/articles/${encodeURIComponent(article.id)}/view`, { method: 'POST' })
+    apiFetch(`/api/articles/${encodeURIComponent(article.id)}/view`, { method: 'POST' })
       .then((res) => (res.ok ? safeReadJsonOrNull<{ id?: string; views?: number }>(res) : null))
       .then((data: { id?: string; views?: number } | null) => {
         if (data && typeof data.views === 'number') {
@@ -1438,7 +1554,7 @@ export default function App() {
       });
 
     if (selectedContinent !== 'All') {
-      fetch('/api/continental-network/engage', {
+      apiFetch('/api/continental-network/engage', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1462,7 +1578,7 @@ export default function App() {
 
     const activeBoost = activeBoostByArticleId.get(article.id);
     if (activeBoost) {
-      fetch(`/api/trending-boosts/${encodeURIComponent(activeBoost.id)}/click`, { method: 'POST' })
+      apiFetch(`/api/trending-boosts/${encodeURIComponent(activeBoost.id)}/click`, { method: 'POST' })
         .then((res) => (res.ok ? safeReadJsonOrNull<{ trendingBoosts?: TrendingAdBoost[] }>(res) : null))
         .then((data: { trendingBoosts?: TrendingAdBoost[] } | null) => {
           if (data?.trendingBoosts) {
@@ -1549,7 +1665,7 @@ export default function App() {
   const handleReactToArticle = async (articleId: string, reactionType: PostReactionKind) => {
     try {
       const currentUser = auth.currentUser;
-      const res = await fetch(`/api/articles/${encodeURIComponent(articleId)}/react`, {
+      const res = await apiFetch(`/api/articles/${encodeURIComponent(articleId)}/react`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1585,7 +1701,7 @@ export default function App() {
   const handleSyndicateArticleAcrossPlatforms = async (article: NewsArticle) => {
     try {
       const currentUser = auth.currentUser;
-      const res = await fetch(`/api/articles/${encodeURIComponent(article.id)}/publish-across-platforms`, {
+      const res = await apiFetch(`/api/articles/${encodeURIComponent(article.id)}/publish-across-platforms`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1733,7 +1849,7 @@ export default function App() {
 
   const handleDeleteUploadedVideo = async (videoId: string) => {
     try {
-      const res = await fetch(`/api/videos/${encodeURIComponent(videoId)}`, {
+      const res = await apiFetch(`/api/videos/${encodeURIComponent(videoId)}`, {
         method: 'DELETE'
       });
       if (!res.ok) return;
@@ -1905,7 +2021,7 @@ export default function App() {
     setSubmittingSearchEngines(true);
     setSearchSubmitError(null);
     try {
-      const res = await fetch('/api/submit-search-engines', { method: 'POST' });
+      const res = await apiFetch('/api/submit-search-engines', { method: 'POST' });
       const data = await safeReadJson<SearchSubmitResponse>(res);
       if (!res.ok) {
         throw new Error('Failed to submit search engine broadcast.');
@@ -1940,7 +2056,7 @@ export default function App() {
 
     setFormSubmitting(true);
     try {
-      const res = await fetch('/api/press-inquiry', {
+      const res = await apiFetch('/api/press-inquiry', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1979,7 +2095,7 @@ export default function App() {
     }
     setAlertSubmitting(true);
     try {
-      const res = await fetch('/api/alerts/subscribe', {
+      const res = await apiFetch('/api/alerts/subscribe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: alertEmail.trim(), catalog: alertCatalog })
@@ -2001,6 +2117,99 @@ export default function App() {
       setAlertSubmitting(false);
     }
   };
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#FBF9F5] dark:bg-[#0D0D0C] text-[#141413] dark:text-[#F5F3EE] flex flex-col">
+        <header className="border-b border-[#E5E2DC] dark:border-[#2C2A26]">
+          <div className="max-w-7xl mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-8">
+            <span className="font-serif text-xl sm:text-2xl font-bold tracking-tight text-[#141413] dark:text-[#F5F3EE]">
+              News Hub 24+
+            </span>
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+              className="inline-flex items-center justify-center gap-1.5 h-9 px-2.5 text-xs font-medium text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#1C1B19] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md"
+            >
+              {theme === 'dark' ? <Sun className="w-3.5 h-3.5 text-[#FBBF24]" /> : <Moon className="w-3.5 h-3.5 text-[#44403C]" />}
+              <span className="hidden sm:inline">{theme === 'dark' ? 'Light' : 'Dark'}</span>
+            </button>
+          </div>
+        </header>
+        <main className="flex-1 flex items-center justify-center px-4 py-16">
+          <div className="max-w-md w-full p-8 bg-white dark:bg-[#171715] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md text-center space-y-2">
+            <p className="font-serif text-xl font-bold text-[#141413] dark:text-[#F5F3EE]">
+              Verifying Active Session
+            </p>
+            <p className="text-xs text-[#57534E] dark:text-[#A8A29E]">
+              Checking authentication credentials before opening News Hub 24+…
+            </p>
+          </div>
+        </main>
+        <OfflineIndicator />
+      </div>
+    );
+  }
+
+  if (!firebaseUser) {
+    return (
+      <div id="top" className="min-h-screen bg-[#FBF9F5] dark:bg-[#0D0D0C] text-[#141413] dark:text-[#F5F3EE] transition-colors duration-150 flex flex-col">
+        <header className="sticky top-0 z-40 bg-[#FBF9F5]/95 dark:bg-[#0D0D0C]/95 backdrop-blur-sm border-b border-[#E5E2DC] dark:border-[#2C2A26]">
+          <div className="max-w-7xl mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-8">
+            <span className="font-serif text-xl sm:text-2xl font-bold tracking-tight text-[#141413] dark:text-[#F5F3EE] whitespace-nowrap shrink-0">
+              News Hub 24+
+            </span>
+
+            <span className="hidden sm:inline text-xs font-mono text-[#57534E] dark:text-[#A8A29E] truncate">
+              {domainConfig?.config.primaryDomain ?? 'newshub24plus.com'} · Sign-In Dashboard
+            </span>
+
+            <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={toggleTheme}
+                aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+                aria-pressed={theme === 'dark'}
+                className="inline-flex items-center justify-center gap-1.5 h-9 px-2.5 text-xs font-medium text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#1C1B19] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:bg-[#F5F2EB] dark:hover:bg-[#262420] transition-colors whitespace-nowrap shrink-0"
+              >
+                {theme === 'dark' ? (
+                  <>
+                    <Sun className="w-3.5 h-3.5 text-[#FBBF24]" />
+                    <span className="hidden sm:inline">Light</span>
+                  </>
+                ) : (
+                  <>
+                    <Moon className="w-3.5 h-3.5 text-[#44403C]" />
+                    <span className="hidden sm:inline">Dark</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <main className="flex-1">
+          <AccountAuthPage
+            user={null}
+            authReady={authReady}
+            initialMode={accountMode === 'signup' ? 'signup' : accountMode === 'logout' ? 'logout' : 'login'}
+            primaryDomain={domainConfig?.config.primaryDomain ?? 'newshub24plus.com'}
+            requireAuthGate={true}
+            externalLoggedOutReceipt={lastLoggedOutReceipt}
+            onLoggedOut={(receipt) => setLastLoggedOutReceipt(receipt)}
+            onBackToStories={() => {}}
+            onOpenUpdatesWallet={() => {}}
+            onModeChanged={(nextMode) => {
+              setAccountMode(nextMode);
+            }}
+          />
+        </main>
+
+        <OfflineIndicator />
+      </div>
+    );
+  }
 
   return (
     <div id="top" className="min-h-screen bg-[#FBF9F5] dark:bg-[#0D0D0C] text-[#141413] dark:text-[#F5F3EE] transition-colors duration-150">
@@ -2060,7 +2269,7 @@ export default function App() {
                 e.preventDefault();
                 openStoriesFrontPage('business-model');
               }}
-              className="hover:text-[#991B1B] dark:hover:text-[#F87171] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+              className="hidden xl:inline-block hover:text-[#991B1B] dark:hover:text-[#F87171] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
               Commercial &amp; Model
             </a>
@@ -2070,7 +2279,7 @@ export default function App() {
                 e.preventDefault();
                 openStoriesFrontPage('investigations');
               }}
-              className="hover:text-[#141413] dark:hover:text-[#F5F3EE] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+              className="hidden xl:inline-block hover:text-[#141413] dark:hover:text-[#F5F3EE] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
               Investigations
             </a>
@@ -2080,7 +2289,7 @@ export default function App() {
                 e.preventDefault();
                 openStoriesFrontPage('follow-alerts');
               }}
-              className="hover:text-[#991B1B] dark:hover:text-[#F87171] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+              className="hidden xl:inline-block hover:text-[#991B1B] dark:hover:text-[#F87171] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
               Alerts
             </a>
@@ -2100,6 +2309,15 @@ export default function App() {
             >
               <FolderOpen className="w-3.5 h-3.5" />
               <span>Updates</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openAccountPage(firebaseUser ? 'logout' : 'login')}
+              className={`hover:text-[#991B1B] dark:hover:text-[#F87171] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 ${
+                activeView === 'account' ? 'font-semibold text-[#991B1B] dark:text-[#F87171] underline' : ''
+              }`}
+            >
+              {firebaseUser ? 'Account · Log Out' : 'Log In / Sign Up'}
             </button>
           </nav>
 
@@ -2233,16 +2451,66 @@ export default function App() {
               <FolderOpen className="w-4 h-4" />
               <span>Open Separate Updates Folder</span>
             </button>
+            <div className="pt-2 border-t border-[#E5E2DC] dark:border-[#2C2A26] flex items-center gap-4">
+              {firebaseUser ? (
+                <button
+                  type="button"
+                  onClick={() => openAccountPage('logout')}
+                  className="py-1.5 text-left font-semibold text-[#991B1B] dark:text-[#F87171]"
+                >
+                  Account &amp; Log Out ({firebaseUser.email ?? 'Member'})
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => openAccountPage('login')}
+                    className="py-1.5 text-left font-semibold text-[#141413] dark:text-[#F5F3EE]"
+                  >
+                    Log In
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openAccountPage('signup')}
+                    className="py-1.5 text-left font-semibold text-[#991B1B] dark:text-[#F87171]"
+                  >
+                    Sign Up
+                  </button>
+                </>
+              )}
+            </div>
           </nav>
         )}
       </header>
+
+      {serverWakeState.booting && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="border-b border-[#FDE68A] dark:border-[#78350F] bg-[#FFFBEB] dark:bg-[#1F1809] px-4 sm:px-8 py-2 text-xs font-mono text-[#92400E] dark:text-[#FCD34D]"
+        >
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
+            <span>
+              Waking live server · Retry attempt {serverWakeState.attempt}
+              {serverWakeState.delayMs ? ` (backoff ${serverWakeState.delayMs}ms)` : ''}
+              {serverWakeState.reason ? ` · ${serverWakeState.reason}` : ''}
+            </span>
+            <span>Auto-retrying JSON connection…</span>
+          </div>
+        </div>
+      )}
 
       {/* Clean Stories Edition Ribbon */}
       <div className="border-b border-[#E5E2DC] dark:border-[#2C2A26] bg-[#F5F2EB] dark:bg-[#141413]">
         <div className="max-w-7xl mx-auto px-4 sm:px-8 py-3 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#57534E] dark:text-[#A8A29E]">
             <span className="font-semibold text-[#141413] dark:text-[#F5F3EE]">
-              {domainConfig?.config.primaryDomain ?? 'newshub24plus.com'} · Front Page Stories
+              {domainConfig?.config.primaryDomain ?? 'newshub24plus.com'} ·{' '}
+              {activeView === 'account'
+                ? 'Member Account'
+                : activeView === 'updates'
+                  ? 'Updates & Creator Studio'
+                  : 'Front Page Stories'}
             </span>
             <span aria-hidden="true">·</span>
             <span>Friday, November 13, 2026</span>
@@ -2254,6 +2522,14 @@ export default function App() {
             >
               <FolderOpen className="w-3.5 h-3.5" />
               <span>{activeView === 'updates' ? 'Return to Front Page Stories' : 'Open Updates Folder'}</span>
+            </button>
+            <span aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={() => openAccountPage(firebaseUser ? 'logout' : 'login')}
+              className="font-medium text-[#141413] dark:text-[#F5F3EE] hover:text-[#991B1B] dark:hover:text-[#F87171] underline underline-offset-4"
+            >
+              {firebaseUser ? 'Account · Log Out' : 'Log In / Sign Up'}
             </button>
           </div>
 
@@ -2318,7 +2594,28 @@ export default function App() {
       )}
 
       <main>
-        {activeView === 'updates' ? (
+        {activeView === 'account' ? (
+          <AccountAuthPage
+            user={firebaseUser}
+            authReady={authReady}
+            initialMode={accountMode}
+            primaryDomain={domainConfig?.config.primaryDomain ?? 'newshub24plus.com'}
+            externalLoggedOutReceipt={lastLoggedOutReceipt}
+            onLoggedOut={(receipt) => setLastLoggedOutReceipt(receipt)}
+            onBackToStories={() => openStoriesFrontPage()}
+            onOpenUpdatesWallet={() => openUpdatesFolder('creator-profile')}
+            onModeChanged={(nextMode) => {
+              setAccountMode(nextMode);
+              if (typeof window !== 'undefined') {
+                const url = new URL(window.location.href);
+                url.searchParams.set('view', 'account');
+                url.searchParams.set('mode', nextMode);
+                url.hash = `#${nextMode}`;
+                window.history.replaceState({}, '', url.toString());
+              }
+            }}
+          />
+        ) : activeView === 'updates' ? (
           <UpdatesFolderHub
             onBackToStories={() => openStoriesFrontPage()}
             targetHash={pendingUpdatesHash}
@@ -2397,7 +2694,7 @@ export default function App() {
             domainConfig={domainConfig}
             onDomainUpdated={(nextConfig) => {
               setDomainConfig((prev) => (prev ? { ...prev, config: nextConfig } : null));
-              fetch('/api/domain-config')
+              apiFetch('/api/domain-config')
                 .then((res) => (res.ok ? safeReadJsonOrNull<DomainConfigResponse>(res) : null))
                 .then((fresh: DomainConfigResponse | null) => {
                   if (fresh) setDomainConfig(fresh);
@@ -3109,6 +3406,15 @@ export default function App() {
                     Open Separate Updates Folder →
                   </button>
                 </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => openAccountPage(firebaseUser ? 'logout' : 'login')}
+                    className="hover:text-[#141413] dark:hover:text-[#F5F3EE] hover:underline"
+                  >
+                    {firebaseUser ? 'Account Session & Log Out' : 'Log In / Sign Up'}
+                  </button>
+                </li>
               </ul>
             </div>
 
@@ -3178,7 +3484,7 @@ export default function App() {
           void refreshCommercialPublic();
           refreshOwnerPayouts();
           refreshCreatorProfile();
-          fetch('/api/revenue-engine')
+          apiFetch('/api/revenue-engine')
             .then((r) => (r.ok ? safeReadJsonOrNull<RevenueEngineResponse>(r) : null))
             .then((d: RevenueEngineResponse | null) => {
               if (d) setRevenueEngine(d);

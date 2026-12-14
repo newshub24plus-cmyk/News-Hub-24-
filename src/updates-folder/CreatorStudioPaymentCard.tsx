@@ -15,7 +15,7 @@ import {
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import type { NewsArticle } from '../data/newsData';
 import type { AfricaFxRates, MonetizationSummary, MonetizationTransaction } from './PaymentModal';
-import { safeReadJson } from '../lib/safeJson';
+import { apiFetch, safeReadJson, safeWithdrawalPost } from '../lib/safeJson';
 
 interface CreatorStudioPaymentOption {
   rank: number;
@@ -207,8 +207,8 @@ export function CreatorStudioPaymentCard({
     setLoading(true);
     try {
       const [studioRes, earningsRes] = await Promise.all([
-        fetch('/api/monetization/creator-studio'),
-        fetch('/api/creator-earnings/overview')
+        apiFetch('/api/monetization/creator-studio'),
+        apiFetch('/api/creator-earnings/overview')
       ]);
       if (studioRes.ok) {
         setStudio(await safeReadJson<CreatorStudioResponse>(studioRes));
@@ -254,7 +254,7 @@ export function CreatorStudioPaymentCard({
     setFeedback(null);
     setClaiming(true);
     try {
-      const res = await fetch('/api/creator-earnings/claim-to-treasury', { method: 'POST' });
+      const res = await apiFetch('/api/creator-earnings/claim-to-treasury', { method: 'POST' });
       const data = await safeReadJson(res);
       if (!res.ok) throw new Error(data.error || 'Could not claim creator earnings.');
       if (data.creatorEarnings) setEarnings(data.creatorEarnings as CreatorEarningsOverviewResponse);
@@ -299,16 +299,14 @@ export function CreatorStudioPaymentCard({
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
           ? crypto.randomUUID()
           : `cs-wd-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const res = await fetch('/api/creator/accounts/withdraw', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const data = await safeWithdrawalPost<Record<string, any>>(
+        '/api/creator/accounts/withdraw',
+        {
           accountKey: 'creator_studio',
           idempotencyKey
-        })
-      });
-      const data = await safeReadJson(res);
-      if (!res.ok) throw new Error(data.error || 'Unable to withdraw Creator Studio account balance.');
+        },
+        'Unable to withdraw Creator Studio account balance.'
+      );
       if (data.creatorEarnings) {
         setEarnings(data.creatorEarnings as CreatorEarningsOverviewResponse);
       }
@@ -355,7 +353,7 @@ export function CreatorStudioPaymentCard({
     setFeedback(null);
     setRecordingEngage(true);
     try {
-      const res = await fetch('/api/creator-earnings/record-engagement', {
+      const res = await apiFetch('/api/creator-earnings/record-engagement', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -391,7 +389,7 @@ export function CreatorStudioPaymentCard({
 
     setSubmitting(true);
     try {
-      const res = await fetch('/api/creator-earnings/send-support', {
+      const res = await apiFetch('/api/creator-earnings/send-support', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

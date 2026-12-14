@@ -12,7 +12,7 @@
     "membershipsMrrUsd": 0,
     "superThanksNetUsd": 3.19,
     "premiumShareNetUsd": 0,
-    "claimedUsd": 0
+    "claimedUsd": 3.19
   },
   "tiktok": {
     "followers": 0,
@@ -26,6 +26,16 @@
     "liveGiftsDiamondsUsd": 0,
     "seriesPaywallNetUsd": 0,
     "sparkAdBoostNetUsd": 0,
+    "claimedUsd": 0
+  },
+  "facebook": {
+    "followers": 0,
+    "reelsViews": 0,
+    "watchSeconds": 0,
+    "starsReceived": 0,
+    "seriesSalesCount": 0,
+    "starsNetUsd": 0,
+    "inStreamBonusNetUsd": 0,
     "claimedUsd": 0
   },
   "transactions": [
@@ -49,5 +59,16 @@
       "createdAt": "2026-11-27T05:04:33.377Z"
     }
   ],
-  "claims": []
+  "claims": [
+    {
+      "id": "CE-CLM-KJHI6",
+      "youtubeUsd": 3.19,
+      "tiktokUsd": 0,
+      "facebookUsd": 0,
+      "totalClaimedUsd": 3.19,
+      "equivalentSol": 0.0533,
+      "claimedAt": "2026-12-08T10:40:55.134Z",
+      "note": "Swept YouTube ($3.19), TikTok ($0.00) & Facebook ($0.00) Creator Earnings into Creator Wallet."
+    }
+  ]
 }

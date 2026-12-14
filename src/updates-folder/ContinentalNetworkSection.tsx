@@ -21,7 +21,7 @@ import {
   type ContinentalFollowerFirestore,
   type ContinentalTrendWaveFirestore
 } from '../lib/firebase';
-import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
+import { apiFetch, safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 export type TargetContinent = 'Europe' | 'Africa' | 'America' | 'Asia';
 export type ContinentalSlug = 'europe' | 'africa' | 'america' | 'asia';
@@ -273,7 +273,7 @@ export function ContinentalNetworkSection({
 
     setLaunchingWave(true);
     try {
-      const res = await fetch('/api/continental-network/trend-story', {
+      const res = await apiFetch('/api/continental-network/trend-story', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -346,7 +346,7 @@ export function ContinentalNetworkSection({
 
     setJoiningNetwork(true);
     try {
-      const res = await fetch('/api/continental-network/follow', {
+      const res = await apiFetch('/api/continental-network/follow', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -420,7 +420,7 @@ export function ContinentalNetworkSection({
     const key = `${story.id}:${action}`;
     setEngagingStoryKey(key);
     try {
-      const res = await fetch('/api/continental-network/engage', {
+      const res = await apiFetch('/api/continental-network/engage', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -451,7 +451,7 @@ export function ContinentalNetworkSection({
     const found = articles.find((a) => a.id === ranked.id || a.slug === ranked.slug);
     if (found) {
       onOpenArticle(found);
-      void fetch('/api/continental-network/engage', {
+      void apiFetch('/api/continental-network/engage', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

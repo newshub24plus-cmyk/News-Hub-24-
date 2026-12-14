@@ -26,7 +26,19 @@ import {
 } from 'lucide-react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { apiFetch, safeReadJson } from '../lib/safeJson';
+import {
+  apiFetch,
+  fastInitiateStartingServerPayouts,
+  fetchGenuineHealthProbe,
+  fetchGenuinePayoutReadiness,
+  fetchGenuineStartingServer,
+  fetchWithRetryBackoff,
+  initiateGenuinePayoutHttpServer,
+  safeReadJson,
+  safeWithdrawalPost,
+  verifyCurlEndpointContract,
+  wakePayoutStartingServer
+} from '../lib/safeJson';
 import {
   DEFAULT_WITHDRAWAL_PATTERN_META,
   isPrefixWithdrawalId,
@@ -134,9 +146,128 @@ export interface OwnerWithdrawalMethod {
   currency: string;
   country: string;
   isDefault: boolean;
+  paystackRecipientCode?: string;
   expirationPolicy?: 'unlimited';
   expiresAt?: null;
   addedAt: string;
+}
+
+export interface PaystackBankEntry {
+  name: string;
+  code: string;
+  type: 'mobile_money' | 'ghipss' | 'nuban' | string;
+  currency: string;
+  country: string;
+}
+
+export interface PaystackBeneficiaryTransferRecord {
+  id: string;
+  reference: string;
+  transferCode: string;
+  recipientCode: string;
+  recipientName: string;
+  accountMasked: string;
+  bankOrNetworkCode: string;
+  bankOrNetworkName: string;
+  payoutType: 'mobile_money' | 'ghipss' | 'nuban';
+  currency: 'GHS' | 'NGN' | 'KES';
+  amountLocal: number;
+  amountUsd?: number;
+  fundingSource: 'paystack_balance' | 'creator_wallet';
+  reason: string;
+  status: 'success' | 'pending' | 'otp' | 'failed' | 'reversed';
+  requiresOtp: boolean;
+  gatewayMessage: string;
+  ownerWithdrawalId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AutoPayoutTriggerMode = 'threshold_sweep' | 'scheduled_interval' | 'on_credit';
+export type AutoPayoutScheduleInterval = 'hourly' | 'daily' | 'weekly';
+
+export interface AutoPayoutRunRecord {
+  id: string;
+  triggeredBy: 'scheduler' | 'on_credit' | 'manual_sweep';
+  status: 'settled' | 'otp_required' | 'skipped' | 'failed';
+  amountUsd: number;
+  netSettledUsd?: number;
+  currencyLocal?: string;
+  amountLocal?: number;
+  targetMethodId?: string;
+  targetLabel?: string;
+  maskedAccount?: string;
+  payoutType?: string;
+  withdrawalId?: string;
+  transferCode?: string;
+  settlementReference?: string;
+  reason: string;
+  createdAt: string;
+}
+
+export interface AutoPayoutConfigState {
+  enabled: boolean;
+  triggerMode: AutoPayoutTriggerMode;
+  minimumThresholdUsd: number;
+  reserveFloorUsd: number;
+  scheduleInterval: AutoPayoutScheduleInterval;
+  targetMethodId: string | null;
+  sourceScope: string;
+  lastSweepAt: string | null;
+  nextSweepAt: string | null;
+  lastStatus: 'idle' | 'settled' | 'otp_required' | 'skipped' | 'failed' | 'paused_failures';
+  lastMessage: string;
+  consecutiveFailures: number;
+  autoPausedDueToFailures: boolean;
+  totalAutoSettledUsd: number;
+  totalAutoRunsCount: number;
+  updatedAt: string;
+  history: AutoPayoutRunRecord[];
+}
+
+export interface AutoPayoutEligibilityEvaluation {
+  eligible: boolean;
+  code:
+    | 'READY_TO_SETTLE'
+    | 'DISABLED'
+    | 'AUTO_PAUSED_FAILURES'
+    | 'KYC_LOCKED'
+    | 'GATEWAY_NOT_LIVE'
+    | 'NO_ELIGIBLE_METHOD'
+    | 'BELOW_RESERVE_OR_THRESHOLD'
+    | 'SCHEDULE_NOT_DUE';
+  reason: string;
+  clearedAvailableUsd: number;
+  reserveFloorUsd: number;
+  sweepableUsd: number;
+  minimumThresholdUsd: number;
+  estimatedFeeUsd: number;
+  estimatedNetUsd: number;
+  estimatedNetGhs: number;
+  scheduleDue: boolean;
+  nextSweepAt: string | null;
+  targetMethod: OwnerWithdrawalMethod | null;
+}
+
+export interface AutoPayoutsApiPayload {
+  ok: boolean;
+  config: AutoPayoutConfigState;
+  eligibleMethods: OwnerWithdrawalMethod[];
+  selectedMethod: OwnerWithdrawalMethod | null;
+  preview: AutoPayoutEligibilityEvaluation;
+  liveEligibility: AutoPayoutEligibilityEvaluation;
+  paystackLiveConfigured: boolean;
+  paystackDiagnostics?: PaystackKeyDiagnosticsInfo;
+  paystackBalance?: {
+    configured: boolean;
+    availableLocal: number;
+    currency: string;
+    message?: string;
+  };
+  clearingSummary?: {
+    availableUsd: number;
+    pendingUsd: number;
+  };
 }
 
 export interface OwnerWithdrawalRecord {
@@ -169,6 +300,8 @@ export interface OwnerWithdrawalRecord {
   solUsdRate?: number;
   settlementMode?: 'live_configured' | 'live_treasury_ledger';
   settlementReference?: string;
+  paystackTransferCode?: string;
+  requiresOtp?: boolean;
   externalGatewaySettled?: boolean;
   gatewayFallbackNote?: string;
   expirationPolicy?: 'unlimited';
@@ -240,8 +373,36 @@ export interface OwnerPayoutsResponse {
   solUsdRate?: SolPriceInfo;
   fxRates?: AfricaFxRates;
   settlementStatus?: SettlementStatusInfo;
+  complianceGate?: {
+    kycGate: {
+      allowed: boolean;
+      status: string;
+      sessionId: string;
+      provider: string;
+      requireVerifiedKycBeforePayout: boolean;
+      reason: string;
+    };
+    taxProfile: {
+      id: string;
+      formType: string;
+      taxIdMasked: string;
+      withholdingRatePercent: number;
+      status: string;
+    } | null;
+    clearingSummary: {
+      availableUsd: number;
+      pendingClearingUsd: number;
+      totalLedgerUsd: number;
+      nextClearingAt: string | null;
+      defaultClearingHours: number;
+      pendingCount: number;
+    };
+  };
   balances: {
     availableUsd: number;
+    pendingClearingUsd?: number;
+    totalLedgerUsd?: number;
+    taxWithheldYtdUsd?: number;
     availableSol?: number;
     availableGhs?: number;
     totalWithdrawnUsd: number;
@@ -252,6 +413,20 @@ export interface OwnerPayoutsResponse {
     base44AppNetUsd: number;
   };
   withdrawalPattern?: WithdrawalPatternMetadata;
+  autoPayoutSummary?: {
+    enabled: boolean;
+    triggerMode: AutoPayoutTriggerMode;
+    minimumThresholdUsd: number;
+    reserveFloorUsd: number;
+    scheduleInterval: AutoPayoutScheduleInterval;
+    targetMethodId: string | null;
+    lastSweepAt: string | null;
+    nextSweepAt: string | null;
+    lastStatus: string;
+    autoPausedDueToFailures: boolean;
+    totalAutoSettledUsd: number;
+    totalAutoRunsCount: number;
+  };
   methods: OwnerWithdrawalMethod[];
   withdrawals: OwnerWithdrawalRecord[];
   supportedRails: OwnerRailMeta[];
@@ -490,7 +665,7 @@ export function OwnerWithdrawalSection({
 
   const [momoPhoneInput, setMomoPhoneInput] = useState<string>('0557711975');
   const [momoNetworkInput, setMomoNetworkInput] = useState<string>('MTN');
-  const [momoHolderInput, setMomoHolderInput] = useState<string>('News Hub 24+ Media Owner');
+  const [momoHolderInput, setMomoHolderInput] = useState<string>('Amewornu Derrick');
   const [momoCurrencyMode, setMomoCurrencyMode] = useState<'GHS' | 'USD'>('GHS');
   const [momoAmountInput, setMomoAmountInput] = useState<string>('');
   const [momoNoteInput, setMomoNoteInput] = useState<string>('');
@@ -558,6 +733,49 @@ export function OwnerWithdrawalSection({
     momoSupported?: boolean;
     message: string;
   } | null>(null);
+  const [activatingPayoutServer, setActivatingPayoutServer] = useState<boolean>(false);
+  const [processingQueuedLive, setProcessingQueuedLive] = useState<boolean>(false);
+  const [payoutServerActivation, setPayoutServerActivation] = useState<{
+    ok: boolean;
+    status: string;
+    activated: boolean;
+    queuedWithdrawalsCount: number;
+    kycGate?: { allowed: boolean; status: string; reason: string };
+    characterValidation?: { ok: boolean; error?: string };
+    paystackBalance?: {
+      connected: boolean;
+      balances: Array<{ currency: string; balanceLocal: number }>;
+      error?: string;
+    };
+    recipientActivation?: {
+      ok: boolean;
+      active?: boolean;
+      recipientCode?: string;
+      accountName?: string;
+      message: string;
+    } | null;
+    otpPendingWithdrawals?: Array<{
+      id: string;
+      transferCode?: string;
+      destinationLabel: string;
+      maskedAccount: string;
+      amountUsd: number;
+      amountLocal?: number;
+      currencyLocal?: string;
+    }>;
+    queuedResults?: Array<{
+      withdrawalId: string;
+      dispatched: boolean;
+      requiresOtp?: boolean;
+      transferCode?: string;
+      statusCode: number;
+      message: string;
+    }>;
+    message: string;
+  } | null>(null);
+  const [otpInputs, setOtpInputs] = useState<Record<string, string>>({});
+  const [finalizingOtpId, setFinalizingOtpId] = useState<string | null>(null);
+  const [otpFeedback, setOtpFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Prefix-Based Transaction ID (WD-YYYYMMDD-XXXX) Search & Filter State
   const [withdrawalSearchQuery, setWithdrawalSearchQuery] = useState<string>('');
@@ -569,6 +787,123 @@ export function OwnerWithdrawalSection({
   const [sampleJsonPayload, setSampleJsonPayload] = useState<string>('');
   const [loadingSampleJson, setLoadingSampleJson] = useState<boolean>(false);
   const [copiedSampleJson, setCopiedSampleJson] = useState<boolean>(false);
+
+  // Direct Live Payout API (POST /api/starting-server or POST /api/payout) Form State
+  const [apiPayoutEndpoint, setApiPayoutEndpoint] = useState<'/api/starting-server' | '/api/payout'>('/api/starting-server');
+  const [apiPayoutAmount, setApiPayoutAmount] = useState<string>('5.00');
+  const [apiPayoutCurrency, setApiPayoutCurrency] = useState<'USD' | 'GHS' | 'NGN' | 'KES' | 'SOL'>('USD');
+  const [apiPayoutDestination, setApiPayoutDestination] = useState<string>('default');
+  const [apiPayoutReference, setApiPayoutReference] = useState<string>('Live Payout');
+  const [apiPayoutSubmitting, setApiPayoutSubmitting] = useState<boolean>(false);
+  const [apiPayoutFeedback, setApiPayoutFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [retryStatusText, setRetryStatusText] = useState<string | null>(null);
+  const [startupConfigState, setStartupConfigState] = useState<{
+    environment: string;
+    viteReady: boolean;
+    distBuilt: boolean;
+    metrics: {
+      port?: number;
+      bindHost?: string;
+      envPortConfigured?: boolean;
+      keepWarmActive: boolean;
+      intervalSeconds: number;
+      startupDurationMs: number | null;
+      viteInitDurationMs: number | null;
+      uptimeSeconds: number;
+      totalPings: number;
+      successfulPings: number;
+      lastPingLatencyMs: number | null;
+      backoffPolicy: {
+        strategy: string;
+        baseDelayMs: number;
+        maxDelayMs: number;
+        factor: number;
+        maxRetries: number;
+        sampleScheduleMs: number[];
+      };
+    };
+    steps: Array<{
+      stepNumber: number;
+      title: string;
+      category: string;
+      impact: string;
+      description: string;
+      commandOrSnippet: string;
+    }>;
+  } | null>(null);
+  const [externalHostUrl, setExternalHostUrl] = useState<string>('');
+  const [externalHostVerifying, setExternalHostVerifying] = useState<boolean>(false);
+  const [externalHostResult, setExternalHostResult] = useState<{
+    ok: boolean;
+    message: string;
+    webhookUrl?: string;
+    withdrawUrl?: string;
+    statusUrl?: string;
+    observedHttpStatus?: number;
+  } | null>(null);
+  const [copiedWebhookUrl, setCopiedWebhookUrl] = useState<boolean>(false);
+  const [copiedStepNumber, setCopiedStepNumber] = useState<number | null>(null);
+  const [copiedDeployFile, setCopiedDeployFile] = useState<string | null>(null);
+  const [deployKitActionStatus, setDeployKitActionStatus] = useState<string | null>(null);
+  const [warmingPingRunning, setWarmingPingRunning] = useState<boolean>(false);
+
+  // Automatic Paystack Payouts + Paystack Transfers API state
+  const [autoPayoutsData, setAutoPayoutsData] = useState<AutoPayoutsApiPayload | null>(null);
+  const [autoEnabledInput, setAutoEnabledInput] = useState<boolean>(false);
+  const [autoTriggerModeInput, setAutoTriggerModeInput] =
+    useState<AutoPayoutTriggerMode>('threshold_sweep');
+  const [autoThresholdInput, setAutoThresholdInput] = useState<string>('5.00');
+  const [autoReserveFloorInput, setAutoReserveFloorInput] = useState<string>('0.00');
+  const [autoScheduleInput, setAutoScheduleInput] =
+    useState<AutoPayoutScheduleInterval>('daily');
+  const [autoTargetMethodIdInput, setAutoTargetMethodIdInput] = useState<string>('');
+  const [savingAutoPayouts, setSavingAutoPayouts] = useState<boolean>(false);
+  const [previewingAutoPayouts, setPreviewingAutoPayouts] = useState<boolean>(false);
+  const [runningAutoSweep, setRunningAutoSweep] = useState<boolean>(false);
+  const [autoPayoutFeedback, setAutoPayoutFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  const [paystackGhanaBanks, setPaystackGhanaBanks] = useState<PaystackBankEntry[]>([]);
+  const [paystackMomoNetworks, setPaystackMomoNetworks] = useState<PaystackBankEntry[]>([]);
+  const [paystackBalanceState, setPaystackBalanceState] = useState<{
+    configured: boolean;
+    availableLocal: number;
+    currency: string;
+    message?: string;
+  } | null>(null);
+  const [paystackTransfers, setPaystackTransfers] = useState<PaystackBeneficiaryTransferRecord[]>([]);
+  const [userTransferType, setUserTransferType] = useState<'mobile_money' | 'ghipss'>('mobile_money');
+  const [userTransferBankCode, setUserTransferBankCode] = useState<string>('MTN');
+  const [userTransferAccount, setUserTransferAccount] = useState<string>('');
+  const [userTransferRecipientName, setUserTransferRecipientName] = useState<string>('');
+  const [userTransferAmountGhs, setUserTransferAmountGhs] = useState<string>('20.00');
+  const [userTransferFundingSource, setUserTransferFundingSource] = useState<
+    'paystack_balance' | 'creator_wallet'
+  >('paystack_balance');
+  const [userTransferReason, setUserTransferReason] = useState<string>(
+    'News Hub 24+ Creator / User Payout'
+  );
+  const [resolvingUserAccount, setResolvingUserAccount] = useState<boolean>(false);
+  const [userAccountResolutionInfo, setUserAccountResolutionInfo] = useState<string | null>(null);
+  const [sendingUserTransfer, setSendingUserTransfer] = useState<boolean>(false);
+  const [userTransferFeedback, setUserTransferFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [otpInputsByTransfer, setOtpInputsByTransfer] = useState<Record<string, string>>({});
+  const [finalizingTransferCode, setFinalizingTransferCode] = useState<string | null>(null);
+  const [verifyingTransferRef, setVerifyingTransferRef] = useState<string | null>(null);
+
+  const [resolvingAddMethodAccount, setResolvingAddMethodAccount] = useState<boolean>(false);
+  const [addMethodVerifyFeedback, setAddMethodVerifyFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
 
   const withdrawalPatternMeta =
     data?.withdrawalPattern ?? verifiableDb?.withdrawalPattern ?? DEFAULT_WITHDRAWAL_PATTERN_META;
@@ -623,28 +958,382 @@ export function OwnerWithdrawalSection({
     }
   };
 
-  const fetchWithdrawalSampleHttp200Json = useCallback(async () => {
+  const handleActivatePayoutServer = async (processQueued = false) => {
+    if (activatingPayoutServer || processingQueuedLive) return;
+    if (processQueued) {
+      setProcessingQueuedLive(true);
+    } else {
+      setActivatingPayoutServer(true);
+    }
+    setOtpFeedback(null);
+    try {
+      const res = await apiFetch('/api/payouts/live/activate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          methodId: selectedMethodId || undefined,
+          activateRecipient: true,
+          processQueued
+        })
+      });
+      const payload = await safeReadJson<{
+        ok: boolean;
+        status: string;
+        activated: boolean;
+        queuedWithdrawalsCount: number;
+        kycGate?: { allowed: boolean; status: string; reason: string };
+        characterValidation?: { ok: boolean; error?: string };
+        paystackBalance?: {
+          connected: boolean;
+          balances: Array<{ currency: string; balanceLocal: number }>;
+          error?: string;
+        };
+        recipientActivation?: {
+          ok: boolean;
+          active?: boolean;
+          recipientCode?: string;
+          accountName?: string;
+          message: string;
+        } | null;
+        otpPendingWithdrawals?: Array<{
+          id: string;
+          transferCode?: string;
+          destinationLabel: string;
+          maskedAccount: string;
+          amountUsd: number;
+          amountLocal?: number;
+          currencyLocal?: string;
+        }>;
+        queuedResults?: Array<{
+          withdrawalId: string;
+          dispatched: boolean;
+          requiresOtp?: boolean;
+          transferCode?: string;
+          statusCode: number;
+          message: string;
+        }>;
+        ownerPayouts?: OwnerPayoutsResponse;
+        message?: string;
+        error?: string;
+      }>(res);
+      if (!res.ok) {
+        throw new Error(payload.error || payload.message || 'Could not activate live payout server.');
+      }
+      if (payload.ownerPayouts) {
+        onUpdated({
+          ownerPayouts: payload.ownerPayouts,
+          availableUsd: payload.ownerPayouts.balances.availableUsd
+        });
+      }
+      setPayoutServerActivation({
+        ok: Boolean(payload.ok),
+        status: payload.status || (payload.activated ? 'activated' : 'attention_required'),
+        activated: Boolean(payload.activated),
+        queuedWithdrawalsCount: Number(payload.queuedWithdrawalsCount ?? 0),
+        kycGate: payload.kycGate,
+        characterValidation: payload.characterValidation,
+        paystackBalance: payload.paystackBalance,
+        recipientActivation: payload.recipientActivation ?? null,
+        otpPendingWithdrawals: payload.otpPendingWithdrawals ?? [],
+        queuedResults: payload.queuedResults ?? [],
+        message: payload.message || 'Live payout server activation verified.'
+      });
+    } catch (err: unknown) {
+      setPayoutServerActivation({
+        ok: false,
+        status: 'error',
+        activated: false,
+        queuedWithdrawalsCount: 0,
+        message: err instanceof Error ? err.message : 'Unable to activate live payout server right now.'
+      });
+    } finally {
+      setActivatingPayoutServer(false);
+      setProcessingQueuedLive(false);
+    }
+  };
+
+  const handleFinalizeTransferOtp = async (withdrawalId: string, transferCode?: string) => {
+    if (finalizingOtpId) return;
+    const rawOtp = (otpInputs[withdrawalId] || '').trim();
+    if (!/^\d{4,10}$/.test(rawOtp)) {
+      setOtpFeedback({
+        type: 'error',
+        text: 'Enter the 4–10 digit Paystack Transfer OTP code before confirming.'
+      });
+      return;
+    }
+    setOtpFeedback(null);
+    setFinalizingOtpId(withdrawalId);
+    try {
+      const res = await apiFetch('/api/payouts/live/finalize-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          withdrawalId,
+          transferCode,
+          otp: rawOtp
+        })
+      });
+      const payload = await safeReadJson<{
+        ok?: boolean;
+        message?: string;
+        error?: string;
+        ownerPayouts?: OwnerPayoutsResponse;
+      }>(res);
+      if (!res.ok) {
+        throw new Error(payload.error || 'Could not confirm Paystack Transfer OTP.');
+      }
+      if (payload.ownerPayouts) {
+        onUpdated({
+          ownerPayouts: payload.ownerPayouts,
+          availableUsd: payload.ownerPayouts.balances.availableUsd
+        });
+      }
+      setOtpInputs((prev) => {
+        const next = { ...prev };
+        delete next[withdrawalId];
+        return next;
+      });
+      setPayoutServerActivation((prev) =>
+        prev
+          ? {
+              ...prev,
+              otpPendingWithdrawals: (prev.otpPendingWithdrawals ?? []).filter(
+                (item) => item.id !== withdrawalId
+              )
+            }
+          : prev
+      );
+      setOtpFeedback({
+        type: 'success',
+        text: payload.message || 'Paystack transfer OTP confirmed and withdrawal disbursed.'
+      });
+    } catch (err: unknown) {
+      setOtpFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to finalize Paystack transfer OTP.'
+      });
+    } finally {
+      setFinalizingOtpId(null);
+    }
+  };
+
+  const initiateLivePayoutHttpServer = useCallback(async () => {
     setLoadingSampleJson(true);
     try {
-      const qs = new URLSearchParams();
-      if (selectedMethodId) qs.set('methodId', selectedMethodId);
-      const parsedAmount = Number(amountInput);
-      if (Number.isFinite(parsedAmount) && parsedAmount >= 0.01) {
-        qs.set('amountUsd', parsedAmount.toFixed(2));
-      }
-      const res = await apiFetch(`/api/owner/withdraw/http-200-sample?${qs.toString()}`, {
-        cache: 'no-store'
+      const { data, serverProof } = await initiateGenuinePayoutHttpServer(selectedMethodId);
+      setSampleJsonPayload(
+        `HTTP/1.1 200 OK\nContent-Type: application/json\nX-NH24-Server-Proof: ${serverProof}\n\n${JSON.stringify(data)}`
+      );
+      setApiPayoutFeedback({
+        type: 'success',
+        text: `Live payout starting server initiated (${data.status} · ready=${String(data.ready)} · ${data.timestamp}).`
       });
-      const payload = await safeReadJson(res);
-      if (!res.ok) {
-        throw new Error(payload.error || 'Unable to generate HTTP 200 JSON sample.');
-      }
-      setSampleJsonPayload(JSON.stringify(payload, null, 2));
     } catch (err: unknown) {
       setSampleJsonPayload(
         JSON.stringify(
           {
-            error: err instanceof Error ? err.message : 'Unable to load HTTP 200 JSON sample.'
+            status: 'starting',
+            ready: false,
+            error:
+              err instanceof Error ? err.message : 'Unable to initiate live payout starting server.'
+          },
+          null,
+          2
+        )
+      );
+      setApiPayoutFeedback({
+        type: 'error',
+        text:
+          err instanceof Error ? err.message : 'Unable to initiate live payout starting server.'
+      });
+    } finally {
+      setLoadingSampleJson(false);
+    }
+  }, [selectedMethodId]);
+
+  const fastInitiateLivePayoutServer = useCallback(async () => {
+    setLoadingSampleJson(true);
+    try {
+      const { data, responseTimeMs } = await fastInitiateStartingServerPayouts(selectedMethodId);
+      setSampleJsonPayload(JSON.stringify(data, null, 2));
+      setApiPayoutFeedback({
+        type: 'success',
+        text: `Fast API initiated live payout starting server in ${responseTimeMs}ms (HTTP 200 HMAC-SHA256).`
+      });
+    } catch (err: unknown) {
+      setSampleJsonPayload(
+        JSON.stringify(
+          {
+            ok: false,
+            fastApi: true,
+            status: 'starting',
+            ready: false,
+            error:
+              err instanceof Error ? err.message : 'Unable to reach /api/fast/initiate.'
+          },
+          null,
+          2
+        )
+      );
+      setApiPayoutFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to reach /api/fast/initiate.'
+      });
+    } finally {
+      setLoadingSampleJson(false);
+    }
+  }, [selectedMethodId]);
+
+  const verifyStatusHeadersCurl = useCallback(async () => {
+    setLoadingSampleJson(true);
+    try {
+      const { data } = await verifyCurlEndpointContract('/api/fast/initiate');
+      setSampleJsonPayload(JSON.stringify(data, null, 2));
+      setApiPayoutFeedback({
+        type: 'success',
+        text: `Verified HTTP ${data.statusCode} ${data.statusText}, strict headers, valid JSON, and platform splash disabled in ${data.responseTimeMs}ms.`
+      });
+    } catch (err: unknown) {
+      setSampleJsonPayload(
+        JSON.stringify(
+          {
+            ok: false,
+            error:
+              err instanceof Error
+                ? err.message
+                : 'Unable to complete /api/curl-verify audit.'
+          },
+          null,
+          2
+        )
+      );
+      setApiPayoutFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Unable to complete /api/curl-verify audit.'
+      });
+    } finally {
+      setLoadingSampleJson(false);
+    }
+  }, []);
+
+  const handleVerifyExternalHttpsHost = useCallback(async () => {
+    const target = externalHostUrl.trim();
+    if (!target) {
+      setExternalHostResult({
+        ok: false,
+        message: 'Enter your deployed HTTPS host URL first (e.g. https://nh24-live-payout-server.onrender.com).'
+      });
+      return;
+    }
+    setExternalHostVerifying(true);
+    setExternalHostResult(null);
+    try {
+      const res = await apiFetch('/api/payouts/verify-external-host', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: target })
+      });
+      const payload = await safeReadJson<{
+        ok?: boolean;
+        message?: string;
+        error?: string;
+        webhookUrl?: string;
+        withdrawUrl?: string;
+        statusUrl?: string;
+        observedHttpStatus?: number;
+      }>(res);
+      setExternalHostResult({
+        ok: Boolean(res.ok && payload.ok),
+        message: payload.message || payload.error || `Checked ${target} (HTTP ${res.status}).`,
+        webhookUrl: payload.webhookUrl,
+        withdrawUrl: payload.withdrawUrl,
+        statusUrl: payload.statusUrl,
+        observedHttpStatus: payload.observedHttpStatus ?? res.status
+      });
+    } catch (err: unknown) {
+      setExternalHostResult({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Unable to verify external HTTPS host.'
+      });
+    } finally {
+      setExternalHostVerifying(false);
+    }
+  }, [externalHostUrl]);
+
+  const handleDeployKitFile = useCallback(
+    async (
+      fileName: 'server.js' | 'package.json' | 'render.yaml' | 'fly.toml' | 'railway.json',
+      mode: 'copy' | 'download'
+    ) => {
+      setDeployKitActionStatus(null);
+      try {
+        const res = await apiFetch('/api/payouts/deploy-kit', {
+          method: 'GET',
+          cache: 'no-store'
+        });
+        const payload = await safeReadJson<{
+          ok?: boolean;
+          files?: Record<string, string>;
+          error?: string;
+        }>(res);
+        const content = payload.files?.[fileName];
+        if (!res.ok || !payload.ok || typeof content !== 'string') {
+          setDeployKitActionStatus(payload.error || `Unable to load ${fileName} from deploy kit.`);
+          return;
+        }
+        if (mode === 'copy') {
+          if (typeof navigator !== 'undefined' && navigator.clipboard) {
+            await navigator.clipboard.writeText(content);
+            setCopiedDeployFile(fileName);
+            setDeployKitActionStatus(`Copied standalone ${fileName} to clipboard.`);
+            window.setTimeout(() => setCopiedDeployFile(null), 1800);
+          } else {
+            setDeployKitActionStatus('Clipboard access is unavailable in this browser.');
+          }
+          return;
+        }
+
+        const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+        const blobUrl = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = blobUrl;
+        anchor.download = fileName;
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+        setDeployKitActionStatus(`Downloaded standalone ${fileName}.`);
+      } catch (err: unknown) {
+        setDeployKitActionStatus(
+          err instanceof Error ? err.message : `Failed to load ${fileName}.`
+        );
+      }
+    },
+    []
+  );
+
+  const wakeLivePayoutStartingServer = useCallback(async () => {
+    setLoadingSampleJson(true);
+    try {
+      const { data } = await wakePayoutStartingServer({
+        methodId: selectedMethodId || undefined,
+        wakeReason: 'console_live_wake',
+        verifyGateway: true,
+        activateRecipient: false,
+        forceRefresh: true
+      });
+      setSampleJsonPayload(JSON.stringify(data, null, 2));
+    } catch (err: unknown) {
+      setSampleJsonPayload(
+        JSON.stringify(
+          {
+            ok: false,
+            genuineHttp200: false,
+            error: err instanceof Error ? err.message : 'Unable to wake Live Payout Starting Server.'
           },
           null,
           2
@@ -653,13 +1342,402 @@ export function OwnerWithdrawalSection({
     } finally {
       setLoadingSampleJson(false);
     }
-  }, [selectedMethodId, amountInput]);
+  }, [selectedMethodId]);
+
+  const fetchStartingServerHttp200Json = useCallback(async () => {
+    setLoadingSampleJson(true);
+    try {
+      const { data } = await fetchGenuineStartingServer(selectedMethodId);
+      setSampleJsonPayload(JSON.stringify(data, null, 2));
+    } catch (err: unknown) {
+      setSampleJsonPayload(
+        JSON.stringify(
+          {
+            ok: false,
+            genuineHttp200: false,
+            error:
+              err instanceof Error ? err.message : 'Unable to load Starting Server HTTP 200 JSON.'
+          },
+          null,
+          2
+        )
+      );
+    } finally {
+      setLoadingSampleJson(false);
+    }
+  }, [selectedMethodId]);
+
+  const fetchApiHealthHttp200Json = useCallback(async () => {
+    setLoadingSampleJson(true);
+    try {
+      const { data } = await fetchGenuineHealthProbe();
+      setSampleJsonPayload(JSON.stringify(data, null, 2));
+    } catch (err: unknown) {
+      setSampleJsonPayload(
+        JSON.stringify(
+          {
+            ok: false,
+            genuineHttp200: false,
+            error: err instanceof Error ? err.message : 'Unable to reach /api/health.'
+          },
+          null,
+          2
+        )
+      );
+    } finally {
+      setLoadingSampleJson(false);
+    }
+  }, []);
+
+  const fetchApiPayoutReadinessJson = useCallback(async () => {
+    setLoadingSampleJson(true);
+    try {
+      const { data } = await fetchGenuinePayoutReadiness(selectedMethodId);
+      setSampleJsonPayload(JSON.stringify(data, null, 2));
+    } catch (err: unknown) {
+      setSampleJsonPayload(
+        JSON.stringify(
+          {
+            ok: false,
+            genuineHttp200: false,
+            error: err instanceof Error ? err.message : 'Unable to reach /api/payouts/readiness.'
+          },
+          null,
+          2
+        )
+      );
+    } finally {
+      setLoadingSampleJson(false);
+    }
+  }, [selectedMethodId]);
+
+  const fetchStartupConfigAndSteps = useCallback(async (alsoShowJson = false) => {
+    if (alsoShowJson) setLoadingSampleJson(true);
+    setRetryStatusText(null);
+    try {
+      const res = await fetchWithRetryBackoff(
+        '/api/startup-config',
+        { cache: 'no-store' },
+        {
+          maxRetries: 4,
+          baseDelayMs: 300,
+          maxDelayMs: 8000,
+          jitter: 'equal',
+          onRetry: ({ attempt, maxRetries, delayMs, reason }) => {
+            setRetryStatusText(
+              `Retry ${attempt}/${maxRetries} in ${delayMs}ms (${reason})…`
+            );
+          }
+        }
+      );
+      const payload = await safeReadJson(res);
+      if (payload.ok && Array.isArray(payload.steps) && payload.metrics) {
+        setStartupConfigState({
+          environment: String(payload.environment || 'live_preview'),
+          viteReady: Boolean(payload.viteReady),
+          distBuilt: Boolean(payload.distBuilt),
+          metrics: payload.metrics,
+          steps: payload.steps
+        });
+      }
+      if (alsoShowJson) {
+        setSampleJsonPayload(JSON.stringify(payload, null, 2));
+      }
+      setRetryStatusText(null);
+    } catch (err: unknown) {
+      setRetryStatusText(null);
+      if (alsoShowJson) {
+        setSampleJsonPayload(
+          JSON.stringify(
+            {
+              success: false,
+              error: err instanceof Error ? err.message : 'Unable to reach /api/startup-config.'
+            },
+            null,
+            2
+          )
+        );
+      }
+    } finally {
+      if (alsoShowJson) setLoadingSampleJson(false);
+    }
+  }, []);
+
+  const handleExecuteWarmPingWithBackoff = useCallback(async () => {
+    setWarmingPingRunning(true);
+    setLoadingSampleJson(true);
+    setRetryStatusText(null);
+    try {
+      const res = await fetchWithRetryBackoff(
+        '/api/keep-warm/ping',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store'
+        },
+        {
+          retryMutations: true,
+          maxRetries: 3,
+          baseDelayMs: 300,
+          maxDelayMs: 4000,
+          jitter: 'equal',
+          onRetry: ({ attempt, maxRetries, delayMs, reason }) => {
+            setRetryStatusText(
+              `Backoff retry ${attempt}/${maxRetries} after ${delayMs}ms (${reason})…`
+            );
+          }
+        }
+      );
+      const payload = await safeReadJson(res);
+      setSampleJsonPayload(JSON.stringify(payload, null, 2));
+      setRetryStatusText(null);
+      await fetchStartupConfigAndSteps(false);
+    } catch (err: unknown) {
+      setRetryStatusText(null);
+      setSampleJsonPayload(
+        JSON.stringify(
+          {
+            success: false,
+            error: err instanceof Error ? err.message : 'Unable to reach /api/keep-warm/ping.'
+          },
+          null,
+          2
+        )
+      );
+    } finally {
+      setWarmingPingRunning(false);
+      setLoadingSampleJson(false);
+    }
+  }, [fetchStartupConfigAndSteps]);
+
+  const handleStartingServerPreflight = async () => {
+    if (apiPayoutSubmitting) return;
+    setApiPayoutFeedback(null);
+    setRetryStatusText(null);
+    const parsedAmt = Number(apiPayoutAmount);
+    const cleanRef = (apiPayoutReference.trim() || 'Live Payout')
+      .normalize('NFKC')
+      .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00A0]/g, '')
+      .replace(/[\u2013\u2014\u2212]/g, '-');
+
+    setApiPayoutSubmitting(true);
+    try {
+      const res = await apiFetch('/api/starting-server', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'preflight',
+          amountUsd: Number.isFinite(parsedAmt) && parsedAmt >= 0.01 ? parsedAmt : undefined,
+          methodId:
+            apiPayoutDestination !== 'default' && apiPayoutDestination !== 'primary'
+              ? apiPayoutDestination
+              : undefined,
+          reference: cleanRef
+        })
+      });
+      const payload = await safeReadJson<{
+        ok?: boolean;
+        success?: boolean;
+        preflightPassed?: boolean;
+        message?: string;
+        error?: string;
+        balances?: { availableUsd?: number };
+      }>(res);
+      setSampleJsonPayload(JSON.stringify(payload, null, 2));
+      if (!res.ok || payload.preflightPassed === false) {
+        throw new Error(payload.error || payload.message || 'Starting server preflight blocked.');
+      }
+      setApiPayoutFeedback({
+        type: 'success',
+        text: `${payload.message || 'Starting Server preflight passed (non-mutating).'} Available: $${Number(payload.balances?.availableUsd ?? availableUsd).toFixed(2)} USD.`
+      });
+    } catch (err: unknown) {
+      setApiPayoutFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to run Starting Server preflight check.'
+      });
+    } finally {
+      setApiPayoutSubmitting(false);
+    }
+  };
+
+  const handleSubmitDirectApiPayout = async (e: FormEvent) => {
+    e.preventDefault();
+    if (apiPayoutSubmitting) return;
+    setApiPayoutFeedback(null);
+    setRetryStatusText(null);
+
+    const parsedAmt = Number(apiPayoutAmount);
+    const cleanCurrency = apiPayoutCurrency.trim().toUpperCase();
+    const cleanDest = apiPayoutDestination.trim();
+    const cleanRef = (apiPayoutReference.trim() || 'Live Payout')
+      .normalize('NFKC')
+      .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00A0]/g, '')
+      .replace(/[\u2013\u2014\u2212]/g, '-');
+
+    if (!apiPayoutAmount.trim() || !cleanCurrency || !cleanDest) {
+      const errObj = {
+        success: false,
+        error: 'Missing required fields: amount, currency, or destination.'
+      };
+      setSampleJsonPayload(JSON.stringify(errObj, null, 2));
+      setApiPayoutFeedback({ type: 'error', text: errObj.error });
+      return;
+    }
+
+    if (!Number.isFinite(parsedAmt) || parsedAmt < 0.01) {
+      const errObj = {
+        success: false,
+        error: 'Enter a numeric payout amount of at least 0.01.'
+      };
+      setSampleJsonPayload(JSON.stringify(errObj, null, 2));
+      setApiPayoutFeedback({ type: 'error', text: errObj.error });
+      return;
+    }
+
+    const idempotencyKey =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `payout-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+    setApiPayoutSubmitting(true);
+    try {
+      await fetchWithRetryBackoff(
+        '/api/starting-server',
+        { cache: 'no-store' },
+        {
+          maxRetries: 3,
+          baseDelayMs: 300,
+          maxDelayMs: 4000,
+          jitter: 'equal',
+          onRetry: ({ attempt, maxRetries, delayMs, reason }) => {
+            setRetryStatusText(
+              `Waking starting server (retry ${attempt}/${maxRetries} · ${delayMs}ms backoff · ${reason})…`
+            );
+          }
+        }
+      ).catch(() => null);
+      setRetryStatusText(null);
+      const requestBody =
+        apiPayoutEndpoint === '/api/starting-server'
+          ? {
+              action: 'withdraw',
+              amount: parsedAmt,
+              currency: cleanCurrency,
+              destination: cleanDest,
+              reference: cleanRef,
+              idempotencyKey
+            }
+          : {
+              amount: parsedAmt,
+              currency: cleanCurrency,
+              destination: cleanDest,
+              reference: cleanRef,
+              idempotencyKey
+            };
+
+      const res = await apiFetch(apiPayoutEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody)
+      });
+      const payload = await safeReadJson<{
+        success?: boolean;
+        message?: string;
+        error?: string;
+        data?: {
+          transactionId?: string;
+          status?: string;
+          amount?: number;
+          currency?: string;
+          destination?: string;
+          reference?: string;
+        };
+        withdrawal?: OwnerWithdrawalRecord;
+        verifiableRecord?: VerifiableLedgerRecord;
+        verifiableDatabase?: VerifiableDatabaseReport;
+        ownerPayouts?: OwnerPayoutsResponse;
+        rewards?: RewardsSummaryResponse;
+        revenueEngine?: RevenueEngineResponse;
+      }>(res);
+
+      setSampleJsonPayload(JSON.stringify(payload, null, 2));
+
+      if (!res.ok || payload.success === false) {
+        throw new Error(payload.error || payload.message || 'Payout request did not succeed.');
+      }
+
+      if (payload.verifiableDatabase) {
+        setVerifiableDb(payload.verifiableDatabase);
+      }
+      if (auth.currentUser?.emailVerified && payload.verifiableRecord) {
+        const rec = payload.verifiableRecord;
+        const wd = payload.withdrawal;
+        void (async () => {
+          try {
+            if (!auth.currentUser) return;
+            await syncVerifiableRecordToFirestore(auth.currentUser, rec);
+            if (
+              wd &&
+              (rec.rail === 'ghana_momo' ||
+                rec.rail === 'mobile_money' ||
+                rec.rail === 'paystack_merchant' ||
+                rec.rail === 'ghanapay_transfer')
+            ) {
+              await syncMomoWithdrawalOrderToFirestore(auth.currentUser, {
+                id: wd.id,
+                destinationLabel: wd.destinationLabel,
+                maskedAccount: wd.maskedAccount,
+                networkCode: rec.networkCode || 'MTN',
+                currency: wd.currencyLocal || wd.currency || 'GHS',
+                amountUsd: wd.amountUsd,
+                feeUsd: wd.processorFeeUsd ?? 0,
+                netSettledUsd: wd.netSettledUsd ?? wd.amountUsd,
+                amountGhs: wd.amountLocal ?? 0,
+                settlementMode: wd.settlementMode ?? 'live_treasury_ledger',
+                settlementReference: wd.settlementReference ?? wd.id,
+                status: wd.status,
+                verifiableRecordHash: rec.recordHash,
+                note: wd.note
+              });
+            }
+            await refreshFirestoreSnapshots(auth.currentUser.uid);
+          } catch {
+            // Optional background Cloud Firestore backup must never disrupt live withdrawals
+          }
+        })();
+      }
+
+      if (payload.ownerPayouts) {
+        onUpdated({
+          ownerPayouts: payload.ownerPayouts,
+          rewards: payload.rewards,
+          revenueEngine: payload.revenueEngine,
+          availableUsd: payload.ownerPayouts.balances.availableUsd
+        });
+      }
+
+      const txnId = payload.data?.transactionId || 'Recorded';
+      const txnStatus = payload.data?.status || 'processing';
+      setApiPayoutFeedback({
+        type: 'success',
+        text: `${payload.message || 'Payout initiated successfully'} (${txnId} · ${txnStatus})`
+      });
+    } catch (err: unknown) {
+      setApiPayoutFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to complete live payout request.'
+      });
+    } finally {
+      setApiPayoutSubmitting(false);
+    }
+  };
 
   useEffect(() => {
-    if (sampleJsonOpen) {
-      void fetchWithdrawalSampleHttp200Json();
+    if (sampleJsonOpen && !sampleJsonPayload) {
+      void wakeLivePayoutStartingServer();
     }
-  }, [sampleJsonOpen, fetchWithdrawalSampleHttp200Json]);
+  }, [sampleJsonOpen, sampleJsonPayload, wakeLivePayoutStartingServer]);
 
   const handleCopySampleHttp200Json = async () => {
     if (!sampleJsonPayload) return;
@@ -722,9 +1800,71 @@ export function OwnerWithdrawalSection({
     return () => unsub();
   }, [refreshFirestoreSnapshots]);
 
+  const syncAutoPayoutFormFromPayload = useCallback((payload: AutoPayoutsApiPayload) => {
+    setAutoPayoutsData(payload);
+    setAutoEnabledInput(Boolean(payload.config.enabled));
+    setAutoTriggerModeInput(payload.config.triggerMode);
+    setAutoThresholdInput(payload.config.minimumThresholdUsd.toFixed(2));
+    setAutoReserveFloorInput(payload.config.reserveFloorUsd.toFixed(2));
+    setAutoScheduleInput(payload.config.scheduleInterval);
+    setAutoTargetMethodIdInput(
+      payload.config.targetMethodId ??
+        payload.selectedMethod?.id ??
+        payload.eligibleMethods[0]?.id ??
+        ''
+    );
+    if (payload.paystackBalance) {
+      setPaystackBalanceState(payload.paystackBalance);
+    }
+  }, []);
+
+  const fetchAutoPayoutsAndPaystackData = useCallback(async () => {
+    try {
+      const [autoRes, banksRes, transfersRes] = await Promise.all([
+        apiFetch('/api/owner/auto-payouts', { cache: 'no-store' }),
+        apiFetch('/api/paystack/banks?country=ghana&type=all', { cache: 'no-store' }),
+        apiFetch('/api/paystack/transfers', { cache: 'no-store' })
+      ]);
+      const [autoPayload, banksPayload, transfersPayload] = await Promise.all([
+        safeReadJson(autoRes),
+        safeReadJson(banksRes),
+        safeReadJson(transfersRes)
+      ]);
+      if (autoRes.ok && autoPayload.config) {
+        syncAutoPayoutFormFromPayload(autoPayload as unknown as AutoPayoutsApiPayload);
+      }
+      if (banksRes.ok) {
+        if (Array.isArray(banksPayload.ghanaBanks)) {
+          setPaystackGhanaBanks(banksPayload.ghanaBanks as PaystackBankEntry[]);
+        }
+        if (Array.isArray(banksPayload.mobileMoneyNetworks)) {
+          setPaystackMomoNetworks(banksPayload.mobileMoneyNetworks as PaystackBankEntry[]);
+        }
+      }
+      if (transfersRes.ok) {
+        if (Array.isArray(transfersPayload.transfers)) {
+          setPaystackTransfers(transfersPayload.transfers as PaystackBeneficiaryTransferRecord[]);
+        }
+        if (transfersPayload.paystackBalance) {
+          setPaystackBalanceState(
+            transfersPayload.paystackBalance as {
+              configured: boolean;
+              availableLocal: number;
+              currency: string;
+              message?: string;
+            }
+          );
+        }
+      }
+    } catch {
+      // Non-fatal background dashboard sync
+    }
+  }, [syncAutoPayoutFormFromPayload]);
+
   useEffect(() => {
     void fetchVerifiableDatabase();
-  }, [fetchVerifiableDatabase, externalRefreshKey]);
+    void fetchAutoPayoutsAndPaystackData();
+  }, [fetchVerifiableDatabase, fetchAutoPayoutsAndPaystackData, externalRefreshKey]);
 
   useEffect(() => {
     if (!hasInitializedMomoAmountRef.current && availableUsd > 0) {
@@ -929,20 +2069,33 @@ export function OwnerWithdrawalSection({
       return;
     }
 
+    const cleanInput = (raw: string) =>
+      raw
+        .normalize('NFKC')
+        .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00A0]/g, '')
+        .replace(/[\u2013\u2014\u2212]/g, '-')
+        .trim();
+
     setAddingMethod(true);
     try {
+      const shouldVerifyPaystack =
+        newRail === 'paystack_merchant' ||
+        newRail === 'ghanapay_transfer' ||
+        newRail === 'ghana_momo' ||
+        newRail === 'mobile_money';
       const res = await apiFetch('/api/owner/withdrawal-methods', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           rail: newRail,
-          accountHolderName: accountHolderName.trim(),
-          destinationLabel: destinationLabel.trim(),
-          accountNumberOrHandle: accountNumberOrHandle.trim(),
-          routingOrCode: routingOrCode.trim(),
+          accountHolderName: cleanInput(accountHolderName),
+          destinationLabel: cleanInput(destinationLabel),
+          accountNumberOrHandle: cleanInput(accountNumberOrHandle),
+          routingOrCode: cleanInput(routingOrCode),
           currency: newRail === 'solana' ? 'SOL' : newCurrency,
-          country: country.trim() || 'Global',
-          setAsDefault
+          country: cleanInput(country) || 'Global',
+          setAsDefault,
+          verifyPaystackRecipient: shouldVerifyPaystack
         })
       });
       const payload = await safeReadJson(res);
@@ -954,9 +2107,11 @@ export function OwnerWithdrawalSection({
         ownerPayouts: payload.ownerPayouts as OwnerPayoutsResponse,
         payoutConfig: payload.payoutConfig as PayoutConfig
       });
+      void fetchAutoPayoutsAndPaystackData();
       setSelectedMethodId(payload.method.id);
       setDestinationLabel('');
       setAccountNumberOrHandle('');
+      setAddMethodVerifyFeedback(null);
       setRoutingOrCode(
         newRail === 'ghanapay_transfer'
           ? 'GCB'
@@ -976,6 +2131,392 @@ export function OwnerWithdrawalSection({
       });
     } finally {
       setAddingMethod(false);
+    }
+  };
+
+  const handleResolveAddMethodAccount = async () => {
+    setAddMethodVerifyFeedback(null);
+    const cleanAcct = accountNumberOrHandle.trim();
+    if (cleanAcct.length < 6) {
+      setAddMethodVerifyFeedback({
+        type: 'error',
+        text: 'Enter a valid Ghana MoMo number or bank account number first.'
+      });
+      return;
+    }
+    const inferredCode = (routingOrCode || (newRail === 'ghanapay_transfer' ? 'GCB' : 'MTN')).trim();
+    const momoCodes = new Set(['MTN', 'VOD', 'ATL', 'TELECEL', 'AIRTELTIGO', 'VODAFONE']);
+    const looksLikeMomo =
+      newRail === 'ghana_momo' ||
+      newRail === 'mobile_money' ||
+      momoCodes.has(inferredCode.toUpperCase()) ||
+      /^0[235]\d{8}$/.test(cleanAcct.replace(/[\s-]/g, ''));
+
+    setResolvingAddMethodAccount(true);
+    try {
+      const res = await apiFetch('/api/paystack/resolve-account', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountNumber: cleanAcct,
+          bankCode: inferredCode,
+          type: looksLikeMomo ? 'mobile_money' : 'ghipss',
+          currency: newCurrency || 'GHS'
+        })
+      });
+      const payload = await safeReadJson(res);
+      if (!res.ok) {
+        throw new Error(String(payload.error || payload.message || 'Account verification failed.'));
+      }
+      if (typeof payload.accountName === 'string' && payload.accountName.trim()) {
+        setAccountHolderName(payload.accountName.trim());
+      }
+      setAddMethodVerifyFeedback({
+        type: 'success',
+        text: String(payload.message || 'Verified via Paystack.')
+      });
+    } catch (err: unknown) {
+      setAddMethodVerifyFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to verify account via Paystack.'
+      });
+    } finally {
+      setResolvingAddMethodAccount(false);
+    }
+  };
+
+  const handleSaveAutoPayouts = async (overrideEnabled?: boolean) => {
+    setAutoPayoutFeedback(null);
+    const thresholdNum = Number(autoThresholdInput);
+    const reserveNum = Number(autoReserveFloorInput);
+    if (!Number.isFinite(thresholdNum) || thresholdNum < 1) {
+      setAutoPayoutFeedback({
+        type: 'error',
+        text: 'Minimum auto-payout threshold must be at least $1.00 USD.'
+      });
+      return;
+    }
+    if (!Number.isFinite(reserveNum) || reserveNum < 0) {
+      setAutoPayoutFeedback({
+        type: 'error',
+        text: 'Reserve floor must be $0.00 or higher.'
+      });
+      return;
+    }
+
+    const nextEnabled =
+      typeof overrideEnabled === 'boolean' ? overrideEnabled : autoEnabledInput;
+
+    setSavingAutoPayouts(true);
+    try {
+      const res = await apiFetch('/api/owner/auto-payouts', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: nextEnabled,
+          triggerMode: autoTriggerModeInput,
+          minimumThresholdUsd: thresholdNum,
+          reserveFloorUsd: reserveNum,
+          scheduleInterval: autoScheduleInput,
+          targetMethodId: autoTargetMethodIdInput || undefined
+        })
+      });
+      const payload = await safeReadJson(res);
+      if (!res.ok) {
+        throw new Error(String(payload.error || 'Could not save auto-payout rules.'));
+      }
+      syncAutoPayoutFormFromPayload(payload as unknown as AutoPayoutsApiPayload);
+      if (payload.ownerPayouts) {
+        onUpdated({ ownerPayouts: payload.ownerPayouts as OwnerPayoutsResponse });
+      }
+      setAutoPayoutFeedback({
+        type: 'success',
+        text: String(payload.message || 'Automatic Paystack payout rules saved.')
+      });
+    } catch (err: unknown) {
+      setAutoPayoutFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to save automatic payout configuration.'
+      });
+    } finally {
+      setSavingAutoPayouts(false);
+    }
+  };
+
+  const handlePreviewAutoPayouts = async () => {
+    setAutoPayoutFeedback(null);
+    setPreviewingAutoPayouts(true);
+    try {
+      const res = await apiFetch('/api/owner/auto-payouts/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}'
+      });
+      const payload = await safeReadJson(res);
+      if (!res.ok) {
+        throw new Error(String(payload.error || 'Unable to preview automatic payout eligibility.'));
+      }
+      syncAutoPayoutFormFromPayload(payload as unknown as AutoPayoutsApiPayload);
+      setAutoPayoutFeedback({
+        type: 'success',
+        text: `Dry-Run Preview: ${String(payload.message || '')}`
+      });
+    } catch (err: unknown) {
+      setAutoPayoutFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to preview eligibility.'
+      });
+    } finally {
+      setPreviewingAutoPayouts(false);
+    }
+  };
+
+  const handleRunAutoPayoutSweepNow = async () => {
+    setAutoPayoutFeedback(null);
+    setRunningAutoSweep(true);
+    try {
+      const res = await apiFetch('/api/owner/auto-payouts/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ forceWhenDisabled: false })
+      });
+      const payload = await safeReadJson(res);
+      if (payload.autoPayouts) {
+        syncAutoPayoutFormFromPayload(payload.autoPayouts as AutoPayoutsApiPayload);
+      }
+      if (payload.ownerPayouts) {
+        onUpdated({
+          ownerPayouts: payload.ownerPayouts as OwnerPayoutsResponse,
+          availableUsd: (payload.ownerPayouts as OwnerPayoutsResponse).balances.availableUsd
+        });
+      }
+      void fetchAutoPayoutsAndPaystackData();
+      void fetchVerifiableDatabase();
+      if (!res.ok) {
+        throw new Error(String(payload.error || payload.message || 'Auto-payout sweep failed.'));
+      }
+      setAutoPayoutFeedback({
+        type: payload.executed ? 'success' : 'error',
+        text: String(payload.message || 'Auto-payout sweep completed.')
+      });
+    } catch (err: unknown) {
+      setAutoPayoutFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to execute automatic Paystack sweep.'
+      });
+    } finally {
+      setRunningAutoSweep(false);
+    }
+  };
+
+  const handleResolveUserTransferAccount = async () => {
+    setUserTransferFeedback(null);
+    setUserAccountResolutionInfo(null);
+    const cleanAcc = userTransferAccount.trim();
+    if (cleanAcc.length < 6) {
+      setUserTransferFeedback({
+        type: 'error',
+        text:
+          userTransferType === 'mobile_money'
+            ? 'Enter a valid 10-digit Ghana Mobile Money number.'
+            : 'Enter a valid Ghana bank account number.'
+      });
+      return;
+    }
+
+    setResolvingUserAccount(true);
+    try {
+      const res = await apiFetch('/api/paystack/resolve-account', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountNumber: cleanAcc,
+          bankCode: userTransferBankCode,
+          type: userTransferType,
+          currency: 'GHS'
+        })
+      });
+      const payload = await safeReadJson(res);
+      if (!res.ok) {
+        throw new Error(String(payload.error || payload.message || 'Account resolution failed.'));
+      }
+      if (typeof payload.accountName === 'string' && payload.accountName.trim()) {
+        setUserTransferRecipientName(payload.accountName.trim());
+      }
+      setUserAccountResolutionInfo(String(payload.message || 'Account format verified.'));
+    } catch (err: unknown) {
+      setUserTransferFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to resolve account via Paystack.'
+      });
+    } finally {
+      setResolvingUserAccount(false);
+    }
+  };
+
+  const handleSendPaystackBeneficiaryTransfer = async (e: FormEvent) => {
+    e.preventDefault();
+    setUserTransferFeedback(null);
+    const amt = Number(userTransferAmountGhs);
+    if (!userTransferRecipientName.trim() || !userTransferAccount.trim() || !Number.isFinite(amt) || amt < 1) {
+      setUserTransferFeedback({
+        type: 'error',
+        text: 'Enter recipient name, account/MoMo number, bank/network, and amount >= GH₵ 1.00.'
+      });
+      return;
+    }
+
+    const bankList =
+      userTransferType === 'mobile_money'
+        ? paystackMomoNetworks.length > 0
+          ? paystackMomoNetworks
+          : GHANA_MOMO_NETWORK_OPTIONS.map((m) => ({
+              name: m.label,
+              code: m.code,
+              type: 'mobile_money',
+              currency: 'GHS',
+              country: 'Ghana'
+            }))
+        : paystackGhanaBanks.length > 0
+          ? paystackGhanaBanks
+          : GHANA_BANK_OPTIONS.map((b) => ({
+              name: b.label,
+              code: b.code,
+              type: 'ghipss',
+              currency: 'GHS',
+              country: 'Ghana'
+            }));
+
+    const matchedBank = bankList.find((b) => b.code === userTransferBankCode);
+    const idempotencyKey =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `PST-${crypto.randomUUID()}`
+        : `PST-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    setSendingUserTransfer(true);
+    try {
+      const res = await apiFetch('/api/paystack/transfer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          recipientName: userTransferRecipientName.trim(),
+          accountNumber: userTransferAccount.trim(),
+          bankCode: userTransferBankCode,
+          bankOrNetworkName: matchedBank?.name ?? userTransferBankCode,
+          type: userTransferType,
+          currency: 'GHS',
+          amountLocal: amt,
+          fundingSource: userTransferFundingSource,
+          reason: userTransferReason.trim() || 'News Hub 24+ Paystack Payout',
+          idempotencyKey
+        })
+      });
+      const payload = await safeReadJson(res);
+      if (Array.isArray(payload.transfers)) {
+        setPaystackTransfers(payload.transfers as PaystackBeneficiaryTransferRecord[]);
+      }
+      if (payload.paystackBalance) {
+        setPaystackBalanceState(
+          payload.paystackBalance as {
+            configured: boolean;
+            availableLocal: number;
+            currency: string;
+            message?: string;
+          }
+        );
+      }
+      if (payload.ownerPayouts) {
+        const freshOwner = payload.ownerPayouts as OwnerPayoutsResponse;
+        onUpdated({
+          ownerPayouts: freshOwner,
+          availableUsd: freshOwner.balances.availableUsd
+        });
+      }
+      if (!res.ok) {
+        throw new Error(String(payload.error || 'Paystack transfer could not be initiated.'));
+      }
+      setUserTransferAccount('');
+      setUserTransferRecipientName('');
+      setUserAccountResolutionInfo(null);
+      setUserTransferFeedback({
+        type: 'success',
+        text: String(payload.message || 'Paystack transfer initiated.')
+      });
+    } catch (err: unknown) {
+      setUserTransferFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to send Paystack transfer.'
+      });
+    } finally {
+      setSendingUserTransfer(false);
+    }
+  };
+
+  const handleFinalizeBeneficiaryOtp = async (transferCode: string) => {
+    const otpCode = (otpInputsByTransfer[transferCode] ?? '').trim();
+    if (!otpCode) {
+      setUserTransferFeedback({ type: 'error', text: 'Enter the Paystack OTP code first.' });
+      return;
+    }
+    setUserTransferFeedback(null);
+    setFinalizingTransferCode(transferCode);
+    try {
+      const res = await apiFetch('/api/paystack/transfer/finalize-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transferCode, otp: otpCode })
+      });
+      const payload = await safeReadJson(res);
+      if (Array.isArray(payload.transfers)) {
+        setPaystackTransfers(payload.transfers as PaystackBeneficiaryTransferRecord[]);
+      }
+      if (!res.ok) {
+        throw new Error(String(payload.error || 'Unable to finalize transfer OTP.'));
+      }
+      setOtpInputsByTransfer((prev) => {
+        const next = { ...prev };
+        delete next[transferCode];
+        return next;
+      });
+      setUserTransferFeedback({
+        type: 'success',
+        text: String(payload.message || 'Transfer OTP finalized.')
+      });
+    } catch (err: unknown) {
+      setUserTransferFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'OTP finalization failed.'
+      });
+    } finally {
+      setFinalizingTransferCode(null);
+    }
+  };
+
+  const handleVerifyBeneficiaryTransferStatus = async (reference: string) => {
+    setUserTransferFeedback(null);
+    setVerifyingTransferRef(reference);
+    try {
+      const res = await apiFetch(`/api/paystack/transfer/verify/${encodeURIComponent(reference)}`, {
+        cache: 'no-store'
+      });
+      const payload = await safeReadJson(res);
+      if (Array.isArray(payload.transfers)) {
+        setPaystackTransfers(payload.transfers as PaystackBeneficiaryTransferRecord[]);
+      }
+      if (!res.ok) {
+        throw new Error(String(payload.error || 'Could not verify transfer status.'));
+      }
+      setUserTransferFeedback({
+        type: 'success',
+        text: `Transfer ${reference}: gateway status is ${String(payload.gatewayStatus || 'checked')}${payload.reason ? ` (${String(payload.reason)})` : ''}.`
+      });
+    } catch (err: unknown) {
+      setUserTransferFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to verify Paystack transfer status.'
+      });
+    } finally {
+      setVerifyingTransferRef(null);
     }
   };
 
@@ -1065,21 +2606,23 @@ export function OwnerWithdrawalSection({
 
     setWithdrawing(true);
     try {
-      const res = await apiFetch('/api/owner/withdraw', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const cleanNote = withdrawNote
+        .normalize('NFKC')
+        .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00A0]/g, '')
+        .replace(/[\u2013\u2014\u2212]/g, '-')
+        .trim();
+      const payload = await safeWithdrawalPost<Record<string, any>>(
+        '/api/payouts/live',
+        {
+          mode: 'execute',
           methodId: selectedMethodId,
           amountUsd: amountToSubmit,
           sourceScope,
-          note: withdrawNote.trim(),
+          note: cleanNote,
           idempotencyKey
-        })
-      });
-      const payload = await safeReadJson(res);
-      if (!res.ok) {
-        throw new Error(payload.error || 'Owner withdrawal could not be processed.');
-      }
+        },
+        'Owner withdrawal could not be processed.'
+      );
 
       const freshPayouts = payload.ownerPayouts as OwnerPayoutsResponse;
       if (payload.verifiableDatabase) {
@@ -1094,7 +2637,13 @@ export function OwnerWithdrawalSection({
           try {
             if (!auth.currentUser) return;
             await syncVerifiableRecordToFirestore(auth.currentUser, rec);
-            if (wd && (rec.rail === 'ghana_momo' || rec.rail === 'mobile_money')) {
+            if (
+              wd &&
+              (rec.rail === 'ghana_momo' ||
+                rec.rail === 'mobile_money' ||
+                rec.rail === 'paystack_merchant' ||
+                rec.rail === 'ghanapay_transfer')
+            ) {
               await syncMomoWithdrawalOrderToFirestore(auth.currentUser, {
                 id: wd.id,
                 destinationLabel: wd.destinationLabel,
@@ -1426,24 +2975,27 @@ export function OwnerWithdrawalSection({
 
     setWithdrawingMomo(true);
     try {
-      const res = await apiFetch('/api/database/momo-withdraw', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const cleanMomoField = (raw: string) =>
+        raw
+          .normalize('NFKC')
+          .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00A0]/g, '')
+          .replace(/[\u2013\u2014\u2212]/g, '-')
+          .trim();
+      const cleanMomoNote = cleanMomoField(momoNoteInput);
+      const payload = await safeWithdrawalPost<Record<string, any>>(
+        '/api/database/momo-withdraw',
+        {
           ...(momoCurrencyMode === 'GHS'
             ? { amountGhs: Number(parsedMomoRaw.toFixed(2)) }
             : { amountUsd: Number(parsedMomoRaw.toFixed(2)) }),
-          momoPhone: momoPhoneInput.trim(),
+          momoPhone: cleanMomoField(momoPhoneInput),
           networkCode: momoNetworkInput,
-          accountHolderName: momoHolderInput.trim() || 'News Hub 24+ Media Owner',
-          note: momoNoteInput.trim() || undefined,
+          accountHolderName: cleanMomoField(momoHolderInput) || 'Amewornu Derrick',
+          note: cleanMomoNote || undefined,
           idempotencyKey
-        })
-      });
-      const payload = await safeReadJson(res);
-      if (!res.ok) {
-        throw new Error(payload.error || 'Express MTN MoMo withdrawal could not be processed.');
-      }
+        },
+        'Express MTN MoMo withdrawal could not be processed.'
+      );
 
       const freshPayouts = payload.ownerPayouts as OwnerPayoutsResponse;
       const freshDb = payload.verifiableDatabase as VerifiableDatabaseReport | undefined;
@@ -1621,12 +3173,15 @@ export function OwnerWithdrawalSection({
         {/* 4-Column Owner Balance Strip (with SOL equivalent) */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-6 pb-8 border-b border-[#E5E2DC] dark:border-[#2C2A26]">
           <div>
-            <p className="text-xs text-[#57534E] dark:text-[#A8A29E] mb-1">Available to Withdraw</p>
+            <p className="text-xs text-[#57534E] dark:text-[#A8A29E] mb-1">Available to Withdraw (Cleared)</p>
             <p className="font-serif text-2xl sm:text-3xl font-bold text-[#14532D] dark:text-[#4ADE80] tabular-nums">
               ${availableUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </p>
             <p className="font-mono text-xs text-[#57534E] dark:text-[#A8A29E] tabular-nums mt-0.5">
-              ≈ {availableSol.toFixed(4)} SOL · ≈ GH₵ {availableGhs.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} · Never Expires
+              ≈ {availableSol.toFixed(4)} SOL · ≈ GH₵ {availableGhs.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              {(balances?.pendingClearingUsd ?? 0) > 0
+                ? ` · Pending Hold: $${(balances?.pendingClearingUsd ?? 0).toFixed(2)}`
+                : ' · Never Expires'}
             </p>
           </div>
           <div>
@@ -1691,19 +3246,30 @@ export function OwnerWithdrawalSection({
             {/* Left 5 Cols: Live Provider Connection Checklist */}
             <div className="lg:col-span-5 space-y-4">
               <div className="p-4 bg-[#FBF9F5] dark:bg-[#10100F] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md space-y-3">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]">
                     External Disbursement Rail Readiness
                   </p>
-                  <button
-                    type="button"
-                    disabled={checkingPaystackDiag}
-                    onClick={() => void handleCheckPaystackDiagnostics()}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#171715] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm hover:border-[#141413] dark:hover:border-[#F5F3EE] disabled:opacity-50"
-                  >
-                    <RefreshCw className={`w-3 h-3 ${checkingPaystackDiag ? 'animate-spin' : ''}`} />
-                    <span>{checkingPaystackDiag ? 'Checking…' : 'Verify Paystack Key & Patterns'}</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={activatingPayoutServer || processingQueuedLive}
+                      onClick={() => void handleActivatePayoutServer(false)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-[#14532D] hover:bg-[#166534] dark:bg-[#15803D] dark:hover:bg-[#16A34A] rounded-sm disabled:opacity-50"
+                    >
+                      <ShieldCheck className={`w-3 h-3 ${activatingPayoutServer ? 'animate-pulse' : ''}`} />
+                      <span>{activatingPayoutServer ? 'Activating…' : 'Activate Live Payout Server & Balance'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={checkingPaystackDiag}
+                      onClick={() => void handleCheckPaystackDiagnostics()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#171715] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm hover:border-[#141413] dark:hover:border-[#F5F3EE] disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${checkingPaystackDiag ? 'animate-spin' : ''}`} />
+                      <span>{checkingPaystackDiag ? 'Checking…' : 'Verify Paystack Key & Patterns'}</span>
+                    </button>
+                  </div>
                 </div>
                 <div className="space-y-2 text-xs">
                   <div className="flex items-center justify-between gap-2">
@@ -1747,6 +3313,110 @@ export function OwnerWithdrawalSection({
                     </span>
                   </div>
                 </div>
+                {payoutServerActivation && (
+                  <div
+                    role="status"
+                    className={`p-3 rounded-sm border space-y-2 text-[11px] ${
+                      payoutServerActivation.activated && payoutServerActivation.ok
+                        ? 'text-[#14532D] dark:text-[#86EFAC] bg-[#F0FDF4] dark:bg-[#0E2416] border-[#BBF7D0] dark:border-[#166534]'
+                        : 'text-[#92400E] dark:text-[#FCD34D] bg-[#FFFBEB] dark:bg-[#271F0E] border-[#FDE68A] dark:border-[#78350F]'
+                    }`}
+                  >
+                    <p className="font-semibold">{payoutServerActivation.message}</p>
+                    <div className="font-mono space-y-1">
+                      {payoutServerActivation.paystackBalance && (
+                        <p>
+                          Paystack Transfer Balance:{' '}
+                          {payoutServerActivation.paystackBalance.connected
+                            ? payoutServerActivation.paystackBalance.balances.length > 0
+                              ? payoutServerActivation.paystackBalance.balances
+                                  .map((b) => `${b.currency} ${b.balanceLocal.toFixed(2)}`)
+                                  .join(' · ')
+                              : 'GHS 0.00'
+                            : payoutServerActivation.paystackBalance.error || 'Unavailable'}
+                        </p>
+                      )}
+                      {payoutServerActivation.recipientActivation && (
+                        <p>
+                          Recipient Pre-Check:{' '}
+                          {payoutServerActivation.recipientActivation.ok
+                            ? `${payoutServerActivation.recipientActivation.recipientCode ?? 'Active'}${
+                                payoutServerActivation.recipientActivation.accountName
+                                  ? ` (${payoutServerActivation.recipientActivation.accountName})`
+                                  : ''
+                              }`
+                            : payoutServerActivation.recipientActivation.message}
+                        </p>
+                      )}
+                      {payoutServerActivation.characterValidation && payoutServerActivation.kycGate && (
+                        <p>
+                          Preflight: {payoutServerActivation.characterValidation.ok ? 'Characters OK' : payoutServerActivation.characterValidation.error} · KYC {payoutServerActivation.kycGate.status.toUpperCase()}
+                        </p>
+                      )}
+                    </div>
+                    {payoutServerActivation.queuedWithdrawalsCount > 0 && (
+                      <div className="pt-1 flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={processingQueuedLive || activatingPayoutServer}
+                          onClick={() => void handleActivatePayoutServer(true)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-[#141413] hover:bg-[#292524] dark:bg-[#15803D] dark:hover:bg-[#16A34A] rounded-sm disabled:opacity-50"
+                        >
+                          <Send className="w-3 h-3" />
+                          <span>
+                            {processingQueuedLive
+                              ? 'Processing Queued…'
+                              : `Process Queued Withdrawals Live (${payoutServerActivation.queuedWithdrawalsCount})`}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                    {payoutServerActivation.otpPendingWithdrawals &&
+                      payoutServerActivation.otpPendingWithdrawals.length > 0 && (
+                        <div className="pt-2 border-t border-[#BBF7D0] dark:border-[#166534] space-y-2">
+                          <p className="font-semibold">
+                            Paystack Transfer OTP Required ({payoutServerActivation.otpPendingWithdrawals.length})
+                          </p>
+                          {payoutServerActivation.otpPendingWithdrawals.map((pendingOtp) => (
+                            <div
+                              key={pendingOtp.id}
+                              className="flex flex-wrap items-center gap-2 bg-white dark:bg-[#171715] p-2 rounded-sm border border-[#D6D1C7] dark:border-[#3A3732]"
+                            >
+                              <span className="font-mono text-[11px] text-[#141413] dark:text-[#F5F3EE] flex-1 min-w-[140px]">
+                                {pendingOtp.id} · ${pendingOtp.amountUsd.toFixed(2)} ({pendingOtp.transferCode})
+                              </span>
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                maxLength={10}
+                                value={otpInputs[pendingOtp.id] ?? ''}
+                                onChange={(e) =>
+                                  setOtpInputs((prev) => ({ ...prev, [pendingOtp.id]: e.target.value }))
+                                }
+                                placeholder="Paystack OTP"
+                                className="w-28 px-2 py-1 text-[11px] font-mono bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                              />
+                              <button
+                                type="button"
+                                disabled={finalizingOtpId !== null}
+                                onClick={() =>
+                                  void handleFinalizeTransferOtp(pendingOtp.id, pendingOtp.transferCode)
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-[#14532D] hover:bg-[#166534] rounded-sm disabled:opacity-50"
+                              >
+                                <Lock className="w-3 h-3" />
+                                <span>
+                                  {finalizingOtpId === pendingOtp.id
+                                    ? 'Finalizing…'
+                                    : 'Finalize & Activate Payout'}
+                                </span>
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                  </div>
+                )}
                 {paystackDiagResult && (
                   <p
                     role="status"
@@ -1991,6 +3661,640 @@ export function OwnerWithdrawalSection({
                 </span>
               </button>
             </form>
+          </div>
+        </div>
+
+        {/* AUTOMATIC PAYSTACK PAYOUTS (LINKED GHANAIAN BANK ACCOUNT & MOBILE MONEY) */}
+        <div className="bg-white dark:bg-[#171715] border border-[#DFDBD2] dark:border-[#2E2C28] rounded-lg overflow-hidden">
+          <div className="px-6 py-4 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-2.5">
+              <Landmark className="w-4 h-4 text-[#14532D] dark:text-[#4ADE80]" />
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="font-serif text-lg font-bold text-[#141413] dark:text-[#F5F3EE]">
+                    Automatic Paystack Payouts — Linked Ghanaian Bank &amp; Mobile Money
+                  </h3>
+                  <span
+                    className={`text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 border rounded-sm ${
+                      autoPayoutsData?.config.enabled
+                        ? 'text-[#14532D] dark:text-[#4ADE80] border-[#BBF7D0] dark:border-[#14532D] bg-[#F0FDF4] dark:bg-[#0B2213]'
+                        : 'text-[#57534E] dark:text-[#A8A29E] border-[#DFDBD2] dark:border-[#3A3732] bg-white dark:bg-[#141413]'
+                    }`}
+                  >
+                    {autoPayoutsData?.config.autoPausedDueToFailures
+                      ? 'Paused (Failure Guard)'
+                      : autoPayoutsData?.config.enabled
+                        ? 'Auto-Settlement Active'
+                        : 'Manual / Off'}
+                  </span>
+                </div>
+                <p className="text-xs text-[#57534E] dark:text-[#A8A29E] mt-0.5">
+                  Automatically settle your cleared balance into your linked Ghanaian Bank (GhIPSS) or Mobile Money wallet via Paystack Transfers API.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+              <div className="px-3 py-1.5 bg-white dark:bg-[#141413] border border-[#DFDBD2] dark:border-[#2E2C28] rounded-md">
+                <span className="text-[#78716C] mr-1.5">Paystack Balance:</span>
+                <strong className="text-[#141413] dark:text-[#F5F3EE] tabular-nums">
+                  {paystackBalanceState?.configured
+                    ? `${paystackBalanceState.currency} ${paystackBalanceState.availableLocal.toFixed(2)}`
+                    : 'Not Connected'}
+                </strong>
+              </div>
+              <div className="px-3 py-1.5 bg-white dark:bg-[#141413] border border-[#DFDBD2] dark:border-[#2E2C28] rounded-md">
+                <span className="text-[#78716C] mr-1.5">Auto-Settled Total:</span>
+                <strong className="text-[#14532D] dark:text-[#4ADE80] tabular-nums">
+                  ${(autoPayoutsData?.config.totalAutoSettledUsd ?? 0).toFixed(2)}
+                </strong>
+              </div>
+            </div>
+          </div>
+
+          <div className="p-6 space-y-5">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              <div className="flex flex-col justify-between p-3.5 bg-[#FBF9F5] dark:bg-[#121210] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md">
+                <span className="text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]">
+                  Auto-Settlement Status
+                </span>
+                <label className="mt-2 inline-flex items-center gap-2.5 text-xs text-[#292524] dark:text-[#D6D3CD] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoEnabledInput}
+                    onChange={(e) => setAutoEnabledInput(e.target.checked)}
+                    className="rounded border-[#D6D1C7] text-[#14532D] focus:ring-[#14532D]"
+                  />
+                  <span>
+                    {autoEnabledInput
+                      ? 'Enabled — auto-sweep when rules pass'
+                      : 'Paused — settle only on manual action'}
+                  </span>
+                </label>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label
+                    htmlFor="auto-payout-target"
+                    className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD]"
+                  >
+                    Linked Ghana Bank / MoMo Destination
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewRail('paystack_merchant');
+                      setNewCurrency('GHS');
+                      setCountry('Ghana');
+                      setRoutingOrCode(paystackGhanaBanks[0]?.code ?? '040100');
+                      setShowAddForm(true);
+                    }}
+                    className="text-[11px] font-medium text-[#991B1B] dark:text-[#F87171] hover:underline"
+                  >
+                    + Link Ghana Bank
+                  </button>
+                </div>
+                <select
+                  id="auto-payout-target"
+                  value={autoTargetMethodIdInput}
+                  onChange={(e) => setAutoTargetMethodIdInput(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
+                >
+                  {(autoPayoutsData?.eligibleMethods ?? []).length === 0 ? (
+                    <option value="">No eligible Ghana Bank or MoMo linked yet</option>
+                  ) : (
+                    (autoPayoutsData?.eligibleMethods ?? []).map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.destinationLabel} · {m.maskedAccount} ({m.routingOrCode})
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="auto-payout-trigger"
+                  className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD] mb-1"
+                >
+                  Trigger Mode
+                </label>
+                <select
+                  id="auto-payout-trigger"
+                  value={autoTriggerModeInput}
+                  onChange={(e) => setAutoTriggerModeInput(e.target.value as AutoPayoutTriggerMode)}
+                  className="w-full px-3 py-2 text-sm bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
+                >
+                  <option value="threshold_sweep">Threshold Sweep (60s check when cleared &ge; min)</option>
+                  <option value="scheduled_interval">Scheduled Interval (Hourly / Daily / Weekly)</option>
+                  <option value="on_credit">Instant on Verified Credit (Checkout / Webhook)</option>
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="auto-payout-threshold"
+                  className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD] mb-1"
+                >
+                  Minimum Sweep Threshold ($ USD)
+                </label>
+                <input
+                  id="auto-payout-threshold"
+                  type="number"
+                  step="0.50"
+                  min="1.00"
+                  value={autoThresholdInput}
+                  onChange={(e) => setAutoThresholdInput(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="auto-payout-reserve"
+                  className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD] mb-1"
+                >
+                  Wallet Reserve Floor ($ USD kept in wallet)
+                </label>
+                <input
+                  id="auto-payout-reserve"
+                  type="number"
+                  step="0.50"
+                  min="0.00"
+                  value={autoReserveFloorInput}
+                  onChange={(e) => setAutoReserveFloorInput(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="auto-payout-schedule"
+                  className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD] mb-1"
+                >
+                  Schedule Cadence
+                </label>
+                <select
+                  id="auto-payout-schedule"
+                  value={autoScheduleInput}
+                  onChange={(e) => setAutoScheduleInput(e.target.value as AutoPayoutScheduleInterval)}
+                  disabled={autoTriggerModeInput !== 'scheduled_interval'}
+                  className="w-full px-3 py-2 text-sm bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] disabled:opacity-50 focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
+                >
+                  <option value="hourly">Hourly</option>
+                  <option value="daily">Daily</option>
+                  <option value="weekly">Weekly</option>
+                </select>
+              </div>
+            </div>
+
+            {autoPayoutsData?.preview && (
+              <div className="p-3.5 bg-[#FBF9F5] dark:bg-[#121210] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="space-y-0.5">
+                  <p className="font-semibold text-[#141413] dark:text-[#F5F3EE]">
+                    Eligibility Preview ({autoPayoutsData.preview.code}):{' '}
+                    <span className="font-normal text-[#57534E] dark:text-[#A8A29E]">
+                      {autoPayoutsData.preview.reason}
+                    </span>
+                  </p>
+                  <p className="text-[11px] font-mono text-[#78716C] tabular-nums">
+                    Cleared ${autoPayoutsData.preview.clearedAvailableUsd.toFixed(2)} · Sweepable $
+                    {autoPayoutsData.preview.sweepableUsd.toFixed(2)} · Est. Net GH₵{' '}
+                    {autoPayoutsData.preview.estimatedNetGhs.toFixed(2)}
+                    {autoPayoutsData.config.nextSweepAt
+                      ? ` · Next Scheduled: ${new Date(autoPayoutsData.config.nextSweepAt).toLocaleString()}`
+                      : ''}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handlePreviewAutoPayouts}
+                    disabled={previewingAutoPayouts}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-white dark:bg-[#171715] border border-[#D6D1C7] dark:border-[#3A3732] text-[#141413] dark:text-[#F5F3EE] rounded-md hover:bg-[#F5F2EB] dark:hover:bg-[#1F1E1B] disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${previewingAutoPayouts ? 'animate-spin' : ''}`} />
+                    <span>Dry-Run Preview</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveAutoPayouts()}
+                    disabled={savingAutoPayouts}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#141413] hover:bg-[#292524] dark:bg-[#F5F3EE] dark:text-[#141413] dark:hover:bg-[#E7E5E4] rounded-md disabled:opacity-50"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>{savingAutoPayouts ? 'Saving Rules…' : 'Save Auto-Payout Rules'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRunAutoPayoutSweepNow}
+                    disabled={runningAutoSweep || !autoPayoutsData.config.enabled}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#14532D] hover:bg-[#166534] dark:bg-[#15803D] dark:hover:bg-[#16A34A] rounded-md disabled:opacity-50"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>{runningAutoSweep ? 'Sweeping Live…' : 'Run Auto-Sweep Now'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {autoPayoutFeedback && (
+              <p
+                role="status"
+                className={`text-xs px-3 py-2 rounded-md border ${
+                  autoPayoutFeedback.type === 'success'
+                    ? 'bg-[#F0FDF4] dark:bg-[#0B2213] text-[#14532D] dark:text-[#86EFAC] border-[#BBF7D0] dark:border-[#14532D]'
+                    : 'bg-[#FEF2F2] dark:bg-[#2A1212] text-[#991B1B] dark:text-[#FCA5A5] border-[#FECACA] dark:border-[#7F1D1D]'
+                }`}
+              >
+                {autoPayoutFeedback.text}
+              </p>
+            )}
+
+            {(autoPayoutsData?.config.history ?? []).length > 0 && (
+              <div className="border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md overflow-hidden">
+                <div className="px-4 py-2 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] text-[11px] font-semibold uppercase tracking-wider text-[#57534E] dark:text-[#A8A29E]">
+                  Recent Automatic Paystack Sweep History
+                </div>
+                <div className="divide-y divide-[#E5E2DC] dark:divide-[#2C2A26] max-h-56 overflow-y-auto">
+                  {(autoPayoutsData?.config.history ?? []).slice(0, 8).map((run) => (
+                    <div
+                      key={run.id}
+                      className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="space-y-0.5">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono font-semibold text-[#141413] dark:text-[#F5F3EE]">
+                            {run.id}
+                          </span>
+                          <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 border border-[#DFDBD2] dark:border-[#3A3732] rounded-sm text-[#57534E] dark:text-[#A8A29E]">
+                            {run.triggeredBy}
+                          </span>
+                          <span
+                            className={`text-[10px] font-mono uppercase px-1.5 py-0.5 rounded-sm ${
+                              run.status === 'settled'
+                                ? 'bg-[#F0FDF4] text-[#14532D] dark:bg-[#0B2213] dark:text-[#4ADE80]'
+                                : run.status === 'failed'
+                                  ? 'bg-[#FEF2F2] text-[#991B1B] dark:bg-[#2A1212] dark:text-[#FCA5A5]'
+                                  : 'bg-[#F5F2EB] text-[#57534E] dark:bg-[#1C1B19] dark:text-[#A8A29E]'
+                            }`}
+                          >
+                            {run.status}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#57534E] dark:text-[#A8A29E]">{run.reason}</p>
+                      </div>
+                      <div className="text-right font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#A8A29E]">
+                        <div className="text-[#141413] dark:text-[#F5F3EE] font-semibold">
+                          ${run.amountUsd.toFixed(2)}
+                          {run.amountLocal ? ` · GH₵ ${run.amountLocal.toFixed(2)}` : ''}
+                        </div>
+                        <div>{new Date(run.createdAt).toLocaleString()}</div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* PAYSTACK TRANSFERS API — SEND PAYOUTS TO USER MOBILE MONEY OR GHANAIAN BANK ACCOUNTS */}
+        <div className="bg-white dark:bg-[#171715] border border-[#DFDBD2] dark:border-[#2E2C28] rounded-lg overflow-hidden">
+          <div className="px-6 py-4 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-2.5">
+              <Send className="w-4 h-4 text-[#991B1B] dark:text-[#F87171]" />
+              <div>
+                <h3 className="font-serif text-lg font-bold text-[#141413] dark:text-[#F5F3EE]">
+                  Paystack Transfers API — Send User Payouts (Mobile Money &amp; Ghanaian Banks)
+                </h3>
+                <p className="text-xs text-[#57534E] dark:text-[#A8A29E] mt-0.5">
+                  Verify recipient accounts via Paystack, create transfer recipients, send GHS payouts to user MoMo wallets or GhIPSS bank accounts, finalize OTPs, and track live status.
+                </p>
+              </div>
+            </div>
+
+            <div className="inline-flex border border-[#D6D1C7] dark:border-[#3A3732] rounded-md overflow-hidden bg-white dark:bg-[#141413] text-xs font-medium">
+              <button
+                type="button"
+                onClick={() => {
+                  setUserTransferType('mobile_money');
+                  setUserTransferBankCode(paystackMomoNetworks[0]?.code ?? 'MTN');
+                  setUserAccountResolutionInfo(null);
+                }}
+                className={`px-3 py-1.5 transition-colors ${
+                  userTransferType === 'mobile_money'
+                    ? 'bg-[#141413] text-white dark:bg-[#F5F3EE] dark:text-[#141413]'
+                    : 'text-[#57534E] dark:text-[#A8A29E] hover:bg-[#F5F2EB] dark:hover:bg-[#1C1B19]'
+                }`}
+              >
+                Ghana Mobile Money
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setUserTransferType('ghipss');
+                  setUserTransferBankCode(paystackGhanaBanks[0]?.code ?? '040100');
+                  setUserAccountResolutionInfo(null);
+                }}
+                className={`px-3 py-1.5 border-l border-[#D6D1C7] dark:border-[#3A3732] transition-colors ${
+                  userTransferType === 'ghipss'
+                    ? 'bg-[#141413] text-white dark:bg-[#F5F3EE] dark:text-[#141413]'
+                    : 'text-[#57534E] dark:text-[#A8A29E] hover:bg-[#F5F2EB] dark:hover:bg-[#1C1B19]'
+                }`}
+              >
+                Ghana Bank Account (GhIPSS)
+              </button>
+            </div>
+          </div>
+
+          <div className="p-6 space-y-5">
+            <form onSubmit={handleSendPaystackBeneficiaryTransfer} className="space-y-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                <div>
+                  <label
+                    htmlFor="user-transfer-bank"
+                    className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD] mb-1"
+                  >
+                    {userTransferType === 'mobile_money'
+                      ? 'Mobile Money Network'
+                      : 'Ghanaian Bank (Paystack GhIPSS Directory)'}
+                  </label>
+                  <select
+                    id="user-transfer-bank"
+                    value={userTransferBankCode}
+                    onChange={(e) => setUserTransferBankCode(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
+                  >
+                    {userTransferType === 'mobile_money'
+                      ? (paystackMomoNetworks.length > 0
+                          ? paystackMomoNetworks
+                          : GHANA_MOMO_NETWORK_OPTIONS.map((m) => ({
+                              name: m.label,
+                              code: m.code
+                            }))
+                        ).map((net) => (
+                          <option key={net.code} value={net.code}>
+                            {net.name} ({net.code})
+                          </option>
+                        ))
+                      : (paystackGhanaBanks.length > 0
+                          ? paystackGhanaBanks
+                          : GHANA_BANK_OPTIONS.map((b) => ({
+                              name: b.label,
+                              code: b.code
+                            }))
+                        ).map((bank) => (
+                          <option key={bank.code} value={bank.code}>
+                            {bank.name} ({bank.code})
+                          </option>
+                        ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="user-transfer-account"
+                    className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD] mb-1"
+                  >
+                    {userTransferType === 'mobile_money'
+                      ? 'User MoMo Phone Number'
+                      : 'User Bank Account Number'}
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      id="user-transfer-account"
+                      type="text"
+                      required
+                      value={userTransferAccount}
+                      onChange={(e) => setUserTransferAccount(e.target.value)}
+                      placeholder={
+                        userTransferType === 'mobile_money' ? '0557711975' : '0123456789012'
+                      }
+                      className="flex-1 min-w-0 px-3 py-2 text-sm font-mono bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleResolveUserTransferAccount}
+                      disabled={resolvingUserAccount}
+                      className="px-3 py-2 text-xs font-semibold bg-[#F5F2EB] dark:bg-[#1C1B19] border border-[#D6D1C7] dark:border-[#3A3732] text-[#141413] dark:text-[#F5F3EE] rounded-md hover:bg-[#EAE5DC] dark:hover:bg-[#262420] disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {resolvingUserAccount ? 'Verifying…' : 'Verify Name'}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="user-transfer-name"
+                    className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD] mb-1"
+                  >
+                    Recipient Full Legal Name
+                  </label>
+                  <input
+                    id="user-transfer-name"
+                    type="text"
+                    required
+                    value={userTransferRecipientName}
+                    onChange={(e) => setUserTransferRecipientName(e.target.value)}
+                    placeholder="Verified account holder name"
+                    className="w-full px-3 py-2 text-sm bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="user-transfer-amount"
+                    className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD] mb-1"
+                  >
+                    Payout Amount (GHS GH₵)
+                  </label>
+                  <input
+                    id="user-transfer-amount"
+                    type="number"
+                    step="0.50"
+                    min="1.00"
+                    required
+                    value={userTransferAmountGhs}
+                    onChange={(e) => setUserTransferAmountGhs(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="user-transfer-funding"
+                    className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD] mb-1"
+                  >
+                    Funding Source
+                  </label>
+                  <select
+                    id="user-transfer-funding"
+                    value={userTransferFundingSource}
+                    onChange={(e) =>
+                      setUserTransferFundingSource(
+                        e.target.value as 'paystack_balance' | 'creator_wallet'
+                      )
+                    }
+                    className="w-full px-3 py-2 text-sm bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
+                  >
+                    <option value="paystack_balance">
+                      Paystack Merchant Balance ({paystackBalanceState?.currency ?? 'GHS'}{' '}
+                      {(paystackBalanceState?.availableLocal ?? 0).toFixed(2)})
+                    </option>
+                    <option value="creator_wallet">
+                      Creator Wallet Balance (${availableUsd.toFixed(2)} USD cleared)
+                    </option>
+                  </select>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="user-transfer-reason"
+                    className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD] mb-1"
+                  >
+                    Transfer Narration / Reference
+                  </label>
+                  <input
+                    id="user-transfer-reason"
+                    type="text"
+                    value={userTransferReason}
+                    onChange={(e) => setUserTransferReason(e.target.value)}
+                    placeholder="Creator / User payout"
+                    className="w-full px-3 py-2 text-sm bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
+                  />
+                </div>
+              </div>
+
+              {userAccountResolutionInfo && (
+                <p className="text-xs text-[#14532D] dark:text-[#86EFAC] bg-[#F0FDF4] dark:bg-[#0B2213] border border-[#BBF7D0] dark:border-[#14532D] px-3 py-2 rounded-md">
+                  {userAccountResolutionInfo}
+                </p>
+              )}
+
+              {userTransferFeedback && (
+                <p
+                  role="status"
+                  className={`text-xs px-3 py-2 rounded-md border ${
+                    userTransferFeedback.type === 'success'
+                      ? 'bg-[#F0FDF4] dark:bg-[#0B2213] text-[#14532D] dark:text-[#86EFAC] border-[#BBF7D0] dark:border-[#14532D]'
+                      : 'bg-[#FEF2F2] dark:bg-[#2A1212] text-[#991B1B] dark:text-[#FCA5A5] border-[#FECACA] dark:border-[#7F1D1D]'
+                  }`}
+                >
+                  {userTransferFeedback.text}
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <p className="text-[11px] text-[#78716C]">
+                  Uses live Paystack <span className="font-mono">/transferrecipient</span> +{' '}
+                  <span className="font-mono">/transfer</span> endpoints with idempotency protection.
+                </p>
+                <button
+                  type="submit"
+                  disabled={sendingUserTransfer}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-[#991B1B] hover:bg-[#7F1D1D] dark:bg-[#DC2626] dark:hover:bg-[#B91C1C] rounded-md disabled:opacity-50 transition-colors"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>
+                    {sendingUserTransfer
+                      ? 'Sending Paystack Transfer…'
+                      : `Send GH₵ ${(Number(userTransferAmountGhs) || 0).toFixed(2)} via Paystack`}
+                  </span>
+                </button>
+              </div>
+            </form>
+
+            {paystackTransfers.length > 0 && (
+              <div className="border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md overflow-hidden">
+                <div className="px-4 py-2 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#57534E] dark:text-[#A8A29E]">
+                  <span>Paystack User &amp; Beneficiary Transfers ({paystackTransfers.length})</span>
+                  <button
+                    type="button"
+                    onClick={() => void fetchAutoPayoutsAndPaystackData()}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium normal-case text-[#141413] dark:text-[#F5F3EE] hover:underline"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+                <div className="divide-y divide-[#E5E2DC] dark:divide-[#2C2A26] max-h-72 overflow-y-auto">
+                  {paystackTransfers.slice(0, 12).map((tr) => (
+                    <div
+                      key={tr.id}
+                      className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-[#141413] dark:text-[#F5F3EE]">
+                            {tr.recipientName}
+                          </span>
+                          <span className="font-mono text-[#57534E] dark:text-[#A8A29E]">
+                            {tr.bankOrNetworkName} · {tr.accountMasked}
+                          </span>
+                          <span
+                            className={`text-[10px] font-mono uppercase px-1.5 py-0.5 rounded-sm ${
+                              tr.status === 'success'
+                                ? 'bg-[#F0FDF4] text-[#14532D] dark:bg-[#0B2213] dark:text-[#4ADE80]'
+                                : tr.status === 'failed' || tr.status === 'reversed'
+                                  ? 'bg-[#FEF2F2] text-[#991B1B] dark:bg-[#2A1212] dark:text-[#FCA5A5]'
+                                  : 'bg-[#FFFBEB] text-[#92400E] dark:bg-[#271F09] dark:text-[#FCD34D]'
+                            }`}
+                          >
+                            {tr.status}
+                          </span>
+                        </div>
+                        <p className="text-[11px] font-mono text-[#78716C]">
+                          {tr.transferCode} · Ref {tr.reference} · {tr.fundingSource}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono font-semibold text-[#141413] dark:text-[#F5F3EE] tabular-nums mr-1">
+                          {tr.currency} {tr.amountLocal.toFixed(2)}
+                        </span>
+
+                        {tr.requiresOtp && (
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={otpInputsByTransfer[tr.transferCode] ?? ''}
+                              onChange={(e) =>
+                                setOtpInputsByTransfer((prev) => ({
+                                  ...prev,
+                                  [tr.transferCode]: e.target.value
+                                }))
+                              }
+                              placeholder="OTP"
+                              className="w-20 px-2 py-1 text-xs font-mono bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => void handleFinalizeBeneficiaryOtp(tr.transferCode)}
+                              disabled={finalizingTransferCode === tr.transferCode}
+                              className="px-2.5 py-1 text-[11px] font-semibold text-white bg-[#14532D] hover:bg-[#166534] rounded-md disabled:opacity-50"
+                            >
+                              {finalizingTransferCode === tr.transferCode ? 'Sending…' : 'Confirm OTP'}
+                            </button>
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => void handleVerifyBeneficiaryTransferStatus(tr.reference)}
+                          disabled={verifyingTransferRef === tr.reference}
+                          className="px-2.5 py-1 text-[11px] font-medium border border-[#D6D1C7] dark:border-[#3A3732] rounded-md hover:bg-[#F5F2EB] dark:hover:bg-[#1C1B19] disabled:opacity-50"
+                        >
+                          {verifyingTransferRef === tr.reference ? 'Checking…' : 'Verify Status'}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -2370,15 +4674,41 @@ export function OwnerWithdrawalSection({
                     ? 'Solana Public Key (Base58) or .sol Domain'
                     : 'Account Number / IBAN / Email / Phone'}
                 </label>
-                <input
-                  id="owner-account-num"
-                  type="text"
-                  required
-                  value={accountNumberOrHandle}
-                  onChange={(e) => setAccountNumberOrHandle(e.target.value)}
-                  placeholder={activeRailMeta?.placeholderAccount ?? 'Account identifier'}
-                  className="w-full px-3 py-2 text-sm font-mono bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] placeholder:text-[#78716C] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
-                />
+                <div className="flex gap-2">
+                  <input
+                    id="owner-account-num"
+                    type="text"
+                    required
+                    value={accountNumberOrHandle}
+                    onChange={(e) => setAccountNumberOrHandle(e.target.value)}
+                    placeholder={activeRailMeta?.placeholderAccount ?? 'Account identifier'}
+                    className="flex-1 min-w-0 px-3 py-2 text-sm font-mono bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] placeholder:text-[#78716C] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
+                  />
+                  {(newRail === 'paystack_merchant' ||
+                    newRail === 'ghanapay_transfer' ||
+                    newRail === 'ghana_momo' ||
+                    newRail === 'mobile_money') && (
+                    <button
+                      type="button"
+                      onClick={handleResolveAddMethodAccount}
+                      disabled={resolvingAddMethodAccount}
+                      className="px-3 py-2 text-xs font-semibold bg-[#F5F2EB] dark:bg-[#1C1B19] border border-[#D6D1C7] dark:border-[#3A3732] text-[#141413] dark:text-[#F5F3EE] rounded-md hover:bg-[#EAE5DC] dark:hover:bg-[#262420] disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {resolvingAddMethodAccount ? 'Verifying…' : 'Verify Account'}
+                    </button>
+                  )}
+                </div>
+                {addMethodVerifyFeedback && (
+                  <p
+                    className={`mt-1 text-[11px] ${
+                      addMethodVerifyFeedback.type === 'success'
+                        ? 'text-[#14532D] dark:text-[#86EFAC]'
+                        : 'text-[#991B1B] dark:text-[#FCA5A5]'
+                    }`}
+                  >
+                    {addMethodVerifyFeedback.text}
+                  </p>
+                )}
               </div>
 
               <div>
@@ -2426,7 +4756,10 @@ export function OwnerWithdrawalSection({
                     onChange={(e) => setRoutingOrCode(e.target.value)}
                     className="w-full px-3 py-2 text-sm bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
                   >
-                    {GHANA_BANK_OPTIONS.map((bank) => (
+                    {(paystackGhanaBanks.length > 0
+                      ? paystackGhanaBanks.map((b) => ({ code: b.code, label: `${b.name} (${b.code})` }))
+                      : GHANA_BANK_OPTIONS
+                    ).map((bank) => (
                       <option key={bank.code} value={bank.code}>
                         {bank.label}
                       </option>
@@ -2440,14 +4773,20 @@ export function OwnerWithdrawalSection({
                     className="w-full px-3 py-2 text-sm bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-md text-[#141413] dark:text-[#F5F3EE] focus:outline-none focus:border-[#141413] dark:focus:border-[#F5F3EE]"
                   >
                     <optgroup label="Ghana Mobile Money (Paystack MoMo)">
-                      {GHANA_MOMO_NETWORK_OPTIONS.map((net) => (
+                      {(paystackMomoNetworks.length > 0
+                        ? paystackMomoNetworks.map((n) => ({ code: n.code, label: n.name }))
+                        : GHANA_MOMO_NETWORK_OPTIONS
+                      ).map((net) => (
                         <option key={net.code} value={net.code}>
                           {net.label}
                         </option>
                       ))}
                     </optgroup>
                     <optgroup label="Ghana Banks (Paystack GhIPSS)">
-                      {GHANA_BANK_OPTIONS.map((bank) => (
+                      {(paystackGhanaBanks.length > 0
+                        ? paystackGhanaBanks.map((b) => ({ code: b.code, label: `${b.name} (${b.code})` }))
+                        : GHANA_BANK_OPTIONS
+                      ).map((bank) => (
                         <option key={bank.code} value={bank.code}>
                           {bank.label}
                         </option>
@@ -2689,6 +5028,26 @@ export function OwnerWithdrawalSection({
                 </span>
               </div>
 
+              {data?.complianceGate && (
+                <div className="px-3.5 py-2.5 bg-[#FBF9F5] dark:bg-[#10100F] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                  <span
+                    className={
+                      data.complianceGate.kycGate.allowed
+                        ? 'font-semibold text-[#14532D] dark:text-[#4ADE80]'
+                        : 'font-semibold text-[#991B1B] dark:text-[#F87171]'
+                    }
+                  >
+                    KYC Gate ({data.complianceGate.kycGate.provider.toUpperCase()}):{' '}
+                    {data.complianceGate.kycGate.allowed
+                      ? 'Verified'
+                      : `Locked (${data.complianceGate.kycGate.status})`}
+                  </span>
+                  <span className="text-[#57534E] dark:text-[#A8A29E] tabular-nums">
+                    Tax: {data.complianceGate.taxProfile?.formType ?? 'GRA TIN'} ({data.complianceGate.taxProfile?.withholdingRatePercent ?? 0}% WHT) · Pending Hold: ${(data.complianceGate.clearingSummary.pendingClearingUsd ?? 0).toFixed(2)}
+                  </span>
+                </div>
+              )}
+
               <div>
                 <label htmlFor="withdraw-destination" className="block text-xs font-medium text-[#292524] dark:text-[#D6D3CD] mb-1">
                   Destination Withdrawal Account
@@ -2920,47 +5279,456 @@ export function OwnerWithdrawalSection({
 
               <details
                 open={sampleJsonOpen}
-                onToggle={(e) => setSampleJsonOpen((e.currentTarget as HTMLDetailsElement).open)}
+                onToggle={(e) => {
+                  const nextOpen = (e.currentTarget as HTMLDetailsElement).open;
+                  setSampleJsonOpen(nextOpen);
+                  if (nextOpen && !sampleJsonPayload && !loadingSampleJson) {
+                    void wakeLivePayoutStartingServer();
+                  }
+                  if (nextOpen && !startupConfigState) {
+                    void fetchStartupConfigAndSteps(false);
+                  }
+                }}
                 className="mx-5 mt-3 border border-[#E5E2DC] dark:border-[#2C2A26] rounded-md bg-[#FBF9F5] dark:bg-[#10100F] overflow-hidden"
               >
                 <summary className="px-3.5 py-2.5 cursor-pointer list-none flex items-center justify-between gap-2 text-xs font-medium text-[#141413] dark:text-[#F5F3EE]">
                   <span className="inline-flex items-center gap-2">
                     <FileJson className="w-3.5 h-3.5 text-[#991B1B] dark:text-[#F87171]" />
-                    <span>Withdrawal HTTP 200 JSON Contract (Non-Mutating Preview)</span>
+                    <span>Live Payout Gateway &amp; HTTP 200 JSON Console</span>
                   </span>
                   <span className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E]">
-                    GET /api/owner/withdraw/http-200-sample
+                    POST /api/starting-server · POST /api/payout
                   </span>
                 </summary>
-                <div className="px-3.5 pb-3 pt-1 border-t border-[#E5E2DC] dark:border-[#2C2A26] space-y-2">
+                <div className="px-3.5 pb-3.5 pt-2 border-t border-[#E5E2DC] dark:border-[#2C2A26] space-y-3">
+                  {/* Live JSON Starting Server & Direct Gateway Transaction Dispatch Form */}
+                  <form
+                    onSubmit={handleSubmitDirectApiPayout}
+                    noValidate
+                    className="p-3 bg-white dark:bg-[#171715] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-sm space-y-2.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[11px] font-semibold text-[#141413] dark:text-[#F5F3EE]">
+                          Live Transaction Server Dispatch:
+                        </span>
+                        <select
+                          aria-label="Live payout server endpoint"
+                          value={apiPayoutEndpoint}
+                          onChange={(e) =>
+                            setApiPayoutEndpoint(
+                              e.target.value as '/api/starting-server' | '/api/payout'
+                            )
+                          }
+                          className="px-2 py-0.5 text-[11px] font-mono bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                        >
+                          <option value="/api/starting-server">POST /api/starting-server (Live JSON)</option>
+                          <option value="/api/payout">POST /api/payout (Direct Gateway)</option>
+                        </select>
+                      </div>
+                      <span className="text-[11px] font-mono text-[#57534E] dark:text-[#A8A29E] tabular-nums">
+                        Available: ${availableUsd.toFixed(2)} USD
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                      <div>
+                        <label
+                          htmlFor="direct-payout-amount"
+                          className="block text-[11px] font-medium text-[#44403C] dark:text-[#D6D3CD] mb-1"
+                        >
+                          Amount
+                        </label>
+                        <input
+                          id="direct-payout-amount"
+                          type="number"
+                          min="0.01"
+                          step="0.01"
+                          value={apiPayoutAmount}
+                          onChange={(e) => setApiPayoutAmount(e.target.value)}
+                          className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="direct-payout-currency"
+                          className="block text-[11px] font-medium text-[#44403C] dark:text-[#D6D3CD] mb-1"
+                        >
+                          Currency
+                        </label>
+                        <select
+                          id="direct-payout-currency"
+                          value={apiPayoutCurrency}
+                          onChange={(e) =>
+                            setApiPayoutCurrency(
+                              e.target.value as 'USD' | 'GHS' | 'NGN' | 'KES' | 'SOL'
+                            )
+                          }
+                          className="w-full px-2.5 py-1.5 text-xs font-mono bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                        >
+                          <option value="USD">USD</option>
+                          <option value="GHS">GHS</option>
+                          <option value="NGN">NGN</option>
+                          <option value="KES">KES</option>
+                          <option value="SOL">SOL</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="direct-payout-destination"
+                          className="block text-[11px] font-medium text-[#44403C] dark:text-[#D6D3CD] mb-1"
+                        >
+                          Destination
+                        </label>
+                        <select
+                          id="direct-payout-destination"
+                          value={apiPayoutDestination}
+                          onChange={(e) => setApiPayoutDestination(e.target.value)}
+                          className="w-full px-2.5 py-1.5 text-xs bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                        >
+                          <option value="default">Primary Default Method</option>
+                          {methods.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.destinationLabel} ({m.maskedAccount})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="direct-payout-reference"
+                          className="block text-[11px] font-medium text-[#44403C] dark:text-[#D6D3CD] mb-1"
+                        >
+                          Reference
+                        </label>
+                        <input
+                          id="direct-payout-reference"
+                          type="text"
+                          value={apiPayoutReference}
+                          onChange={(e) => setApiPayoutReference(e.target.value)}
+                          placeholder="Live Payout"
+                          className="w-full px-2.5 py-1.5 text-xs bg-[#FBF9F5] dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                        />
+                      </div>
+                    </div>
+
+                    {apiPayoutFeedback && (
+                      <p
+                        role="status"
+                        className={`text-[11px] font-medium px-2.5 py-1.5 rounded-sm border ${
+                          apiPayoutFeedback.type === 'success'
+                            ? 'text-[#14532D] dark:text-[#86EFAC] bg-[#F0FDF4] dark:bg-[#0E2416] border-[#BBF7D0] dark:border-[#166534]'
+                            : 'text-[#991B1B] dark:text-[#FCA5A5] bg-[#FEF2F2] dark:bg-[#2A1515] border-[#FECACA] dark:border-[#7F1D1D]'
+                        }`}
+                      >
+                        {apiPayoutFeedback.text}
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <span className="text-[11px] text-[#57534E] dark:text-[#A8A29E]">
+                        Wakes <span className="font-mono">/api/starting-server</span> then returns strict HTTP 200 JSON <span className="font-mono">{'{ success, message, data }'}</span>.
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={apiPayoutSubmitting}
+                          onClick={() => void handleStartingServerPreflight()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#171715] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm hover:border-[#141413] disabled:opacity-50 whitespace-nowrap shrink-0"
+                        >
+                          <ShieldCheck className="w-3 h-3 text-[#14532D] dark:text-[#86EFAC]" />
+                          <span>Preflight Check</span>
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={apiPayoutSubmitting || availableUsd < 0.01}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold text-white bg-[#14532D] hover:bg-[#166534] rounded-sm disabled:opacity-50 whitespace-nowrap shrink-0"
+                        >
+                          <Send className="w-3 h-3" />
+                          <span>{apiPayoutSubmitting ? 'Processing Payout…' : 'Initiate Live Payout'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11px] text-[#57534E] dark:text-[#A8A29E]">
-                      Matches live <span className="font-mono">POST /api/owner/withdraw</span> HTTP 200 JSON response for your selected rail &amp; amount.
+                      Inspect live JSON endpoints (zero HTML):
                     </span>
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                       <button
                         type="button"
                         disabled={loadingSampleJson}
-                        onClick={() => void fetchWithdrawalSampleHttp200Json()}
-                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#171715] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm hover:border-[#141413] disabled:opacity-50"
+                        onClick={() => void fetchApiHealthHttp200Json()}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#14532D] dark:text-[#86EFAC] bg-[#F0FDF4] dark:bg-[#0E2416] border border-[#BBF7D0] dark:border-[#166534] rounded-sm hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        <FileJson className="w-3 h-3" />
+                        <span>GET /api/health</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={warmingPingRunning || loadingSampleJson}
+                        onClick={() => void handleExecuteWarmPingWithBackoff()}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#14532D] dark:text-[#86EFAC] bg-[#F0FDF4] dark:bg-[#0E2416] border border-[#BBF7D0] dark:border-[#166534] rounded-sm hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${warmingPingRunning ? 'animate-spin' : ''}`} />
+                        <span>{warmingPingRunning ? 'Warming…' : 'Warm Ping + Backoff'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loadingSampleJson}
+                        onClick={() => void fetchStartupConfigAndSteps(true)}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#171715] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm hover:border-[#141413] disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        <FileJson className="w-3 h-3" />
+                        <span>GET /api/startup-config</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loadingSampleJson}
+                        onClick={() => void fetchStartingServerHttp200Json()}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#14532D] dark:text-[#86EFAC] bg-[#F0FDF4] dark:bg-[#0E2416] border border-[#BBF7D0] dark:border-[#166534] rounded-sm hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        <FileJson className="w-3 h-3" />
+                        <span>GET /api/starting-server (HTTP 200)</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loadingSampleJson}
+                        onClick={() => void fetchApiPayoutReadinessJson()}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#171715] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm hover:border-[#141413] disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        <FileJson className="w-3 h-3" />
+                        <span>GET /api/payouts/readiness (HTTP 200)</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loadingSampleJson}
+                        onClick={() => void fastInitiateLivePayoutServer()}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-white bg-[#14532D] hover:bg-[#166534] rounded-sm disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        <Send className="w-3 h-3" />
+                        <span>Fast API Initiate (/api/fast/initiate)</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loadingSampleJson}
+                        onClick={() => void verifyStatusHeadersCurl()}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-[#14532D] dark:text-[#86EFAC] bg-[#F0FDF4] dark:bg-[#0E2416] border border-[#BBF7D0] dark:border-[#166534] rounded-sm hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        <ShieldCheck className="w-3 h-3" />
+                        <span>Verify cURL / Headers / No Splash</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loadingSampleJson}
+                        onClick={() => void initiateLivePayoutHttpServer()}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-[#14532D] dark:text-[#86EFAC] bg-[#F0FDF4] dark:bg-[#0E2416] border border-[#BBF7D0] dark:border-[#166534] rounded-sm hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        <Send className="w-3 h-3" />
+                        <span>Initiate Payout Server (HTTP 200)</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loadingSampleJson}
+                        onClick={() => void wakeLivePayoutStartingServer()}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#171715] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm hover:border-[#141413] disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
                         <RefreshCw className={`w-3 h-3 ${loadingSampleJson ? 'animate-spin' : ''}`} />
-                        <span>{loadingSampleJson ? 'Generating…' : 'Refresh Sample'}</span>
+                        <span>{loadingSampleJson ? 'Waking Server…' : 'Wake Payout Server (HTTP 200)'}</span>
                       </button>
                       <button
                         type="button"
                         disabled={!sampleJsonPayload}
                         onClick={() => void handleCopySampleHttp200Json()}
-                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-white bg-[#141413] dark:bg-[#991B1B] rounded-sm hover:opacity-90 disabled:opacity-50"
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-white bg-[#141413] dark:bg-[#991B1B] rounded-sm hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
                         {copiedSampleJson ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                         <span>{copiedSampleJson ? 'Copied' : 'Copy JSON'}</span>
                       </button>
                     </div>
                   </div>
+                  {retryStatusText && (
+                    <p
+                      role="status"
+                      className="text-[11px] font-mono px-2.5 py-1.5 border border-[#FDE68A] dark:border-[#78350F] bg-[#FFFBEB] dark:bg-[#1F1809] text-[#92400E] dark:text-[#FCD34D] rounded-sm"
+                    >
+                      {retryStatusText}
+                    </p>
+                  )}
                   <pre className="max-h-72 overflow-auto p-3 text-[11px] leading-relaxed font-mono bg-white dark:bg-[#171715] border border-[#E5E2DC] dark:border-[#2C2A26] rounded-sm text-[#141413] dark:text-[#F5F3EE]">
-                    {sampleJsonPayload || (loadingSampleJson ? 'Loading realistic HTTP 200 JSON…' : '{}')}
+                    {sampleJsonPayload || (loadingSampleJson ? 'Waking live HTTP 200 payout server…' : '{}')}
                   </pre>
+
+                  {startupConfigState && (
+                    <div className="pt-3 border-t border-[#E5E2DC] dark:border-[#2C2A26] space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <p className="text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]">
+                            Keep-Warm, Fast Startup &amp; Exponential Backoff Configuration Steps
+                          </p>
+                          <p className="text-[11px] text-[#57534E] dark:text-[#A8A29E] font-mono tabular-nums mt-0.5">
+                            Bind: {startupConfigState.metrics.bindHost ?? '0.0.0.0'}:
+                            {startupConfigState.metrics.port ?? 3000} (
+                            {startupConfigState.metrics.envPortConfigured
+                              ? 'PORT env'
+                              : 'fallback 3000'}
+                            ) · Boot: {startupConfigState.metrics.startupDurationMs ?? '—'}ms ·
+                            Keep-Warm:{' '}
+                            {startupConfigState.metrics.keepWarmActive
+                              ? `Active (${startupConfigState.metrics.intervalSeconds}s)`
+                              : 'Manual'}{' '}
+                            · Pings: {startupConfigState.metrics.successfulPings}/
+                            {startupConfigState.metrics.totalPings} · Backoff:{' '}
+                            {startupConfigState.metrics.backoffPolicy.sampleScheduleMs.join('ms → ')}ms
+                          </p>
+                        </div>
+                      </div>
+                      <div className="divide-y divide-[#E5E2DC] dark:divide-[#2C2A26] border border-[#E5E2DC] dark:border-[#2C2A26] bg-white dark:bg-[#171715]">
+                        {startupConfigState.steps.map((step) => (
+                          <div key={step.stepNumber} className="p-3 space-y-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]">
+                                0{step.stepNumber}. {step.title}
+                              </div>
+                              <span className="text-[11px] font-mono text-[#14532D] dark:text-[#4ADE80]">
+                                {step.impact}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-[#57534E] dark:text-[#A8A29E]">
+                              {step.description}
+                            </p>
+                            <div className="flex items-start justify-between gap-2 bg-[#FBF9F5] dark:bg-[#10100F] border border-[#E5E2DC] dark:border-[#2C2A26] px-2.5 py-2">
+                              <pre className="text-[11px] font-mono text-[#141413] dark:text-[#F5F3EE] overflow-x-auto whitespace-pre-wrap break-all flex-1">
+                                {step.commandOrSnippet}
+                              </pre>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                                    void navigator.clipboard.writeText(step.commandOrSnippet);
+                                    setCopiedStepNumber(step.stepNumber);
+                                    window.setTimeout(() => setCopiedStepNumber(null), 1800);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-mono text-[#141413] dark:text-[#F5F3EE] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm hover:border-[#141413] whitespace-nowrap shrink-0"
+                              >
+                                {copiedStepNumber === step.stepNumber ? (
+                                  <>
+                                    <Check className="w-3 h-3 text-[#14532D] dark:text-[#4ADE80]" />
+                                    <span>Copied</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3 h-3" />
+                                    <span>Copy</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="p-3 border border-[#E5E2DC] dark:border-[#2C2A26] bg-[#FBF9F5] dark:bg-[#10100F] space-y-2.5">
+                        <div>
+                          <p className="text-xs font-semibold text-[#141413] dark:text-[#F5F3EE]">
+                            Standalone Deploy Kit (<span className="font-mono">deploy/payout-server/</span>) &amp; Live HTTPS Verifier
+                          </p>
+                          <p className="text-[11px] text-[#57534E] dark:text-[#A8A29E] mt-0.5">
+                            Download or copy the minimal Express-only <span className="font-mono">server.js</span>, <span className="font-mono">package.json</span>, and host manifests, push to a private GitHub repo, deploy to Render, Railway, or Fly.io with <span className="font-mono">PAYMENT_SECRET_KEY</span> &amp; <span className="font-mono">PAYOUT_SERVER_AUTH_TOKEN</span>, then verify root <span className="font-mono">200 OK</span> JSON below.
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {(['server.js', 'package.json', 'render.yaml', 'fly.toml', 'railway.json'] as const).map(
+                            (kitFile) => (
+                              <div
+                                key={kitFile}
+                                className="inline-flex items-center border border-[#D6D1C7] dark:border-[#3A3732] bg-white dark:bg-[#171715] rounded-sm overflow-hidden"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeployKitFile(kitFile, 'download')}
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-mono text-[#141413] dark:text-[#F5F3EE] hover:bg-[#F5F2EB] dark:hover:bg-[#23221F]"
+                                  title={`Download ${kitFile}`}
+                                >
+                                  <Download className="w-3 h-3" />
+                                  <span>{kitFile}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeployKitFile(kitFile, 'copy')}
+                                  className="inline-flex items-center px-1.5 py-1 text-[10px] font-mono text-[#57534E] dark:text-[#A8A29E] border-l border-[#E5E2DC] dark:border-[#2C2A26] hover:text-[#141413] dark:hover:text-[#F5F3EE]"
+                                  title={`Copy ${kitFile}`}
+                                  aria-label={`Copy ${kitFile}`}
+                                >
+                                  {copiedDeployFile === kitFile ? (
+                                    <Check className="w-3 h-3 text-[#14532D] dark:text-[#4ADE80]" />
+                                  ) : (
+                                    <Copy className="w-3 h-3" />
+                                  )}
+                                </button>
+                              </div>
+                            )
+                          )}
+                        </div>
+                        {deployKitActionStatus && (
+                          <p className="text-[11px] font-mono text-[#14532D] dark:text-[#86EFAC]">
+                            {deployKitActionStatus}
+                          </p>
+                        )}
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            type="url"
+                            value={externalHostUrl}
+                            onChange={(e) => setExternalHostUrl(e.target.value)}
+                            placeholder="https://nh24-live-payout-server.onrender.com"
+                            className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-[#171715] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                          />
+                          <button
+                            type="button"
+                            disabled={externalHostVerifying}
+                            onClick={() => void handleVerifyExternalHttpsHost()}
+                            className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#14532D] hover:bg-[#166534] rounded-sm disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5" />
+                            <span>{externalHostVerifying ? 'Checking HTTPS…' : 'Verify Live HTTPS (200 OK)'}</span>
+                          </button>
+                        </div>
+                        {externalHostResult && (
+                          <div
+                            role="status"
+                            className={`p-2.5 text-[11px] rounded-sm border space-y-1.5 ${
+                              externalHostResult.ok
+                                ? 'text-[#14532D] dark:text-[#86EFAC] bg-[#F0FDF4] dark:bg-[#0E2416] border-[#BBF7D0] dark:border-[#166534]'
+                                : 'text-[#991B1B] dark:text-[#FCA5A5] bg-[#FEF2F2] dark:bg-[#2A1515] border-[#FECACA] dark:border-[#7F1D1D]'
+                            }`}
+                          >
+                            <p className="font-medium">{externalHostResult.message}</p>
+                            {externalHostResult.webhookUrl && (
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-current/15 font-mono">
+                                <span className="break-all">Webhook: {externalHostResult.webhookUrl}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (typeof navigator !== 'undefined' && navigator.clipboard && externalHostResult.webhookUrl) {
+                                      void navigator.clipboard.writeText(externalHostResult.webhookUrl);
+                                      setCopiedWebhookUrl(true);
+                                      window.setTimeout(() => setCopiedWebhookUrl(false), 1800);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] border border-current/30 rounded-sm hover:opacity-80 whitespace-nowrap"
+                                >
+                                  {copiedWebhookUrl ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                                  <span>{copiedWebhookUrl ? 'Copied' : 'Copy Webhook URL'}</span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
               </details>
 
@@ -3012,6 +5780,19 @@ export function OwnerWithdrawalSection({
                 </p>
               )}
 
+              {otpFeedback && (
+                <p
+                  role="status"
+                  className={`mx-5 mt-3 text-xs font-medium px-3 py-2 rounded-md border ${
+                    otpFeedback.type === 'success'
+                      ? 'text-[#14532D] dark:text-[#86EFAC] bg-[#F0FDF4] dark:bg-[#0E2416] border-[#BBF7D0] dark:border-[#166534]'
+                      : 'text-[#991B1B] dark:text-[#FCA5A5] bg-[#FEF2F2] dark:bg-[#2A1515] border-[#FECACA] dark:border-[#7F1D1D]'
+                  }`}
+                >
+                  {otpFeedback.text}
+                </p>
+              )}
+
               <div className="divide-y divide-[#E5E2DC] dark:divide-[#2C2A26] max-h-96 overflow-y-auto">
                 {filteredWithdrawals.length === 0 ? (
                   <p className="px-5 py-6 text-xs text-center text-[#57534E] dark:text-[#A8A29E]">
@@ -3055,7 +5836,11 @@ export function OwnerWithdrawalSection({
                                     : 'bg-[#FFFBEB] dark:bg-[#271F0E] text-[#92400E] dark:text-[#FCD34D] border-[#FDE68A] dark:border-[#78350F]'
                                 }`}
                               >
-                                {isExternalSettled ? 'Live Sent' : 'Queued · Pending Keys'}
+                                {isExternalSettled
+                                  ? 'Live Sent'
+                                  : wd.requiresOtp && wd.paystackTransferCode
+                                    ? 'OTP Confirmation Needed'
+                                    : 'Queued · Pending Keys'}
                               </span>
                             )}
                             {parsedId.isCanonical && (
@@ -3105,7 +5890,7 @@ export function OwnerWithdrawalSection({
                             )}
                           </div>
 
-                          {!isReversed && !isExternalSettled && (
+                          {!isReversed && !isExternalSettled && !(wd.requiresOtp && wd.paystackTransferCode) && (
                             <button
                               type="button"
                               disabled={dispatchingWithdrawalId !== null}
@@ -3116,6 +5901,37 @@ export function OwnerWithdrawalSection({
                               <Send className="w-3 h-3" />
                               <span>{dispatchingWithdrawalId === wd.id ? 'Sending…' : 'Dispatch Live'}</span>
                             </button>
+                          )}
+
+                          {!isReversed && wd.requiresOtp && wd.paystackTransferCode && (
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                maxLength={10}
+                                value={otpInputs[wd.id] ?? ''}
+                                onChange={(e) =>
+                                  setOtpInputs((prev) => ({ ...prev, [wd.id]: e.target.value }))
+                                }
+                                placeholder="Paystack OTP"
+                                aria-label={`Paystack transfer OTP for ${wd.id}`}
+                                className="w-24 px-2 py-1 text-[11px] font-mono bg-white dark:bg-[#171715] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                              />
+                              <button
+                                type="button"
+                                disabled={finalizingOtpId !== null}
+                                onClick={() => void handleFinalizeTransferOtp(wd.id, wd.paystackTransferCode)}
+                                title="Confirm Paystack Transfer OTP to complete disbursement"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-[#14532D] hover:bg-[#166534] dark:bg-[#15803D] dark:hover:bg-[#16A34A] rounded-sm disabled:opacity-50"
+                              >
+                                <Lock className="w-3 h-3" />
+                                <span>
+                                  {finalizingOtpId === wd.id
+                                    ? 'Finalizing…'
+                                    : 'Finalize & Activate Payout'}
+                                </span>
+                              </button>
+                            </div>
                           )}
 
                           {!isReversed && (

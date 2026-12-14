@@ -1,0 +1,17 @@
+{
+  "name": "nh24-live-payout-server",
+  "version": "1.0.0",
+  "description": "Standalone Express Live Payout & Webhook Server",
+  "private": true,
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}

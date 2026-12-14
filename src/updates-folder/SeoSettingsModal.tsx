@@ -6,7 +6,7 @@ import {
   saveSeoSettingsToFirestore,
   type GlobalSeoSettings
 } from '../lib/firebase';
-import { safeReadJson } from '../lib/safeJson';
+import { apiFetch, safeReadJson } from '../lib/safeJson';
 
 export const DEFAULT_GLOBAL_SEO_SETTINGS: GlobalSeoSettings = {
   title: 'News Hub 24+ – Global Breaking News & World Wire',
@@ -109,7 +109,7 @@ export function SeoSettingsModal({
         updatedBy: auth.currentUser?.email || 'News Hub 24+ Desk'
       };
 
-      const res = await fetch('/api/seo-settings', {
+      const res = await apiFetch('/api/seo-settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payloadBody)

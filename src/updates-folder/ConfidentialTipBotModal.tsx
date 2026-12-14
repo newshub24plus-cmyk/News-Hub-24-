@@ -17,7 +17,7 @@ import {
   X
 } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
+import { apiFetch, safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 interface ChatMessage {
   id: string;
@@ -175,7 +175,7 @@ export function ConfidentialTipBotModal({ isOpen, onClose }: ConfidentialTipBotM
 
   useEffect(() => {
     if (!isOpen) return;
-    fetch('/api/confidential-tips/status')
+    apiFetch('/api/confidential-tips/status')
       .then((res) => safeReadJsonOrNull<VaultStatusResponse>(res))
       .then((data) => {
         if (data) setVaultStatus(data);
@@ -243,7 +243,7 @@ export function ConfidentialTipBotModal({ isOpen, onClose }: ConfidentialTipBotM
     setNarrativeDraft((prev) => (prev ? `${prev}\n\n${clientCleaned}` : clientCleaned));
 
     try {
-      const res = await fetch('/api/confidential-tips/chat', {
+      const res = await apiFetch('/api/confidential-tips/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -312,7 +312,7 @@ export function ConfidentialTipBotModal({ isOpen, onClose }: ConfidentialTipBotM
 
     setSealing(true);
     try {
-      const res = await fetch('/api/confidential-tips/submit', {
+      const res = await apiFetch('/api/confidential-tips/submit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -402,7 +402,7 @@ export function ConfidentialTipBotModal({ isOpen, onClose }: ConfidentialTipBotM
 
     setUnlocking(true);
     try {
-      const res = await fetch('/api/confidential-tips/unlock', {
+      const res = await apiFetch('/api/confidential-tips/unlock', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -431,7 +431,7 @@ export function ConfidentialTipBotModal({ isOpen, onClose }: ConfidentialTipBotM
     setUnlockError(null);
 
     try {
-      const res = await fetch('/api/confidential-tips/followup', {
+      const res = await apiFetch('/api/confidential-tips/followup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -8,7 +8,7 @@
       "category": "asset",
       "currency": "USD",
       "apyPercent": 0.5,
-      "balanceUsd": 2852.01,
+      "balanceUsd": 2868.25,
       "description": "Primary liquid USD operating account awaiting sweep or immediate payout."
     },
     "CREATOR_PAYABLE_USD": {
@@ -17,7 +17,7 @@
       "category": "liability",
       "currency": "USD",
       "apyPercent": 0,
-      "balanceUsd": 2136.88,
+      "balanceUsd": 46.15,
       "description": "Withdrawable owner, YouTube/TikTok creator, and partner earnings liability."
     },
     "PLATFORM_RESERVE_USD": {
@@ -81,20 +81,51 @@
   "lifetimeInflowGrossUsd": 0,
   "lifetimeProcessorFeesUsd": 0,
   "lifetimeDisbursedUsd": 0,
-  "entries": [],
+  "entries": [
+    {
+      "id": "TRJ-CLM-KJHI7-I7M",
+      "timestamp": "2026-12-08T10:40:55.135Z",
+      "entryType": "CREATOR_EARNINGS_CLAIM",
+      "debitAccount": "OPERATING_CASH_USD",
+      "creditAccount": "CREATOR_PAYABLE_USD",
+      "amountUsd": 13.05,
+      "currency": "USD",
+      "rail": "creator_earnings_engine",
+      "referenceId": "NH24-AB-KJHI7",
+      "externalVerified": true,
+      "description": "Creator Account Withdrawal · Airtime Bundles (3)",
+      "runningOperatingUsd": 2868.25,
+      "runningCreatorPayableUsd": 46.15
+    },
+    {
+      "id": "TRJ-CLM-KJHI6-NO8",
+      "timestamp": "2026-12-08T10:40:55.134Z",
+      "entryType": "CREATOR_EARNINGS_CLAIM",
+      "debitAccount": "OPERATING_CASH_USD",
+      "creditAccount": "CREATOR_PAYABLE_USD",
+      "amountUsd": 3.19,
+      "currency": "USD",
+      "rail": "creator_earnings_engine",
+      "referenceId": "CE-CLM-KJHI6",
+      "externalVerified": true,
+      "description": "Creator Account Withdrawal · Swept YouTube ($3.19), TikTok ($0.00) & Facebook ($0.00) Creator Earnings into Creator Wallet.",
+      "runningOperatingUsd": 2855.2,
+      "runningCreatorPayableUsd": 33.1
+    }
+  ],
   "lastAudit": {
     "status": "balanced",
-    "checkedAt": "2026-12-04T15:26:49.732Z",
-    "totalDebitsUsd": 2852.01,
-    "totalCreditsUsd": 2136.88,
+    "checkedAt": "2026-12-08T10:40:55.136Z",
+    "totalDebitsUsd": 2868.25,
+    "totalCreditsUsd": 46.15,
     "sandboxEntriesDetected": 0,
-    "unreconciledDeltaUsd": 715.13,
+    "unreconciledDeltaUsd": 2822.1,
     "pendingPayoutMatchDeltaUsd": 0,
     "checksPassed": 4,
     "checksTotal": 4,
     "notes": [
       "Zero sandbox or demo ledger entries detected.",
-      "100%+ creator payout liquidity coverage verified ($2852.01 assets vs $2136.88 payable).",
+      "100%+ creator payout liquidity coverage verified ($2868.25 assets vs $46.15 payable).",
       "Treasury yield allocation weights balanced at exactly 100%.",
       "Live production settlement enforcement active across all payment rails."
     ]

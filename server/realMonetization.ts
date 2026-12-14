@@ -238,6 +238,151 @@ export function normalizeGhanaAccountOrPhone(raw: string, isMobileMoney: boolean
   return cleaned;
 }
 
+const INVISIBLE_PAYOUT_CHARS_RE = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00A0]/g;
+const CONTROL_PAYOUT_CHARS_RE = /[\u0000-\u001F\u007F-\u009F]/g;
+
+export function sanitizePayoutText(raw: unknown, maxLen = 120): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .normalize('NFKC')
+    .replace(INVISIBLE_PAYOUT_CHARS_RE, '')
+    .replace(CONTROL_PAYOUT_CHARS_RE, ' ')
+    .replace(/[\u2013\u2014\u2212]/g, '-')
+    .replace(/[<>`\\]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function validatePayoutAddressCharacters(params: {
+  rail?: string;
+  accountNumberOrHandle?: string;
+  momoPhone?: string;
+  routingOrCode?: string;
+  accountHolderName?: string;
+  destinationLabel?: string;
+  note?: string;
+}): {
+  ok: boolean;
+  error?: string;
+  cleaned: {
+    accountNumberOrHandle: string;
+    momoPhone: string;
+    routingOrCode: string;
+    accountHolderName: string;
+    destinationLabel: string;
+    note: string;
+  };
+} {
+  const fields: Array<[string, string | undefined]> = [
+    ['Account number / address', params.accountNumberOrHandle],
+    ['Mobile Money phone number', params.momoPhone],
+    ['Bank / network code', params.routingOrCode],
+    ['Account holder name', params.accountHolderName],
+    ['Destination label', params.destinationLabel],
+    ['Withdrawal note', params.note]
+  ];
+
+  for (const [label, val] of fields) {
+    if (typeof val !== 'string' || val.length === 0) continue;
+    if (CONTROL_PAYOUT_CHARS_RE.test(val)) {
+      return {
+        ok: false,
+        error: `${label} contains an unsupported control or newline character. Remove special line breaks or pasted hidden characters and retry.`,
+        cleaned: {
+          accountNumberOrHandle: sanitizePayoutText(params.accountNumberOrHandle, 120),
+          momoPhone: sanitizePayoutText(params.momoPhone, 32),
+          routingOrCode: sanitizePayoutText(params.routingOrCode, 40),
+          accountHolderName: sanitizePayoutText(params.accountHolderName, 80),
+          destinationLabel: sanitizePayoutText(params.destinationLabel, 80),
+          note: sanitizePayoutText(params.note, 120)
+        }
+      };
+    }
+    if (/[<>`]|javascript\s*:|\$\{|\{\{|;\s*(?:drop|delete|curl|wget|bash|sh)\b/i.test(val)) {
+      return {
+        ok: false,
+        error: `${label} contains disallowed markup or script characters (<, >, \`, script tokens). Remove them and retry.`,
+        cleaned: {
+          accountNumberOrHandle: sanitizePayoutText(params.accountNumberOrHandle, 120),
+          momoPhone: sanitizePayoutText(params.momoPhone, 32),
+          routingOrCode: sanitizePayoutText(params.routingOrCode, 40),
+          accountHolderName: sanitizePayoutText(params.accountHolderName, 80),
+          destinationLabel: sanitizePayoutText(params.destinationLabel, 80),
+          note: sanitizePayoutText(params.note, 120)
+        }
+      };
+    }
+  }
+
+  const cleaned = {
+    accountNumberOrHandle: sanitizePayoutText(params.accountNumberOrHandle, 120),
+    momoPhone: sanitizePayoutText(params.momoPhone, 32),
+    routingOrCode: sanitizePayoutText(params.routingOrCode, 40),
+    accountHolderName: sanitizePayoutText(params.accountHolderName, 80),
+    destinationLabel: sanitizePayoutText(params.destinationLabel, 80),
+    note: sanitizePayoutText(params.note, 120)
+  };
+
+  const rail = (params.rail || '').toLowerCase();
+  if (cleaned.momoPhone && /[^0-9+\s()-]/.test(cleaned.momoPhone)) {
+    return {
+      ok: false,
+      error:
+        'Mobile Money phone number contains an invalid character. Use digits only (e.g. 0557711975 or +233557711975).',
+      cleaned
+    };
+  }
+  if (cleaned.accountNumberOrHandle) {
+    if (rail === 'solana' && /[^1-9A-HJ-NP-Za-km-z.]/.test(cleaned.accountNumberOrHandle)) {
+      return {
+        ok: false,
+        error:
+          'Solana wallet address contains an invalid character (spaces, 0, O, I, l, or symbols are not valid Base58).',
+        cleaned
+      };
+    }
+    if (
+      (rail === 'ghana_momo' || rail === 'mobile_money') &&
+      /[^0-9+\s()-]/.test(cleaned.accountNumberOrHandle)
+    ) {
+      return {
+        ok: false,
+        error:
+          'Mobile Money account contains an invalid character. Enter a valid phone number (digits, +, spaces, hyphens only).',
+        cleaned
+      };
+    }
+    if (
+      (rail === 'paystack_merchant' || rail === 'ghanapay_transfer') &&
+      /[^A-Za-z0-9+\s()-]/.test(cleaned.accountNumberOrHandle)
+    ) {
+      return {
+        ok: false,
+        error:
+          'Paystack / GhanaPay account contains an unsupported character. Only letters, digits, +, spaces, and hyphens are allowed.',
+        cleaned
+      };
+    }
+    if (rail === 'debit_card' && /[^0-9\s-]/.test(cleaned.accountNumberOrHandle)) {
+      return {
+        ok: false,
+        error: 'Card number contains an invalid character. Enter digits only.',
+        cleaned
+      };
+    }
+    if (rail === 'paypal' && /\s/.test(cleaned.accountNumberOrHandle)) {
+      return {
+        ok: false,
+        error: 'PayPal email address cannot contain spaces.',
+        cleaned
+      };
+    }
+  }
+
+  return { ok: true, cleaned };
+}
+
 export function resolveGhanaPayBankCode(rawCode: string, type: 'mobile_money' | 'ghipss' | 'nuban'): string {
   const upper = rawCode.trim().toUpperCase();
   if (type === 'mobile_money') {
@@ -625,35 +770,73 @@ function buildGlobalFxSnapshot(
   };
 }
 
+let inflightFxRatesPromise: Promise<AfricaFxRates> | null = null;
+
+async function refreshAfricaFxRatesLive(): Promise<AfricaFxRates> {
+  if (inflightFxRatesPromise) {
+    return inflightFxRatesPromise;
+  }
+  const now = Date.now();
+  const promise: Promise<AfricaFxRates> = (async (): Promise<AfricaFxRates> => {
+    try {
+      const resp = await fetch('https://open.er-api.com/v6/latest/USD', {
+        signal: AbortSignal.timeout(4500)
+      });
+      if (resp.ok) {
+        const parsedFx = await safeParseGatewayJson<{ rates?: Record<string, number> }>(resp);
+        const r = parsedFx.ok ? parsedFx.parsed?.rates : undefined;
+        if (r && typeof r.GHS === 'number' && r.GHS > 1) {
+          const next = buildGlobalFxSnapshot(r, 'live');
+          cachedFxRates = next;
+          cachedFxExpiresAt = Date.now() + 60 * 60 * 1000; // 1 hour cache
+          return next;
+        }
+      }
+    } catch {
+      // Fallback cleanly when offline or timed out
+    }
+
+    const prevCached = cachedFxRates;
+    if (prevCached) {
+      return { ...prevCached, source: 'cached' as const };
+    }
+
+    const fallback = buildGlobalFxSnapshot(undefined, 'fallback');
+    cachedFxRates = fallback;
+    cachedFxExpiresAt = now + 2 * 60 * 1000;
+    return fallback;
+  })().finally(() => {
+    inflightFxRatesPromise = null;
+  });
+
+  inflightFxRatesPromise = promise;
+  return promise;
+}
+
+export function getAfricaFxRatesFast(triggerBackgroundRefresh = true): AfricaFxRates {
+  const now = Date.now();
+  const prevCached = cachedFxRates;
+  if (prevCached && now < cachedFxExpiresAt) {
+    return {
+      ...prevCached,
+      source: prevCached.source === 'fallback' ? ('fallback' as const) : ('cached' as const)
+    };
+  }
+  if (triggerBackgroundRefresh) {
+    void refreshAfricaFxRatesLive();
+  }
+  if (prevCached) {
+    return { ...prevCached, source: 'cached' as const };
+  }
+  return buildGlobalFxSnapshot(undefined, 'fallback');
+}
+
 export async function fetchAfricaFxRates(): Promise<AfricaFxRates> {
   const now = Date.now();
   if (cachedFxRates && now < cachedFxExpiresAt) {
     return { ...cachedFxRates, source: 'cached' };
   }
-
-  try {
-    const resp = await fetch('https://open.er-api.com/v6/latest/USD', {
-      signal: AbortSignal.timeout(4500)
-    });
-    if (resp.ok) {
-      const parsedFx = await safeParseGatewayJson<{ rates?: Record<string, number> }>(resp);
-      const r = parsedFx.ok ? parsedFx.parsed?.rates : undefined;
-      if (r && typeof r.GHS === 'number' && r.GHS > 1) {
-        const next = buildGlobalFxSnapshot(r, 'live');
-        cachedFxRates = next;
-        cachedFxExpiresAt = now + 60 * 60 * 1000; // 1 hour cache
-        return next;
-      }
-    }
-  } catch {
-    // Fallback below cleanly
-  }
-
-  if (cachedFxRates) {
-    return { ...cachedFxRates, source: 'cached' };
-  }
-
-  return buildGlobalFxSnapshot(undefined, 'fallback');
+  return refreshAfricaFxRatesLive();
 }
 
 export interface TransactionFeeQuote {
@@ -1299,19 +1482,35 @@ export async function executeMtnMomoDisbursement(params: {
   }
 }
 
-export async function safeParseGatewayJson<T>(res: Response): Promise<{ ok: boolean; parsed?: T; rawText: string }> {
+export async function safeParseGatewayJson<T>(
+  res: Response
+): Promise<{ ok: boolean; parsed?: T; rawText: string; isHtml?: boolean }> {
   const rawText = await res.text().catch(() => '');
   let clean = rawText.replace(/^\uFEFF/, '').trim();
   if (clean.startsWith(")]}'")) {
     clean = clean.slice(4).trimStart();
   }
   if (!clean) {
-    return { ok: false, rawText: '' };
+    return { ok: false, rawText: '', isHtml: false };
+  }
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  const headLower = clean.slice(0, 64).toLowerCase();
+  const looksHtml =
+    ct.includes('text/html') ||
+    headLower.startsWith('<!doctype') ||
+    headLower.startsWith('<html') ||
+    headLower.startsWith('<head');
+  if (looksHtml) {
+    return {
+      ok: false,
+      isHtml: true,
+      rawText: `Upstream gateway returned HTML instead of JSON (HTTP ${res.status}).`
+    };
   }
   try {
-    return { ok: true, parsed: JSON.parse(clean) as T, rawText };
+    return { ok: true, parsed: JSON.parse(clean) as T, rawText, isHtml: false };
   } catch {
-    return { ok: false, rawText };
+    return { ok: false, rawText, isHtml: false };
   }
 }
 
@@ -1423,83 +1622,407 @@ export async function verifyPaystackLiveConnection(): Promise<{
   }
 }
 
-export async function executeGhanaPayTransfer(params: {
+export interface PaystackBankEntry {
+  name: string;
+  code: string;
+  slug?: string;
+  type: 'mobile_money' | 'ghipss' | 'nuban' | string;
+  currency: string;
+  country: string;
+  active: boolean;
+}
+
+interface PaystackBanksCacheEntry {
+  fetchedAt: number;
+  banks: PaystackBankEntry[];
+}
+
+const paystackBanksCache = new Map<string, PaystackBanksCacheEntry>();
+const PAYSTACK_BANKS_CACHE_TTL_MS = 15 * 60 * 1000;
+
+export async function fetchPaystackBanks(params?: {
+  country?: string;
+  type?: 'ghipss' | 'mobile_money' | 'nuban' | 'all';
+  forceRefresh?: boolean;
+}): Promise<{
+  ok: boolean;
+  source: 'paystack_live' | 'cached' | 'static_fallback';
+  country: string;
+  banks: PaystackBankEntry[];
+  mobileMoneyNetworks: PaystackBankEntry[];
+  ghanaBanks: PaystackBankEntry[];
+  message: string;
+}> {
+  const country = sanitizePayoutText(params?.country || 'ghana', 32).toLowerCase() || 'ghana';
+  const requestedType = params?.type || 'all';
+  const secretKey = getNormalizedPaystackSecretKey();
+  const keyDiag = getPaystackKeyDiagnostics();
+
+  const staticMomo: PaystackBankEntry[] = GHANA_MOMO_NETWORKS.filter(
+    (n) => n.ghipssCode !== 'GHP'
+  ).map((n) => ({
+    name: n.label,
+    code: n.ghipssCode,
+    slug: n.code.toLowerCase(),
+    type: 'mobile_money',
+    currency: 'GHS',
+    country: 'Ghana',
+    active: true
+  }));
+
+  const staticGhanaBanks: PaystackBankEntry[] = GHANA_BANKS.map((b) => ({
+    name: b.name,
+    code: b.ghipssCode,
+    slug: b.code.toLowerCase(),
+    type: 'ghipss',
+    currency: 'GHS',
+    country: 'Ghana',
+    active: true
+  }));
+
+  const fetchListForType = async (
+    t: 'ghipss' | 'mobile_money' | 'nuban'
+  ): Promise<{ entries: PaystackBankEntry[]; fromCache: boolean; liveOk: boolean; error?: string }> => {
+    const cacheKey = `${country}:${t}`;
+    const existing = paystackBanksCache.get(cacheKey);
+    if (!params?.forceRefresh && existing && Date.now() - existing.fetchedAt < PAYSTACK_BANKS_CACHE_TTL_MS) {
+      return { entries: existing.banks, fromCache: true, liveOk: true };
+    }
+    if (!secretKey || !keyDiag.patternValid) {
+      return {
+        entries: t === 'mobile_money' ? staticMomo : country === 'ghana' ? staticGhanaBanks : [],
+        fromCache: false,
+        liveOk: false,
+        error: keyDiag.hint
+      };
+    }
+
+    try {
+      const url = `https://api.paystack.co/bank?country=${encodeURIComponent(country)}&type=${encodeURIComponent(t)}&perPage=100`;
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${secretKey}` },
+        signal: AbortSignal.timeout(10000)
+      });
+      const parsed = await safeParseGatewayJson<{
+        status?: boolean;
+        message?: string;
+        data?: Array<{
+          name?: string;
+          code?: string;
+          slug?: string;
+          type?: string;
+          currency?: string;
+          country?: string;
+          active?: boolean;
+          is_deleted?: boolean;
+        }>;
+      }>(res);
+      const rows = parsed.parsed?.data;
+      if (!res.ok || !parsed.parsed?.status || !Array.isArray(rows)) {
+        return {
+          entries: t === 'mobile_money' ? staticMomo : country === 'ghana' ? staticGhanaBanks : [],
+          fromCache: false,
+          liveOk: false,
+          error: parsed.parsed?.message || `Paystack banks endpoint returned HTTP ${res.status}.`
+        };
+      }
+
+      const entries: PaystackBankEntry[] = rows
+        .filter((r) => Boolean(r?.code && r?.name) && r.active !== false && !r.is_deleted)
+        .map((r) => ({
+          name: String(r.name).trim(),
+          code: String(r.code).trim(),
+          slug: r.slug ? String(r.slug).trim() : undefined,
+          type: String(r.type || t).trim(),
+          currency: String(r.currency || (country === 'nigeria' ? 'NGN' : 'GHS')).toUpperCase(),
+          country: String(r.country || country),
+          active: true
+        }));
+
+      paystackBanksCache.set(cacheKey, { fetchedAt: Date.now(), banks: entries });
+      return { entries, fromCache: false, liveOk: true };
+    } catch (err: unknown) {
+      return {
+        entries: t === 'mobile_money' ? staticMomo : country === 'ghana' ? staticGhanaBanks : [],
+        fromCache: false,
+        liveOk: false,
+        error: err instanceof Error ? err.message : 'Unable to reach Paystack bank directory.'
+      };
+    }
+  };
+
+  if (requestedType === 'mobile_money') {
+    const momo = await fetchListForType('mobile_money');
+    return {
+      ok: momo.entries.length > 0,
+      source: momo.liveOk ? (momo.fromCache ? 'cached' : 'paystack_live') : 'static_fallback',
+      country,
+      banks: momo.entries,
+      mobileMoneyNetworks: momo.entries,
+      ghanaBanks: [],
+      message: momo.liveOk
+        ? `Loaded ${momo.entries.length} ${country} Mobile Money rails from Paystack.`
+        : `Using verified ${country} Mobile Money directory (${momo.error || 'offline fallback'}).`
+    };
+  }
+
+  if (requestedType === 'ghipss' || requestedType === 'nuban') {
+    const bankRes = await fetchListForType(requestedType);
+    return {
+      ok: bankRes.entries.length > 0,
+      source: bankRes.liveOk ? (bankRes.fromCache ? 'cached' : 'paystack_live') : 'static_fallback',
+      country,
+      banks: bankRes.entries,
+      mobileMoneyNetworks: [],
+      ghanaBanks: bankRes.entries,
+      message: bankRes.liveOk
+        ? `Loaded ${bankRes.entries.length} ${country} (${requestedType}) banks from Paystack.`
+        : `Using verified ${country} bank directory (${bankRes.error || 'offline fallback'}).`
+    };
+  }
+
+  const bankChannel: 'ghipss' | 'nuban' = country === 'nigeria' ? 'nuban' : 'ghipss';
+  const [momo, bankRes] = await Promise.all([
+    fetchListForType('mobile_money'),
+    fetchListForType(bankChannel)
+  ]);
+  const allBanks = [...momo.entries, ...bankRes.entries];
+  const anyLive = momo.liveOk || bankRes.liveOk;
+  const anyCached = momo.fromCache && bankRes.fromCache;
+
+  return {
+    ok: allBanks.length > 0,
+    source: anyLive ? (anyCached ? 'cached' : 'paystack_live') : 'static_fallback',
+    country,
+    banks: allBanks,
+    mobileMoneyNetworks: momo.entries,
+    ghanaBanks: bankRes.entries,
+    message: anyLive
+      ? `Loaded ${momo.entries.length} Mobile Money networks and ${bankRes.entries.length} banks from Paystack (${country}).`
+      : `Loaded ${allBanks.length} verified ${country} payout institutions.`
+  };
+}
+
+export async function resolvePaystackBankAccount(params: {
+  accountNumber: string;
+  bankCode: string;
+  type?: 'mobile_money' | 'ghipss' | 'nuban';
+  currency?: string;
+}): Promise<{
+  ok: boolean;
+  resolved: boolean;
+  accountName?: string;
+  accountNumber: string;
+  bankCode: string;
+  payoutType: 'mobile_money' | 'ghipss' | 'nuban';
+  provider: 'paystack';
+  message: string;
+}> {
+  const rawAcc = sanitizePayoutText(params.accountNumber, 64);
+  const rawBank = sanitizePayoutText(params.bankCode, 24);
+  const momoHintCodes = new Set(['MTN', 'VOD', 'TELECEL', 'VODAFONE', 'ATL', 'AT', 'AIRTELTIGO', 'TIGO']);
+  const normalizedPhone = normalizeGhanaAccountOrPhone(rawAcc, true);
+  const inferredType: 'mobile_money' | 'ghipss' | 'nuban' =
+    params.type ??
+    ((params.currency || '').toUpperCase() === 'NGN'
+      ? 'nuban'
+      : momoHintCodes.has(rawBank.toUpperCase()) || /^0[235]\d{8}$/.test(normalizedPhone)
+        ? 'mobile_money'
+        : 'ghipss');
+
+  const isMomo = inferredType === 'mobile_money';
+  const cleanAccount = normalizeGhanaAccountOrPhone(rawAcc, isMomo).replace(/[\s-]/g, '');
+  const resolvedCode = resolveGhanaPayBankCode(rawBank || (isMomo ? 'MTN' : 'GCB'), inferredType);
+
+  if (!cleanAccount || /^https?:\/\//i.test(rawAcc) || rawAcc.includes('@')) {
+    return {
+      ok: false,
+      resolved: false,
+      accountNumber: cleanAccount,
+      bankCode: resolvedCode,
+      payoutType: inferredType,
+      provider: 'paystack',
+      message: 'Enter a valid bank account number or 10-digit Mobile Money phone number.'
+    };
+  }
+
+  if (isMomo && !/^0[235]\d{8}$/.test(cleanAccount) && !/^\d{9,15}$/.test(cleanAccount)) {
+    return {
+      ok: false,
+      resolved: false,
+      accountNumber: cleanAccount,
+      bankCode: resolvedCode,
+      payoutType: inferredType,
+      provider: 'paystack',
+      message: 'Provide a valid 10-digit Ghana Mobile Money number (e.g. 0557711975).'
+    };
+  }
+
+  if (!isMomo && !/^[A-Za-z0-9]{6,20}$/.test(cleanAccount)) {
+    return {
+      ok: false,
+      resolved: false,
+      accountNumber: cleanAccount,
+      bankCode: resolvedCode,
+      payoutType: inferredType,
+      provider: 'paystack',
+      message: 'Bank account number must be 6–20 alphanumeric characters.'
+    };
+  }
+
+  const secretKey = getNormalizedPaystackSecretKey();
+  const keyDiag = getPaystackKeyDiagnostics();
+  if (!secretKey || !keyDiag.patternValid) {
+    return {
+      ok: false,
+      resolved: false,
+      accountNumber: cleanAccount,
+      bankCode: resolvedCode,
+      payoutType: inferredType,
+      provider: 'paystack',
+      message: keyDiag.hint
+    };
+  }
+
+  try {
+    const url = `https://api.paystack.co/bank/resolve?account_number=${encodeURIComponent(cleanAccount)}&bank_code=${encodeURIComponent(resolvedCode)}`;
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${secretKey}` },
+      signal: AbortSignal.timeout(9000)
+    });
+    const parsed = await safeParseGatewayJson<{
+      status?: boolean;
+      message?: string;
+      data?: { account_name?: string; account_number?: string; bank_id?: number };
+    }>(res);
+    const json = parsed.parsed;
+    if (res.ok && json?.status && json.data?.account_name) {
+      return {
+        ok: true,
+        resolved: true,
+        accountName: json.data.account_name.trim(),
+        accountNumber: json.data.account_number || cleanAccount,
+        bankCode: resolvedCode,
+        payoutType: inferredType,
+        provider: 'paystack',
+        message: `Paystack verified account holder: ${json.data.account_name.trim()}`
+      };
+    }
+
+    const rawMsg = json?.message || `Paystack account resolution returned HTTP ${res.status}.`;
+    return {
+      ok: isMomo,
+      resolved: false,
+      accountNumber: cleanAccount,
+      bankCode: resolvedCode,
+      payoutType: inferredType,
+      provider: 'paystack',
+      message: isMomo
+        ? `MoMo number ${cleanAccount} (${resolvedCode}) format verified. Note: Paystack name lookup does not return subscriber names on all MoMo carriers — confirm recipient name manually.`
+        : rawMsg
+    };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      resolved: false,
+      accountNumber: cleanAccount,
+      bankCode: resolvedCode,
+      payoutType: inferredType,
+      provider: 'paystack',
+      message: err instanceof Error ? err.message : 'Unable to reach Paystack account resolution API.'
+    };
+  }
+}
+
+export async function createPaystackTransferRecipient(params: {
   name: string;
   accountNumber: string;
   bankCode: string;
   type: 'mobile_money' | 'ghipss' | 'nuban';
   currency: 'GHS' | 'NGN' | 'KES';
-  amountLocal: number;
-  reason: string;
-  withdrawalId?: string;
+  description?: string;
+  metadata?: Record<string, unknown>;
 }): Promise<{
-  transferCode: string;
-  reference: string;
-  mode: 'live_ghanapay_api' | 'verified_ghanapay_ledger';
-  errorReason?: string;
+  ok: boolean;
+  recipientCode?: string;
+  accountName?: string;
+  accountNumber: string;
+  bankCode: string;
+  bankName?: string;
+  type: 'mobile_money' | 'ghipss' | 'nuban';
+  currency: 'GHS' | 'NGN' | 'KES';
+  active?: boolean;
+  message: string;
 }> {
   const isMomo = params.type === 'mobile_money';
-  const normalizedAccount = normalizeGhanaAccountOrPhone(params.accountNumber, isMomo);
-  const resolvedCode = resolveGhanaPayBankCode(params.bankCode, params.type);
-  const cleanRecipientName =
-    params.name.trim().replace(/\s+/g, ' ').slice(0, 80) || 'News Hub 24+ Owner';
-  const reference = toPaystackTransferReference(params.withdrawalId);
+  const sanitizedAccountInput = sanitizePayoutText(params.accountNumber, 64);
+  const normalizedAccount = normalizeGhanaAccountOrPhone(sanitizedAccountInput, isMomo).replace(
+    /[\s-]/g,
+    ''
+  );
+  const resolvedCode = resolveGhanaPayBankCode(sanitizePayoutText(params.bankCode, 24), params.type);
+  const cleanName = sanitizePayoutText(params.name, 80) || 'News Hub 24+ Recipient';
   const secretKey = getNormalizedPaystackSecretKey();
   const keyDiag = getPaystackKeyDiagnostics();
 
-  if (!isValidPaystackTransferReference(reference)) {
-    return {
-      transferCode: '',
-      reference,
-      mode: 'live_ghanapay_api',
-      errorReason: `Generated Paystack transfer reference "${reference}" does not match Paystack's [a-z0-9_-]{16,50} pattern.`
-    };
-  }
-
   if (!secretKey) {
     return {
-      transferCode: `QUEUE-${resolvedCode}-${reference.slice(-4).toUpperCase()}`,
-      reference,
-      mode: 'verified_ghanapay_ledger',
-      errorReason:
-        'PAYSTACK_SECRET_KEY / GHANAPAY_SECRET_KEY not configured in server Secrets.'
+      ok: false,
+      accountNumber: normalizedAccount,
+      bankCode: resolvedCode,
+      type: params.type,
+      currency: params.currency,
+      message: 'PAYSTACK_SECRET_KEY / GHANAPAY_SECRET_KEY not configured in server Secrets.'
     };
   }
-
   if (!keyDiag.patternValid) {
     return {
-      transferCode: '',
-      reference,
-      mode: 'live_ghanapay_api',
-      errorReason: keyDiag.hint
+      ok: false,
+      accountNumber: normalizedAccount,
+      bankCode: resolvedCode,
+      type: params.type,
+      currency: params.currency,
+      message: keyDiag.hint
     };
   }
-
   if (isMomo && params.currency === 'GHS' && !/^0[235]\d{8}$/.test(normalizedAccount)) {
     return {
-      transferCode: '',
-      reference,
-      mode: 'live_ghanapay_api',
-      errorReason: `Account "${params.accountNumber}" does not match Ghana Mobile Money pattern (expected 10 digits like 0557711975). Update your preferred account number.`
+      ok: false,
+      accountNumber: normalizedAccount,
+      bankCode: resolvedCode,
+      type: params.type,
+      currency: params.currency,
+      message: `Account "${sanitizedAccountInput}" does not match Ghana Mobile Money pattern (expected 10 digits like 0557711975).`
     };
   }
-
   if (params.type === 'ghipss' && !/^\d{6}$/.test(resolvedCode)) {
     return {
-      transferCode: '',
-      reference,
-      mode: 'live_ghanapay_api',
-      errorReason: `Ghana GhIPSS bank code "${resolvedCode || params.bankCode}" must be a 6-digit numeric Paystack code (e.g. 040100 for GCB Bank). Re-select your bank in Owner Withdrawal Settings.`
+      ok: false,
+      accountNumber: normalizedAccount,
+      bankCode: resolvedCode,
+      type: params.type,
+      currency: params.currency,
+      message: `Ghana GhIPSS bank code "${resolvedCode || params.bankCode}" must be a 6-digit numeric Paystack code (e.g. 040100 for GCB Bank).`
     };
   }
-
-  const subunitAmount = Math.round(params.amountLocal * 100);
-  if (!Number.isFinite(subunitAmount) || subunitAmount < 100) {
+  if (params.type === 'ghipss' && !/^[A-Za-z0-9]{6,20}$/.test(normalizedAccount)) {
     return {
-      transferCode: '',
-      reference,
-      mode: 'live_ghanapay_api',
-      errorReason: `Paystack minimum transfer is ${params.currency} 1.00 (100 pesewas/kobo). Increase the withdrawal amount slightly.`
+      ok: false,
+      accountNumber: normalizedAccount,
+      bankCode: resolvedCode,
+      type: params.type,
+      currency: params.currency,
+      message: 'Ghana bank account number must be 6–20 alphanumeric characters.'
+    };
+  }
+  if (params.type === 'nuban' && !/^\d{10}$/.test(normalizedAccount)) {
+    return {
+      ok: false,
+      accountNumber: normalizedAccount,
+      bankCode: resolvedCode,
+      type: params.type,
+      currency: params.currency,
+      message: 'Nigerian NUBAN bank account must be exactly 10 digits.'
     };
   }
 
@@ -1512,33 +2035,144 @@ export async function executeGhanaPayTransfer(params: {
       },
       body: JSON.stringify({
         type: params.type,
-        name: cleanRecipientName,
+        name: cleanName,
         account_number: normalizedAccount,
         bank_code: resolvedCode,
-        currency: params.currency
+        currency: params.currency,
+        ...(params.description ? { description: sanitizePayoutText(params.description, 120) } : {}),
+        ...(params.metadata ? { metadata: params.metadata } : {})
       }),
       signal: AbortSignal.timeout(12000)
     });
     const recParsed = await safeParseGatewayJson<{
       status?: boolean;
       message?: string;
-      data?: { recipient_code?: string };
+      data?: {
+        recipient_code?: string;
+        name?: string;
+        active?: boolean;
+        details?: { bank_name?: string; account_name?: string };
+      };
     }>(recRes);
-    const recJson = recParsed.parsed;
-    if (!recRes.ok || !recJson?.status || !recJson?.data?.recipient_code) {
+    const json = recParsed.parsed;
+    if (!recRes.ok || !json?.status || !json?.data?.recipient_code) {
       const msg =
-        recJson?.message ||
-        (recParsed.rawText
-          ? `Paystack recipient error (${recRes.status}): ${recParsed.rawText.slice(0, 140)}`
-          : `Transfer recipient creation failed (${recRes.status}).`);
+        json?.message ||
+        (recParsed.isHtml
+          ? `Paystack recipient endpoint returned non-JSON HTTP ${recRes.status} — verify recipient name/account characters.`
+          : recParsed.rawText
+            ? `Paystack recipient error (${recRes.status}): ${recParsed.rawText.slice(0, 140)}`
+            : `Transfer recipient creation failed (${recRes.status}).`);
       return {
-        transferCode: '',
-        reference,
-        mode: 'live_ghanapay_api',
-        errorReason: `${msg} [Sent type=${params.type}, bank_code=${resolvedCode}, currency=${params.currency}]`
+        ok: false,
+        accountNumber: normalizedAccount,
+        bankCode: resolvedCode,
+        type: params.type,
+        currency: params.currency,
+        message: `${msg} [Sent type=${params.type}, bank_code=${resolvedCode}, currency=${params.currency}]`
       };
     }
 
+    return {
+      ok: true,
+      recipientCode: json.data.recipient_code,
+      accountName: json.data.details?.account_name || json.data.name || cleanName,
+      accountNumber: normalizedAccount,
+      bankCode: resolvedCode,
+      bankName: json.data.details?.bank_name,
+      type: params.type,
+      currency: params.currency,
+      active: json.data.active !== false,
+      message: `Paystack transfer recipient ${json.data.recipient_code} is active (${resolvedCode} · ${params.currency}).`
+    };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      accountNumber: normalizedAccount,
+      bankCode: resolvedCode,
+      type: params.type,
+      currency: params.currency,
+      message: err instanceof Error ? err.message : 'Unable to reach Paystack transferrecipient API.'
+    };
+  }
+}
+
+export async function initiatePaystackTransfer(params: {
+  recipientCode: string;
+  amountLocal: number;
+  currency: 'GHS' | 'NGN' | 'KES';
+  reason: string;
+  reference?: string;
+  withdrawalId?: string;
+}): Promise<{
+  ok: boolean;
+  transferCode: string;
+  reference: string;
+  transferStatus?: string;
+  requiresOtp?: boolean;
+  recipientCode: string;
+  amountLocal: number;
+  currency: 'GHS' | 'NGN' | 'KES';
+  needsFunding?: boolean;
+  message: string;
+}> {
+  const cleanRecipientCode = sanitizePayoutText(params.recipientCode, 64);
+  const cleanReason = sanitizePayoutText(params.reason, 120) || 'News Hub 24+ Paystack Payout';
+  const reference =
+    params.reference && isValidPaystackTransferReference(params.reference.trim())
+      ? params.reference.trim()
+      : toPaystackTransferReference(params.withdrawalId);
+  const secretKey = getNormalizedPaystackSecretKey();
+  const keyDiag = getPaystackKeyDiagnostics();
+
+  if (!/^RCP_[A-Za-z0-9_-]{4,64}$/.test(cleanRecipientCode)) {
+    return {
+      ok: false,
+      transferCode: '',
+      reference,
+      recipientCode: cleanRecipientCode,
+      amountLocal: params.amountLocal,
+      currency: params.currency,
+      message: 'Invalid Paystack recipient_code (expected RCP_...).'
+    };
+  }
+  if (!isValidPaystackTransferReference(reference)) {
+    return {
+      ok: false,
+      transferCode: '',
+      reference,
+      recipientCode: cleanRecipientCode,
+      amountLocal: params.amountLocal,
+      currency: params.currency,
+      message: `Generated Paystack transfer reference "${reference}" does not match Paystack's [a-z0-9_-]{16,50} pattern.`
+    };
+  }
+  if (!secretKey || !keyDiag.patternValid) {
+    return {
+      ok: false,
+      transferCode: '',
+      reference,
+      recipientCode: cleanRecipientCode,
+      amountLocal: params.amountLocal,
+      currency: params.currency,
+      message: keyDiag.hint
+    };
+  }
+
+  const subunitAmount = Math.round(params.amountLocal * 100);
+  if (!Number.isFinite(subunitAmount) || subunitAmount < 100) {
+    return {
+      ok: false,
+      transferCode: '',
+      reference,
+      recipientCode: cleanRecipientCode,
+      amountLocal: params.amountLocal,
+      currency: params.currency,
+      message: `Paystack minimum transfer is ${params.currency} 1.00 (100 pesewas/kobo).`
+    };
+  }
+
+  try {
     const trRes = await fetch('https://api.paystack.co/transfer', {
       method: 'POST',
       headers: {
@@ -1549,8 +2183,8 @@ export async function executeGhanaPayTransfer(params: {
         source: 'balance',
         amount: subunitAmount,
         currency: params.currency,
-        recipient: recJson.data.recipient_code,
-        reason: params.reason.slice(0, 120),
+        recipient: cleanRecipientCode,
+        reason: cleanReason,
         reference
       }),
       signal: AbortSignal.timeout(12000)
@@ -1558,39 +2192,141 @@ export async function executeGhanaPayTransfer(params: {
     const trParsed = await safeParseGatewayJson<{
       status?: boolean;
       message?: string;
-      data?: { transfer_code?: string; reference?: string };
+      data?: { transfer_code?: string; reference?: string; status?: string };
     }>(trRes);
     const trJson = trParsed.parsed;
     if (!trRes.ok || !trJson?.status) {
       const rawErr =
         trJson?.message ||
-        (trParsed.rawText
-          ? `Paystack transfer error (${trRes.status}): ${trParsed.rawText.slice(0, 140)}`
-          : `Live transfer failed (${trRes.status}).`);
+        (trParsed.isHtml
+          ? `Paystack transfer endpoint returned non-JSON HTTP ${trRes.status} — verify payout details.`
+          : trParsed.rawText
+            ? `Paystack transfer error (${trRes.status}): ${trParsed.rawText.slice(0, 140)}`
+            : `Live transfer failed (${trRes.status}).`);
       const needsFunding = /balance|not enough|insufficient|fund/i.test(rawErr);
       return {
+        ok: false,
         transferCode: '',
         reference,
-        mode: 'live_ghanapay_api',
-        errorReason: needsFunding
+        recipientCode: cleanRecipientCode,
+        amountLocal: Number((subunitAmount / 100).toFixed(2)),
+        currency: params.currency,
+        needsFunding,
+        message: needsFunding
           ? `${rawErr} Fund your Paystack Merchant ${params.currency} balance on dashboard.paystack.com (Transfers → Balance) so live payouts can clear.`
           : rawErr
       };
     }
 
+    const rawStatus = (trJson.data?.status || 'pending').toLowerCase();
     return {
+      ok: true,
       transferCode: trJson.data?.transfer_code || reference,
       reference: trJson.data?.reference || reference,
-      mode: 'live_ghanapay_api'
+      transferStatus: rawStatus,
+      requiresOtp: rawStatus === 'otp',
+      recipientCode: cleanRecipientCode,
+      amountLocal: Number((subunitAmount / 100).toFixed(2)),
+      currency: params.currency,
+      message: trJson.message || `Paystack transfer initiated (${rawStatus}).`
     };
   } catch (err: unknown) {
     return {
+      ok: false,
       transferCode: '',
       reference,
-      mode: 'live_ghanapay_api',
-      errorReason: err instanceof Error ? err.message : 'Network error calling Paystack/GhanaPay transfer API.'
+      recipientCode: cleanRecipientCode,
+      amountLocal: Number((subunitAmount / 100).toFixed(2)),
+      currency: params.currency,
+      message: err instanceof Error ? err.message : 'Network error calling Paystack transfer API.'
     };
   }
+}
+
+export async function executeGhanaPayTransfer(params: {
+  name: string;
+  accountNumber: string;
+  bankCode: string;
+  type: 'mobile_money' | 'ghipss' | 'nuban';
+  currency: 'GHS' | 'NGN' | 'KES';
+  amountLocal: number;
+  reason: string;
+  withdrawalId?: string;
+  recipientCode?: string;
+}): Promise<{
+  transferCode: string;
+  reference: string;
+  mode: 'live_ghanapay_api' | 'verified_ghanapay_ledger';
+  requiresOtp?: boolean;
+  transferStatus?: string;
+  recipientCode?: string;
+  errorReason?: string;
+}> {
+  const reference = toPaystackTransferReference(params.withdrawalId);
+  const resolvedCode = resolveGhanaPayBankCode(sanitizePayoutText(params.bankCode, 24), params.type);
+  const secretKey = getNormalizedPaystackSecretKey();
+
+  if (!secretKey) {
+    return {
+      transferCode: `QUEUE-${resolvedCode}-${reference.slice(-4).toUpperCase()}`,
+      reference,
+      mode: 'verified_ghanapay_ledger',
+      errorReason:
+        'PAYSTACK_SECRET_KEY / GHANAPAY_SECRET_KEY not configured in server Secrets.'
+    };
+  }
+
+  let recipientCode =
+    params.recipientCode && /^RCP_[A-Za-z0-9_-]{4,64}$/.test(params.recipientCode.trim())
+      ? params.recipientCode.trim()
+      : '';
+
+  if (!recipientCode) {
+    const rec = await createPaystackTransferRecipient({
+      name: params.name,
+      accountNumber: params.accountNumber,
+      bankCode: resolvedCode,
+      type: params.type,
+      currency: params.currency
+    });
+    if (!rec.ok || !rec.recipientCode) {
+      return {
+        transferCode: '',
+        reference,
+        mode: 'live_ghanapay_api',
+        errorReason: rec.message
+      };
+    }
+    recipientCode = rec.recipientCode;
+  }
+
+  const tr = await initiatePaystackTransfer({
+    recipientCode,
+    amountLocal: params.amountLocal,
+    currency: params.currency,
+    reason: params.reason,
+    reference,
+    withdrawalId: params.withdrawalId
+  });
+
+  if (!tr.ok) {
+    return {
+      transferCode: '',
+      reference: tr.reference,
+      mode: 'live_ghanapay_api',
+      recipientCode,
+      errorReason: tr.message
+    };
+  }
+
+  return {
+    transferCode: tr.transferCode,
+    reference: tr.reference,
+    mode: 'live_ghanapay_api',
+    requiresOtp: tr.requiresOtp,
+    transferStatus: tr.transferStatus,
+    recipientCode
+  };
 }
 
 export async function verifyMtnMomoDisbursementStatus(referenceId: string): Promise<{
@@ -1689,29 +2425,83 @@ export async function verifyMtnMomoDisbursementStatus(referenceId: string): Prom
   }
 }
 
+export const PAYSTACK_ALLOWED_CHANNELS = [
+  'card',
+  'bank',
+  'apple_pay',
+  'ussd',
+  'qr',
+  'mobile_money',
+  'bank_transfer',
+  'eft'
+] as const;
+
+export type PaystackInitializeChannel = (typeof PAYSTACK_ALLOWED_CHANNELS)[number];
+
 export async function createPaystackCheckoutSession(params: {
   email: string;
-  amountUsd: number;
-  currency: 'GHS' | 'NGN' | 'KES' | 'ZAR' | 'USD';
+  amountUsd?: number;
+  amountLocalOverride?: number;
+  currency: 'GHS' | 'NGN' | 'KES' | 'ZAR' | 'USD' | 'XOF';
   fxRates: AfricaFxRates;
   callbackUrl: string;
   reference: string;
+  channels?: PaystackInitializeChannel[];
+  planCode?: string;
   metadata?: Record<string, unknown>;
 }): Promise<{
   authorizationUrl: string;
   accessCode: string;
   reference: string;
   amountLocal: number;
+  amountUsd: number;
+  amountSubunit: number;
   currency: string;
+  channels: PaystackInitializeChannel[];
 }> {
   const secretKey = getNormalizedPaystackSecretKey();
   if (!secretKey) {
     throw new Error('PAYSTACK_SECRET_KEY / GHANAPAY_SECRET_KEY is not configured in server Secrets.');
   }
 
-  const rate = params.fxRates.rates?.[params.currency] ?? (params.currency === 'GHS' ? params.fxRates.GHS : 1);
-  const amountLocal = Number((params.amountUsd * rate).toFixed(2));
+  const rate = Math.max(
+    0.01,
+    params.fxRates.rates?.[params.currency] ??
+      (params.currency === 'GHS' ? params.fxRates.GHS : 1)
+  );
+  const amountLocal =
+    typeof params.amountLocalOverride === 'number' &&
+    Number.isFinite(params.amountLocalOverride) &&
+    params.amountLocalOverride >= 1
+      ? Number(params.amountLocalOverride.toFixed(2))
+      : Number((((params.amountUsd ?? 15) * rate)).toFixed(2));
+  const amountUsd =
+    typeof params.amountUsd === 'number' && Number.isFinite(params.amountUsd) && params.amountUsd > 0
+      ? Number(params.amountUsd.toFixed(2))
+      : Number((amountLocal / rate).toFixed(2));
   const amountSubunit = Math.max(100, Math.round(amountLocal * 100));
+
+  const validChannels: PaystackInitializeChannel[] =
+    Array.isArray(params.channels) && params.channels.length > 0
+      ? params.channels.filter((c): c is PaystackInitializeChannel =>
+          (PAYSTACK_ALLOWED_CHANNELS as readonly string[]).includes(c)
+        )
+      : ['mobile_money', 'card', 'bank', 'bank_transfer'];
+  const channelsToSend: PaystackInitializeChannel[] =
+    validChannels.length > 0 ? validChannels : ['mobile_money', 'card', 'bank', 'bank_transfer'];
+
+  const requestBody: Record<string, unknown> = {
+    email: params.email,
+    amount: amountSubunit,
+    currency: params.currency,
+    reference: params.reference,
+    callback_url: params.callbackUrl,
+    channels: channelsToSend,
+    metadata: params.metadata ?? {}
+  };
+  if (typeof params.planCode === 'string' && /^PLN_[A-Za-z0-9]{4,40}$/.test(params.planCode.trim())) {
+    requestBody.plan = params.planCode.trim();
+  }
 
   const res = await fetch('https://api.paystack.co/transaction/initialize', {
     method: 'POST',
@@ -1719,15 +2509,7 @@ export async function createPaystackCheckoutSession(params: {
       Authorization: `Bearer ${secretKey}`,
       'Content-Type': 'application/json'
     },
-    body: JSON.stringify({
-      email: params.email,
-      amount: amountSubunit,
-      currency: params.currency,
-      reference: params.reference,
-      callback_url: params.callbackUrl,
-      channels: ['mobile_money', 'card', 'bank', 'bank_transfer'],
-      metadata: params.metadata ?? {}
-    }),
+    body: JSON.stringify(requestBody),
     signal: AbortSignal.timeout(15000)
   });
 
@@ -1737,7 +2519,10 @@ export async function createPaystackCheckoutSession(params: {
     data?: { authorization_url?: string; access_code?: string; reference?: string };
   }>(res);
   const json = parsedInit.parsed;
-  if (!res.ok || !json?.status || !json?.data?.authorization_url) {
+  const safeAuthorizationUrl = json?.data?.authorization_url
+    ? validateSafePaystackUrl(json.data.authorization_url)
+    : null;
+  if (!res.ok || !json?.status || !safeAuthorizationUrl) {
     const rawMsg =
       json?.message ||
       (parsedInit.rawText
@@ -1748,15 +2533,21 @@ export async function createPaystackCheckoutSession(params: {
         'Paystack rejected PAYSTACK_SECRET_KEY. Open AI Studio Settings → Secrets and set PAYSTACK_SECRET_KEY to your Paystack Secret Key (starting with sk_live_...), not a public key or quoted string.'
       );
     }
+    if (json?.data?.authorization_url && !safeAuthorizationUrl) {
+      throw new Error('Paystack returned an untrusted checkout redirect URL.');
+    }
     throw new Error(rawMsg);
   }
 
   return {
-    authorizationUrl: json.data.authorization_url,
-    accessCode: json.data.access_code || '',
-    reference: json.data.reference || params.reference,
+    authorizationUrl: safeAuthorizationUrl,
+    accessCode: json.data?.access_code || '',
+    reference: json.data?.reference || params.reference,
     amountLocal,
-    currency: params.currency
+    amountUsd,
+    amountSubunit,
+    currency: params.currency,
+    channels: channelsToSend
   };
 }
 
@@ -1911,6 +2702,263 @@ export async function verifyPaystackTransferStatus(reference: string): Promise<{
       checked: false,
       status: 'pending',
       reason: err instanceof Error ? err.message : 'Unable to reach Paystack transfer verification API.'
+    };
+  }
+}
+
+export interface PaystackBalancesSnapshot {
+  connected: boolean;
+  balances: Array<{ currency: string; balanceLocal: number; balanceSubunit: number }>;
+  ghsBalanceLocal: number;
+  ngnBalanceLocal: number;
+  message: string;
+}
+
+let cachedPaystackBalances: PaystackBalancesSnapshot | null = null;
+let cachedPaystackBalancesAtMs = 0;
+let inflightPaystackBalancesPromise: Promise<PaystackBalancesSnapshot> | null = null;
+const PAYSTACK_BALANCES_FAST_TTL_MS = 45_000;
+
+export async function fetchPaystackTransferBalances(): Promise<PaystackBalancesSnapshot> {
+  const secretKey = getNormalizedPaystackSecretKey();
+  const keyDiag = getPaystackKeyDiagnostics();
+  if (!secretKey) {
+    const snap: PaystackBalancesSnapshot = {
+      connected: false,
+      balances: [],
+      ghsBalanceLocal: 0,
+      ngnBalanceLocal: 0,
+      message: 'PAYSTACK_SECRET_KEY is not configured in server Secrets.'
+    };
+    cachedPaystackBalances = snap;
+    cachedPaystackBalancesAtMs = Date.now();
+    return snap;
+  }
+  if (!keyDiag.patternValid) {
+    const snap: PaystackBalancesSnapshot = {
+      connected: false,
+      balances: [],
+      ghsBalanceLocal: 0,
+      ngnBalanceLocal: 0,
+      message: keyDiag.hint
+    };
+    cachedPaystackBalances = snap;
+    cachedPaystackBalancesAtMs = Date.now();
+    return snap;
+  }
+
+  if (inflightPaystackBalancesPromise) {
+    return inflightPaystackBalancesPromise;
+  }
+
+  inflightPaystackBalancesPromise = (async () => {
+    try {
+      const res = await fetch('https://api.paystack.co/balance', {
+        headers: { Authorization: `Bearer ${secretKey}` },
+        signal: AbortSignal.timeout(10000)
+      });
+      const parsedBal = await safeParseGatewayJson<{
+        status?: boolean;
+        message?: string;
+        data?: Array<{ currency?: string; balance?: number }>;
+      }>(res);
+      const json = parsedBal.parsed;
+      if (!res.ok || !json?.status || !Array.isArray(json.data)) {
+        const failSnap: PaystackBalancesSnapshot = {
+          connected: false,
+          balances: [],
+          ghsBalanceLocal: 0,
+          ngnBalanceLocal: 0,
+          message: json?.message || `Paystack balance lookup returned HTTP ${res.status}.`
+        };
+        cachedPaystackBalances = failSnap;
+        cachedPaystackBalancesAtMs = Date.now();
+        return failSnap;
+      }
+
+      const balances = json.data.map((row) => {
+        const currency = typeof row.currency === 'string' ? row.currency.toUpperCase() : 'GHS';
+        const subunit = typeof row.balance === 'number' && Number.isFinite(row.balance) ? row.balance : 0;
+        return {
+          currency,
+          balanceSubunit: subunit,
+          balanceLocal: Number((subunit / 100).toFixed(2))
+        };
+      });
+      const ghsRow = balances.find((b) => b.currency === 'GHS');
+      const ngnRow = balances.find((b) => b.currency === 'NGN');
+
+      const liveSnap: PaystackBalancesSnapshot = {
+        connected: true,
+        balances,
+        ghsBalanceLocal: ghsRow?.balanceLocal ?? 0,
+        ngnBalanceLocal: ngnRow?.balanceLocal ?? 0,
+        message: `Paystack balance fetched (${balances.map((b) => `${b.currency} ${b.balanceLocal.toFixed(2)}`).join(' · ') || 'GHS 0.00'}).`
+      };
+      cachedPaystackBalances = liveSnap;
+      cachedPaystackBalancesAtMs = Date.now();
+      return liveSnap;
+    } catch (err: unknown) {
+      const errSnap: PaystackBalancesSnapshot = {
+        connected: false,
+        balances: [],
+        ghsBalanceLocal: 0,
+        ngnBalanceLocal: 0,
+        message: err instanceof Error ? err.message : 'Unable to reach Paystack balance endpoint.'
+      };
+      if (!cachedPaystackBalances) {
+        cachedPaystackBalances = errSnap;
+        cachedPaystackBalancesAtMs = Date.now();
+      }
+      return errSnap;
+    }
+  })().finally(() => {
+    inflightPaystackBalancesPromise = null;
+  });
+
+  return inflightPaystackBalancesPromise;
+}
+
+export function getPaystackTransferBalancesFast(
+  triggerBackgroundRefresh = true
+): PaystackBalancesSnapshot {
+  const keyDiag = getPaystackKeyDiagnostics();
+  if (!keyDiag.configured || !keyDiag.patternValid) {
+    return {
+      connected: false,
+      balances: [],
+      ghsBalanceLocal: 0,
+      ngnBalanceLocal: 0,
+      message: keyDiag.hint
+    };
+  }
+  const now = Date.now();
+  if (cachedPaystackBalances && now - cachedPaystackBalancesAtMs < PAYSTACK_BALANCES_FAST_TTL_MS) {
+    return cachedPaystackBalances;
+  }
+  if (triggerBackgroundRefresh) {
+    void fetchPaystackTransferBalances();
+  }
+  if (cachedPaystackBalances) {
+    return cachedPaystackBalances;
+  }
+  return {
+    connected: Boolean(keyDiag.configured && keyDiag.patternValid),
+    balances: [],
+    ghsBalanceLocal: 0,
+    ngnBalanceLocal: 0,
+    message: `Paystack ${keyDiag.keyMode} gateway configured (background refresh initiated).`
+  };
+}
+
+export async function verifyPaystackTransferRecipientActivation(params: {
+  name: string;
+  accountNumber: string;
+  bankCode: string;
+  type: 'mobile_money' | 'ghipss' | 'nuban';
+  currency: 'GHS' | 'NGN' | 'KES';
+}): Promise<{
+  activated: boolean;
+  recipientCode?: string;
+  accountName?: string;
+  bankCode: string;
+  type: 'mobile_money' | 'ghipss' | 'nuban';
+  currency: string;
+  message: string;
+}> {
+  const rec = await createPaystackTransferRecipient(params);
+  return {
+    activated: rec.ok,
+    recipientCode: rec.recipientCode,
+    accountName: rec.accountName,
+    bankCode: rec.bankCode,
+    type: rec.type,
+    currency: rec.currency,
+    message: rec.message
+  };
+}
+
+export async function finalizePaystackTransferOtp(params: {
+  transferCode: string;
+  otp: string;
+}): Promise<{
+  finalized: boolean;
+  status: string;
+  transferCode: string;
+  reference?: string;
+  gatewayMessage: string;
+}> {
+  const cleanTransferCode = params.transferCode.trim();
+  const cleanOtp = params.otp.trim();
+  if (!/^TRF_[A-Za-z0-9_-]{4,64}$/.test(cleanTransferCode)) {
+    return {
+      finalized: false,
+      status: 'invalid_transfer_code',
+      transferCode: cleanTransferCode,
+      gatewayMessage: 'Enter a valid Paystack transfer code (starting with TRF_...).'
+    };
+  }
+  if (!/^\d{4,10}$/.test(cleanOtp)) {
+    return {
+      finalized: false,
+      status: 'invalid_otp',
+      transferCode: cleanTransferCode,
+      gatewayMessage: 'Enter the numeric Paystack Transfer OTP (4–10 digits).'
+    };
+  }
+
+  const secretKey = getNormalizedPaystackSecretKey();
+  if (!secretKey) {
+    return {
+      finalized: false,
+      status: 'not_configured',
+      transferCode: cleanTransferCode,
+      gatewayMessage: 'PAYSTACK_SECRET_KEY is not configured in server Secrets.'
+    };
+  }
+
+  try {
+    const res = await fetch('https://api.paystack.co/transfer/finalize_transfer', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secretKey}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        transfer_code: cleanTransferCode,
+        otp: cleanOtp
+      }),
+      signal: AbortSignal.timeout(12000)
+    });
+    const parsedFin = await safeParseGatewayJson<{
+      status?: boolean;
+      message?: string;
+      data?: { status?: string; transfer_code?: string; reference?: string };
+    }>(res);
+    const json = parsedFin.parsed;
+    if (!res.ok || !json?.status) {
+      return {
+        finalized: false,
+        status: 'failed',
+        transferCode: cleanTransferCode,
+        gatewayMessage: json?.message || `Paystack finalize transfer returned HTTP ${res.status}.`
+      };
+    }
+
+    const rawStatus = (json.data?.status || 'success').toLowerCase();
+    return {
+      finalized: rawStatus === 'success' || rawStatus === 'pending' || rawStatus === 'queued',
+      status: rawStatus,
+      transferCode: json.data?.transfer_code || cleanTransferCode,
+      reference: json.data?.reference,
+      gatewayMessage: json.message || `Transfer ${cleanTransferCode} finalized (${rawStatus}).`
+    };
+  } catch (err: unknown) {
+    return {
+      finalized: false,
+      status: 'network_error',
+      transferCode: cleanTransferCode,
+      gatewayMessage: err instanceof Error ? err.message : 'Unable to reach Paystack finalize_transfer API.'
     };
   }
 }
@@ -2123,14 +3171,14 @@ export async function executeFlutterwaveTransfer(params: {
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({
-        account_bank: params.bankOrNetworkCode,
-        account_number: params.accountNumberOrPhone,
+        account_bank: sanitizePayoutText(params.bankOrNetworkCode, 32),
+        account_number: sanitizePayoutText(params.accountNumberOrPhone, 64),
         amount: Number(params.amountLocal.toFixed(2)),
         currency: params.currency.toUpperCase(),
-        narration: params.narration.slice(0, 120),
+        narration: sanitizePayoutText(params.narration, 120) || 'News Hub 24+ Owner Withdrawal',
         reference: params.reference,
         debit_currency: params.currency.toUpperCase(),
-        beneficiary_name: params.beneficiaryName
+        beneficiary_name: sanitizePayoutText(params.beneficiaryName, 80) || 'News Hub 24+ Owner'
       }),
       signal: AbortSignal.timeout(15000)
     });

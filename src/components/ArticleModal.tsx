@@ -25,7 +25,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { NewsArticle, VideoReelItem } from '../data/newsData';
 import { calculateEstimatedReadTime } from '../utils/readingTime';
-import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
+import { apiFetch, safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 import { EditorialImage } from './EditorialImage';
 
 export type ModalReactionKind =
@@ -457,7 +457,7 @@ export function ArticleModal({
     }
     setQuickFollowSending(true);
     try {
-      const res = await fetch('/api/alerts/subscribe', {
+      const res = await apiFetch('/api/alerts/subscribe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -633,7 +633,7 @@ export function ArticleModal({
               target="_blank"
               rel="noopener noreferrer"
               onClick={() => {
-                fetch(`/api/articles/${encodeURIComponent(article.id)}/publish-across-platforms`, {
+                apiFetch(`/api/articles/${encodeURIComponent(article.id)}/publish-across-platforms`, {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({

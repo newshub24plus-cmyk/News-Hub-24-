@@ -1,7 +1,7 @@
 import { Eye, Globe, PenSquare, X } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { ARTICLE_CATALOGS, type NewsArticle, type NewsCategory } from '../data/newsData';
-import { safeReadJson } from '../lib/safeJson';
+import { apiFetch, safeReadJson } from '../lib/safeJson';
 
 const CROSS_PUBLISH_OPTIONS = [
   { id: 'website', label: 'Website & RSS' },
@@ -107,7 +107,7 @@ export function PublishStoryModal({
 
     setSubmitting(true);
     try {
-      const res = await fetch('/api/articles', {
+      const res = await apiFetch('/api/articles', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

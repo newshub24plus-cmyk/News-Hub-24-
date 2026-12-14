@@ -1,0 +1,456 @@
+{
+  "schemaVersion": "1.0.0",
+  "accountMode": "live_production",
+  "totalValidations": 21,
+  "totalPassed": 15,
+  "totalFailed": 6,
+  "logs": [
+    {
+      "validationId": "PMV-20261211-6CNT",
+      "valid": true,
+      "rail": "paystack_merchant",
+      "currency": "GHS",
+      "accountHolderName": "Amewornu Derrick",
+      "accountMasked": "055••••1975",
+      "bankOrNetworkCode": "MTN",
+      "checksPassed": 5,
+      "checksTotal": 5,
+      "riskScore": 8,
+      "liveResolved": false,
+      "resolvedAccountName": null,
+      "errors": [],
+      "timestamp": "2026-12-11T13:58:22.259Z"
+    },
+    {
+      "validationId": "PMV-20261211-17SZ",
+      "valid": true,
+      "rail": "paystack_merchant",
+      "currency": "GHS",
+      "accountHolderName": "Amewornu Derrick",
+      "accountMasked": "055••••1975",
+      "bankOrNetworkCode": "MTN",
+      "checksPassed": 5,
+      "checksTotal": 5,
+      "riskScore": 8,
+      "liveResolved": true,
+      "resolvedAccountName": "Amewornu Derrick",
+      "errors": [],
+      "timestamp": "2026-12-11T04:12:33.388Z"
+    },
+    {
+      "validationId": "PMV-20261205-VRR2",
+      "valid": true,
+      "rail": "bank_wire",
+      "currency": "USD",
+      "accountMasked": "•••••••4821",
+      "bankOrNetworkCode": "ACH / SWIFT VERIFIED",
+      "checksPassed": 4,
+      "checksTotal": 5,
+      "riskScore": 22,
+      "liveResolved": false,
+      "errors": [],
+      "timestamp": "2026-12-05T01:40:04.206Z"
+    },
+    {
+      "validationId": "PMV-20261205-2Y80",
+      "valid": true,
+      "rail": "ghana_momo",
+      "currency": "GHS",
+      "accountMasked": "055••••1975",
+      "bankOrNetworkCode": "MTN",
+      "checksPassed": 6,
+      "checksTotal": 6,
+      "riskScore": 8,
+      "liveResolved": false,
+      "errors": [],
+      "timestamp": "2026-12-05T01:40:04.206Z"
+    },
+    {
+      "validationId": "PMV-20261205-AWH9",
+      "valid": true,
+      "rail": "paystack_merchant",
+      "currency": "GHS",
+      "accountMasked": "055••••1975",
+      "bankOrNetworkCode": "MTN",
+      "checksPassed": 5,
+      "checksTotal": 5,
+      "riskScore": 8,
+      "liveResolved": false,
+      "errors": [],
+      "timestamp": "2026-12-05T01:40:04.206Z"
+    },
+    {
+      "validationId": "PMV-20261205-2YXW",
+      "valid": false,
+      "rail": "bank_wire",
+      "currency": "USD",
+      "accountMasked": "•••••••4821",
+      "bankOrNetworkCode": "ACH / SWIFT VERIFIED",
+      "checksPassed": 3,
+      "checksTotal": 5,
+      "riskScore": 65,
+      "liveResolved": false,
+      "errors": [
+        "Bank account must be 6–22 alphanumeric characters or a valid IBAN."
+      ],
+      "timestamp": "2026-12-05T01:40:04.201Z"
+    },
+    {
+      "validationId": "PMV-20261205-L9WL",
+      "valid": true,
+      "rail": "bank_wire",
+      "currency": "GBP",
+      "accountMasked": "GB2••••6819",
+      "bankOrNetworkCode": "NWBKGB2L",
+      "checksPassed": 5,
+      "checksTotal": 5,
+      "riskScore": 8,
+      "liveResolved": false,
+      "errors": [],
+      "timestamp": "2026-12-05T01:40:04.197Z"
+    },
+    {
+      "validationId": "PMV-20261205-CUMG",
+      "valid": true,
+      "rail": "debit_card",
+      "currency": "USD",
+      "accountMasked": "411••••1111",
+      "bankOrNetworkCode": null,
+      "checksPassed": 6,
+      "checksTotal": 6,
+      "riskScore": 8,
+      "liveResolved": false,
+      "errors": [],
+      "timestamp": "2026-12-05T01:40:04.191Z"
+    },
+    {
+      "validationId": "PMV-20261205-RO3V",
+      "valid": false,
+      "rail": "debit_card",
+      "currency": "USD",
+      "accountMasked": "411••••1112",
+      "bankOrNetworkCode": null,
+      "checksPassed": 5,
+      "checksTotal": 6,
+      "riskScore": 65,
+      "liveResolved": false,
+      "errors": [
+        "Card PAN failed Luhn Mod-10 checksum or valid length (13–19 digits)."
+      ],
+      "timestamp": "2026-12-05T01:40:04.188Z"
+    },
+    {
+      "validationId": "PMV-20261205-BXYR",
+      "valid": true,
+      "rail": "ghana_momo",
+      "currency": "GHS",
+      "accountMasked": "055••••1975",
+      "bankOrNetworkCode": "MTN",
+      "checksPassed": 6,
+      "checksTotal": 6,
+      "riskScore": 8,
+      "liveResolved": false,
+      "errors": [],
+      "timestamp": "2026-12-05T01:40:04.183Z"
+    },
+    {
+      "validationId": "PMV-20261205-PCKW",
+      "valid": false,
+      "rail": "bank_wire",
+      "currency": "USD",
+      "accountMasked": "•••••••4821",
+      "bankOrNetworkCode": "ACH / SWIFT VERIFIED",
+      "checksPassed": 3,
+      "checksTotal": 5,
+      "riskScore": 65,
+      "liveResolved": false,
+      "errors": [
+        "Bank account must be 6–22 alphanumeric characters or a valid IBAN."
+      ],
+      "timestamp": "2026-12-05T01:39:35.698Z"
+    },
+    {
+      "validationId": "PMV-20261205-LII8",
+      "valid": true,
+      "rail": "ghana_momo",
+      "currency": "GHS",
+      "accountMasked": "055••••1975",
+      "bankOrNetworkCode": "MTN",
+      "checksPassed": 6,
+      "checksTotal": 6,
+      "riskScore": 8,
+      "liveResolved": false,
+      "errors": [],
+      "timestamp": "2026-12-05T01:39:35.698Z"
+    },
+    {
+      "validationId": "PMV-20261205-XXGN",
+      "valid": true,
+      "rail": "paystack_merchant",
+      "currency": "GHS",
+      "accountMasked": "055••••1975",
+      "bankOrNetworkCode": "MTN",
+      "checksPassed": 5,
+      "checksTotal": 5,
+      "riskScore": 8,
+      "liveResolved": false,
+      "errors": [],
+      "timestamp": "2026-12-05T01:39:35.697Z"
+    },
+    {
+      "validationId": "PMV-20261205-YWV8",
+      "valid": false,
+      "rail": "bank_wire",
+      "currency": "USD",
+      "accountMasked": "•••••••4821",
+      "bankOrNetworkCode": "ACH / SWIFT VERIFIED",
+      "checksPassed": 3,
+      "checksTotal": 5,
+      "riskScore": 65,
+      "liveResolved": false,
+      "errors": [
+        "Bank account must be 6–22 alphanumeric characters or a valid IBAN."
+      ],
+      "timestamp": "2026-12-05T01:39:31.962Z"
+    },
+    {
+      "validationId": "PMV-20261205-5LBJ",
+      "valid": true,
+      "rail": "ghana_momo",
+      "currency": "GHS",
+      "accountMasked": "055••••1975",
+      "bankOrNetworkCode": "MTN",
+      "checksPassed": 6,
+      "checksTotal": 6,
+      "riskScore": 8,
+      "liveResolved": false,
+      "errors": [],
+      "timestamp": "2026-12-05T01:39:31.962Z"
+    },
+    {
+      "validationId": "PMV-20261205-VZGX",
+      "valid": true,
+      "rail": "paystack_merchant",
+      "currency": "GHS",
+      "accountMasked": "055••••1975",
+      "bankOrNetworkCode": "MTN",
+      "checksPassed": 5,
+      "checksTotal": 5,
+      "riskScore": 8,
+      "liveResolved": false,
+      "errors": [],
+      "timestamp": "2026-12-05T01:39:31.961Z"
+    },
+    {
+      "validationId": "PMV-20261205-XC7O",
+      "valid": false,
+      "rail": "bank_wire",
+      "currency": "GBP",
+      "accountMasked": "GB0••••6819",
+      "bankOrNetworkCode": "NWBKGB2L",
+      "checksPassed": 4,
+      "checksTotal": 5,
+      "riskScore": 65,
+      "liveResolved": false,
+      "errors": [
+        "IBAN failed ISO 13616 MOD-97-10 checksum verification."
+      ],
+      "timestamp": "2026-12-05T01:39:31.957Z"
+    },
+    {
+      "validationId": "PMV-20261205-LA4G",
+      "valid": true,
+      "rail": "bank_wire",
+      "currency": "GBP",
+      "accountMasked": "GB2••••6819",
+      "bankOrNetworkCode": "NWBKGB2L",
+      "checksPassed": 5,
+      "checksTotal": 5,
+      "riskScore": 8,
+      "liveResolved": false,
+      "errors": [],
+      "timestamp": "2026-12-05T01:39:31.953Z"
+    },
+    {
+      "validationId": "PMV-20261205-FJLX",
+      "valid": true,
+      "rail": "debit_card",
+      "currency": "USD",
+      "accountMasked": "411••••1111",
+      "bankOrNetworkCode": null,
+      "checksPassed": 6,
+      "checksTotal": 6,
+      "riskScore": 8,
+      "liveResolved": false,
+      "errors": [],
+      "timestamp": "2026-12-05T01:39:31.947Z"
+    },
+    {
+      "validationId": "PMV-20261205-POZE",
+      "valid": false,
+      "rail": "debit_card",
+      "currency": "USD",
+      "accountMasked": "411••••1112",
+      "bankOrNetworkCode": null,
+      "checksPassed": 5,
+      "checksTotal": 6,
+      "riskScore": 65,
+      "liveResolved": false,
+      "errors": [
+        "Card PAN failed Luhn Mod-10 checksum or valid length (13–19 digits)."
+      ],
+      "timestamp": "2026-12-05T01:39:31.943Z"
+    },
+    {
+      "validationId": "PMV-20261205-JUQT",
+      "valid": true,
+      "rail": "ghana_momo",
+      "currency": "GHS",
+      "accountMasked": "055••••1975",
+      "bankOrNetworkCode": "MTN",
+      "checksPassed": 6,
+      "checksTotal": 6,
+      "riskScore": 8,
+      "liveResolved": false,
+      "errors": [],
+      "timestamp": "2026-12-05T01:39:31.938Z"
+    }
+  ],
+  "detailedResults": {
+    "PMV-20261211-17SZ": {
+      "ok": true,
+      "httpStatus": 200,
+      "server": "NewsHub24-Payment-Validation-JSON-Server/1.0",
+      "accountMode": "live_production",
+      "validationId": "PMV-20261211-17SZ",
+      "valid": true,
+      "rail": "paystack_merchant",
+      "currency": "GHS",
+      "country": "Ghana",
+      "normalized": {
+        "accountHolderName": "Amewornu Derrick",
+        "accountMasked": "055••••1975",
+        "bankOrNetworkCode": "MTN",
+        "payoutType": "mobile_money"
+      },
+      "riskScore": 8,
+      "checksPassed": 5,
+      "checksTotal": 5,
+      "checks": [
+        {
+          "code": "RAIL_SUPPORTED",
+          "label": "Supported Payment Rail Schema",
+          "passed": true,
+          "severity": "error",
+          "detail": "Matched live schema for Paystack Merchant (MoMo / GhIPSS / NUBAN)."
+        },
+        {
+          "code": "HOLDER_PRESENT",
+          "label": "Account Holder Legal Name",
+          "passed": true,
+          "severity": "error",
+          "detail": "Account holder \"Amewornu Derrick\" verified."
+        },
+        {
+          "code": "IDENTIFIER_PRESENT",
+          "label": "Payment Account Identifier Present",
+          "passed": true,
+          "severity": "error",
+          "detail": "Account identifier passed non-empty boundary check."
+        },
+        {
+          "code": "NO_URL_OR_EMAIL",
+          "label": "Account Number Input Purity",
+          "passed": true,
+          "severity": "error",
+          "detail": "Account string contains no URL or email artifacts."
+        },
+        {
+          "code": "MOMO_ACCOUNT_VALID",
+          "label": "Paystack / Flutterwave MoMo Number Format",
+          "passed": true,
+          "severity": "error",
+          "detail": "MoMo wallet 055••••1975 valid for MTN."
+        }
+      ],
+      "liveGatewayResolution": {
+        "attempted": true,
+        "provider": "paystack",
+        "verifiedExternally": true,
+        "resolvedAccountName": "Amewornu Derrick",
+        "detail": "Name resolution successful via Paystack."
+      },
+      "errors": [],
+      "warnings": [],
+      "timestamp": "2026-12-11T04:12:33.388Z"
+    },
+    "PMV-20261211-6CNT": {
+      "ok": true,
+      "httpStatus": 200,
+      "server": "NewsHub24-Payment-Validation-JSON-Server/1.0",
+      "accountMode": "live_production",
+      "validationId": "PMV-20261211-6CNT",
+      "valid": true,
+      "rail": "paystack_merchant",
+      "currency": "GHS",
+      "country": "Ghana",
+      "normalized": {
+        "accountHolderName": "Amewornu Derrick",
+        "accountMasked": "055••••1975",
+        "bankOrNetworkCode": "MTN",
+        "payoutType": "mobile_money"
+      },
+      "riskScore": 8,
+      "checksPassed": 5,
+      "checksTotal": 5,
+      "checks": [
+        {
+          "code": "RAIL_SUPPORTED",
+          "label": "Supported Payment Rail Schema",
+          "passed": true,
+          "severity": "error",
+          "detail": "Matched live schema for Paystack Merchant (MoMo / GhIPSS / NUBAN)."
+        },
+        {
+          "code": "HOLDER_PRESENT",
+          "label": "Account Holder Legal Name",
+          "passed": true,
+          "severity": "error",
+          "detail": "Account holder \"Amewornu Derrick\" verified."
+        },
+        {
+          "code": "IDENTIFIER_PRESENT",
+          "label": "Payment Account Identifier Present",
+          "passed": true,
+          "severity": "error",
+          "detail": "Account identifier passed non-empty boundary check."
+        },
+        {
+          "code": "NO_URL_OR_EMAIL",
+          "label": "Account Number Input Purity",
+          "passed": true,
+          "severity": "error",
+          "detail": "Account string contains no URL or email artifacts."
+        },
+        {
+          "code": "MOMO_ACCOUNT_VALID",
+          "label": "Paystack / Flutterwave MoMo Number Format",
+          "passed": true,
+          "severity": "error",
+          "detail": "MoMo wallet 055••••1975 valid for MTN."
+        }
+      ],
+      "liveGatewayResolution": {
+        "attempted": false,
+        "provider": null,
+        "verifiedExternally": false,
+        "resolvedAccountName": null,
+        "detail": null
+      },
+      "errors": [],
+      "warnings": [],
+      "timestamp": "2026-12-11T13:58:22.259Z"
+    }
+  },
+  "updatedAt": "2026-12-11T13:58:22.260Z"
+}

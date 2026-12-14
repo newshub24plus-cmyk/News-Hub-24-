@@ -808,7 +808,71 @@ export class SecurityDefenseEngine {
   };
 
   public rateLimitMiddleware = (req: Request, res: Response, next: NextFunction): void => {
-    if (!req.path.startsWith('/api/') && req.path !== '/webhook') {
+    const reqPathLower = (req.path || '').toLowerCase();
+    const isRootRestPath =
+      reqPathLower === '/posts' ||
+      reqPathLower.startsWith('/posts/') ||
+      reqPathLower === '/comments' ||
+      reqPathLower.startsWith('/comments/') ||
+      reqPathLower === '/profile' ||
+      reqPathLower === '/payout-methods' ||
+      reqPathLower === '/withdrawals';
+    if (
+      !reqPathLower.startsWith('/api/') &&
+      reqPathLower !== '/webhook' &&
+      reqPathLower !== '/api' &&
+      !isRootRestPath
+    ) {
+      next();
+      return;
+    }
+
+    if (
+      req.method === 'GET' &&
+      (isRootRestPath ||
+        reqPathLower === '/api' ||
+        reqPathLower === '/api/health' ||
+        reqPathLower === '/api/readiness' ||
+        reqPathLower === '/api/verify' ||
+        reqPathLower === '/api/curl-verify' ||
+        reqPathLower === '/api/keep-warm' ||
+        reqPathLower === '/api/startup-config' ||
+        reqPathLower === '/api/starting-server' ||
+        reqPathLower === '/api/server/starting' ||
+        reqPathLower === '/api/fast' ||
+        reqPathLower.startsWith('/api/fast/') ||
+        reqPathLower === '/api/payouts/fast' ||
+        reqPathLower.startsWith('/api/payouts/fast/') ||
+        reqPathLower === '/api/starting-server/fast' ||
+        reqPathLower.startsWith('/api/starting-server/fast/') ||
+        reqPathLower === '/api/system/outages' ||
+        reqPathLower === '/api/system/diagnostics' ||
+        reqPathLower === '/api/payouts/live' ||
+        reqPathLower === '/api/payouts/live/health' ||
+        reqPathLower === '/api/payouts/live/readiness' ||
+        reqPathLower === '/api/payouts/live/starting-server' ||
+        reqPathLower === '/api/payouts/readiness' ||
+        reqPathLower === '/api/payouts/server-status' ||
+        reqPathLower === '/api/payouts/deploy-kit' ||
+        reqPathLower === '/api/payouts/initiate' ||
+        reqPathLower === '/api/payouts/initiate/status' ||
+        reqPathLower === '/api/starting-server/initiate' ||
+        reqPathLower === '/api/starting-server/initiate/status' ||
+        reqPathLower === '/api/payouts/starting-server/initiate' ||
+        reqPathLower === '/api/live-server/initiate' ||
+        reqPathLower === '/api/payouts/wake' ||
+        reqPathLower === '/api/json-server' ||
+        reqPathLower.startsWith('/api/json-server/') ||
+        reqPathLower === '/api/posts' ||
+        reqPathLower.startsWith('/api/posts/') ||
+        reqPathLower === '/api/comments' ||
+        reqPathLower.startsWith('/api/comments/') ||
+        reqPathLower === '/api/profile' ||
+        reqPathLower === '/api/payout-methods' ||
+        reqPathLower === '/api/withdrawals' ||
+        reqPathLower === '/api/owner/withdraw/preflight' ||
+        reqPathLower === '/api/notifications/stream')
+    ) {
       next();
       return;
     }
@@ -829,12 +893,19 @@ export class SecurityDefenseEngine {
     }
 
     const isSensitiveFinancial =
-      req.method === 'POST' &&
-      (req.path.startsWith('/api/owner/withdraw') ||
-        req.path === '/api/revenue-engine/withdraw' ||
-        req.path === '/api/rewards/convert' ||
-        req.path === '/api/confidential-tips/unlock' ||
-        req.path.startsWith('/api/monetization/'));
+      (req.method === 'POST' || req.method === 'PUT') &&
+      (reqPathLower === '/api/payout' ||
+        reqPathLower === '/api/withdraw' ||
+        reqPathLower === '/api/starting-server' ||
+        reqPathLower === '/api/server/starting' ||
+        reqPathLower.startsWith('/api/payouts/') ||
+        reqPathLower.startsWith('/api/paystack/') ||
+        reqPathLower.startsWith('/api/owner/auto-payouts') ||
+        reqPathLower.startsWith('/api/owner/withdraw') ||
+        reqPathLower === '/api/revenue-engine/withdraw' ||
+        reqPathLower === '/api/rewards/convert' ||
+        reqPathLower === '/api/confidential-tips/unlock' ||
+        reqPathLower.startsWith('/api/monetization/'));
 
     const tierKey = isSensitiveFinancial ? 'sensitive' : 'general';
     const limit = isSensitiveFinancial ? 45 : 360;

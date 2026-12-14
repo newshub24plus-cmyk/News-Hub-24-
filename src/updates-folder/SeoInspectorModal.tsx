@@ -1,4 +1,5 @@
 import { Check, Copy, X } from 'lucide-react';
+import { apiFetch } from '../lib/safeJson';
 import { useEffect, useState } from 'react';
 
 interface SeoInspectorModalProps {
@@ -19,7 +20,7 @@ export function SeoInspectorModal({ endpointPath, label, onClose }: SeoInspector
     setLoading(true);
     setError(null);
 
-    fetch(endpointPath)
+    apiFetch(endpointPath)
       .then(async (res) => {
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}`);

@@ -3,9 +3,11 @@
   "motherOrigin": "https://aloof-daily-news-pulse.base44.app",
   "storyId": "6b04f190aa908b27ce284a57",
   "appName": "News Hub 24+ Base44 Mother App",
-  "relationshipRole": "mother_app",
+  "relationshipRole": "master_treasury_mother",
+  "linkedMotherAppRole": "inbound_mother_app_source",
+  "masterAccountLabel": "News Hub 24+ Master Treasury (Mother of All Real Money Transfers)",
   "connectedAt": "2026-11-24T03:29:56.169Z",
-  "updatedAt": "2026-11-24T03:30:04.195Z",
+  "updatedAt": "2026-12-08T10:40:55.133Z",
   "lastHandshakeAt": "2026-11-24T03:30:03.611Z",
   "lastHandshakeStatus": 200,
   "lastHandshakeOk": true,
@@ -18,5 +20,27 @@
   "totalPlatformFeeUsd": 0,
   "totalCreatorNetUsd": 0,
   "totalWithdrawnUsd": 0,
-  "events": []
+  "totalTransferredToMasterUsd": 3.19,
+  "events": [],
+  "masterTransfers": [
+    {
+      "id": "NH24-MTR-KJHI7-3S",
+      "sourceAccountKey": "creator_studio",
+      "sourceAccountLabel": "Creator Studio (YouTube · TikTok · Facebook)",
+      "sourceOrigin": "YouTube Partner · TikTok · Facebook Reels & Stars",
+      "destinationRole": "master_treasury_mother",
+      "destinationAccountEmail": "newshub24plus@gmail.com",
+      "grossUsd": 3.19,
+      "feeUsd": 0,
+      "netTransferredUsd": 3.19,
+      "transferGhs": 38.15,
+      "equivalentSol": 0.0533,
+      "verifiedRealFunds": true,
+      "settlementMode": "verified_treasury_ledger",
+      "externalTxRef": "CE-CLM-KJHI6",
+      "forwardedToPreferredAccount": false,
+      "note": "Swept $3.19 USD for Creator Account payout.",
+      "createdAt": "2026-12-08T10:40:55.133Z"
+    }
+  ]
 }

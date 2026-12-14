@@ -2,7 +2,7 @@ import { CheckCircle2, Eye, Mail, Send, Users, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { NewsArticle } from '../data/newsData';
 import { auth, isAgencyAdminUser, syncStoryEmailDispatchToFirestore } from '../lib/firebase';
-import { safeReadJson } from '../lib/safeJson';
+import { apiFetch, safeReadJson } from '../lib/safeJson';
 
 export interface StoryEmailDispatchItem {
   id: string;
@@ -68,7 +68,7 @@ export function FollowerEmailAlertsSection({
     setSending(true);
     setSendFeedback(null);
     try {
-      const res = await fetch('/api/alerts/send-story', {
+      const res = await apiFetch('/api/alerts/send-story', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

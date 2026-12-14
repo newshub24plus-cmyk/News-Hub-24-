@@ -1,8 +1,8 @@
 {
-  "blockedAttacksCount": 0,
+  "blockedAttacksCount": 3,
   "quarantinedFilesCount": 0,
   "rateLimitedCount": 0,
-  "sanitizedPayloadsCount": 0,
+  "sanitizedPayloadsCount": 2,
   "scansExecutedCount": 2,
   "lastApkAudit": {
     "filename": "NewsHub24Plus-v2.4.0.apk",
@@ -48,6 +48,66 @@
     "auditedAt": "2026-11-26T14:44:05.671Z"
   },
   "incidents": [
+    {
+      "id": "SEC-DLKB5-1LX",
+      "timestamp": "2026-12-13T05:00:58.001Z",
+      "layer": "Prototype Shield",
+      "severity": "High",
+      "category": "Prototype Pollution Attempt",
+      "ruleMatched": "Stripped __proto__ / constructor / prototype Keys",
+      "targetPath": "/api/fast/initiate",
+      "clientIpMasked": "localhost",
+      "actionTaken": "Sanitized",
+      "details": "Stripped dangerous object prototype keys from JSON payload on /api/fast/initiate."
+    },
+    {
+      "id": "SEC-9TT4E-IJ3",
+      "timestamp": "2026-12-13T03:15:24.206Z",
+      "layer": "Prototype Shield",
+      "severity": "High",
+      "category": "Prototype Pollution Attempt",
+      "ruleMatched": "Stripped __proto__ / constructor / prototype Keys",
+      "targetPath": "/api/payouts/wake",
+      "clientIpMasked": "localhost",
+      "actionTaken": "Sanitized",
+      "details": "Stripped dangerous object prototype keys from JSON payload on /api/payouts/wake."
+    },
+    {
+      "id": "SEC-GHNU9-S7Z",
+      "timestamp": "2026-12-11T03:58:36.273Z",
+      "layer": "WAF",
+      "severity": "High",
+      "category": "XSS Injection",
+      "ruleMatched": "Cross-Site Scripting (XSS) Injection",
+      "targetPath": "/api/payout",
+      "clientIpMasked": "localhost",
+      "actionTaken": "Blocked (403)",
+      "details": "Blocked malicious request body matching Cross-Site Scripting (XSS) Injection on /api/payout."
+    },
+    {
+      "id": "SEC-2GHRV-C2K",
+      "timestamp": "2026-12-10T04:38:00.955Z",
+      "layer": "WAF",
+      "severity": "High",
+      "category": "XSS Injection",
+      "ruleMatched": "Cross-Site Scripting (XSS) Injection",
+      "targetPath": "/api/payouts/live",
+      "clientIpMasked": "localhost",
+      "actionTaken": "Blocked (403)",
+      "details": "Blocked malicious request body matching Cross-Site Scripting (XSS) Injection on /api/payouts/live."
+    },
+    {
+      "id": "SEC-2A0FF-QVR",
+      "timestamp": "2026-12-10T04:32:58.539Z",
+      "layer": "WAF",
+      "severity": "High",
+      "category": "XSS Injection",
+      "ruleMatched": "Cross-Site Scripting (XSS) Injection",
+      "targetPath": "/api/owner/withdraw/preflight",
+      "clientIpMasked": "localhost",
+      "actionTaken": "Blocked (403)",
+      "details": "Blocked malicious request body matching Cross-Site Scripting (XSS) Injection on /api/owner/withdraw/preflight."
+    },
     {
       "id": "SEC-O6NLW-GOL",
       "timestamp": "2026-11-26T14:50:49.988Z",

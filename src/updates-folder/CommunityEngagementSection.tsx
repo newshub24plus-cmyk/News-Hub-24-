@@ -27,7 +27,7 @@ import {
   syncCrossPlatformSyndicationToFirestore,
   syncPostReactionToFirestore
 } from '../lib/firebase';
-import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
+import { apiFetch, safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 export type PostReactionKind =
   | 'insightful'
@@ -364,7 +364,7 @@ export function CommunityEngagementSection({
     setFollowSubmitting(true);
     try {
       const currentUser = auth.currentUser;
-      const res = await fetch('/api/community/follow', {
+      const res = await apiFetch('/api/community/follow', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -410,7 +410,7 @@ export function CommunityEngagementSection({
 
   const handleToggleFollowerStatus = async (followerId: string) => {
     try {
-      const res = await fetch('/api/community/unfollow', {
+      const res = await apiFetch('/api/community/unfollow', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ followerId })
@@ -434,7 +434,7 @@ export function CommunityEngagementSection({
 
     setCommentSubmitting(true);
     try {
-      const res = await fetch('/api/community/comments', {
+      const res = await apiFetch('/api/community/comments', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -463,7 +463,7 @@ export function CommunityEngagementSection({
 
   const handleHelpfulUpvote = async (commentId: string) => {
     try {
-      const res = await fetch(`/api/community/comments/${encodeURIComponent(commentId)}/helpful`, {
+      const res = await apiFetch(`/api/community/comments/${encodeURIComponent(commentId)}/helpful`, {
         method: 'POST'
       });
       if (!res.ok) return;
@@ -480,7 +480,7 @@ export function CommunityEngagementSection({
     setReactLoading(reactionType);
     try {
       const currentUser = auth.currentUser;
-      const res = await fetch(`/api/articles/${encodeURIComponent(selectedReactArticleId)}/react`, {
+      const res = await apiFetch(`/api/articles/${encodeURIComponent(selectedReactArticleId)}/react`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -523,7 +523,7 @@ export function CommunityEngagementSection({
     setReactionFeedback(null);
     setGatherSubmitting(true);
     try {
-      const res = await fetch('/api/community/reactions/gather', {
+      const res = await apiFetch('/api/community/reactions/gather', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -556,7 +556,7 @@ export function CommunityEngagementSection({
     setSyndicating(true);
     try {
       const currentUser = auth.currentUser;
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/articles/${encodeURIComponent(selectedSyndicateArticleId)}/publish-across-platforms`,
         {
           method: 'POST',

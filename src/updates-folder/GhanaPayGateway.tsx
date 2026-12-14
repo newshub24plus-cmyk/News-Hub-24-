@@ -4,7 +4,9 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  CreditCard,
   Download,
+  ExternalLink,
   LogIn,
   LogOut,
   Receipt,
@@ -27,7 +29,7 @@ import {
   type GhanaPayRail,
   type TransactionLogRecord
 } from '../lib/firebase';
-import { safeReadJson } from '../lib/safeJson';
+import { apiFetch, safeReadJson } from '../lib/safeJson';
 import type {
   AfricaFxRates,
   MonetizationPlan,
@@ -183,6 +185,15 @@ export function GhanaPayGateway({
   const [loadingLogs, setLoadingLogs] = useState<boolean>(false);
   const [reversingRef, setReversingRef] = useState<string | null>(null);
   const [logFeedback, setLogFeedback] = useState<string | null>(null);
+  const [initializingPaystack, setInitializingPaystack] = useState<boolean>(false);
+  const [verifyingPaystack, setVerifyingPaystack] = useState<boolean>(false);
+  const [paystackSession, setPaystackSession] = useState<{
+    authorizationUrl: string;
+    accessCode: string;
+    reference: string;
+    amountLocal: number;
+    currency: string;
+  } | null>(null);
 
   // Sync plan amount when parent plan/USD changes
   useEffect(() => {
@@ -234,7 +245,7 @@ export function GhanaPayGateway({
   const fetchServerLogs = useCallback(async () => {
     setLoadingLogs(true);
     try {
-      const res = await fetch('/api/monetization/ghanapay/logs');
+      const res = await apiFetch('/api/monetization/ghanapay/logs');
       if (res.ok) {
         const data = await safeReadJson<{ logs?: TransactionLogRecord[] }>(res);
         if (Array.isArray(data.logs)) {
@@ -387,7 +398,7 @@ export function GhanaPayGateway({
 
     setSubmitting(true);
     try {
-      const res = await fetch('/api/monetization/ghanapay/checkout', {
+      const res = await apiFetch('/api/monetization/ghanapay/checkout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -484,7 +495,7 @@ export function GhanaPayGateway({
     setReversingRef(txRef);
     setLogFeedback(null);
     try {
-      const res = await fetch(`/api/monetization/ghanapay/logs/${encodeURIComponent(txRef)}/reverse`, {
+      const res = await apiFetch(`/api/monetization/ghanapay/logs/${encodeURIComponent(txRef)}/reverse`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason: 'Reversed from GhanaPay Gateway Console' })
@@ -501,6 +512,127 @@ export function GhanaPayGateway({
       setLogFeedback(err instanceof Error ? err.message : 'Reversal failed.');
     } finally {
       setReversingRef(null);
+    }
+  };
+
+  const handleInitializePaystackCheckout = async () => {
+    setCheckoutError(null);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(payerEmail.trim())) {
+      setCheckoutError('Enter a valid Receipt Email before starting Paystack Hosted Checkout.');
+      return;
+    }
+    if (!Number.isFinite(parsedAmountGhs) || parsedAmountGhs < 1) {
+      setCheckoutError('Enter an amount of at least GH₵ 1.00.');
+      return;
+    }
+
+    setInitializingPaystack(true);
+    try {
+      const res = await apiFetch('/api/monetization/paystack/initialize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: payerEmail.trim(),
+          customerName: payerName.trim() || 'News Hub 24+ Customer',
+          amountLocal: parsedAmountGhs,
+          currency: 'GHS',
+          planId: initialPlan?.id || 'custom-contribution',
+          planName: itemName.trim() || initialPlan?.name || 'News Hub 24+ Paystack Checkout',
+          billingCycle: billingCycle || 'one-time',
+          channels:
+            channel === 'GHIPSS_BANK'
+              ? ['bank', 'bank_transfer', 'card']
+              : ['mobile_money', 'card', 'bank', 'bank_transfer'],
+          metadata: {
+            payerPhone: payerPhone.trim(),
+            ghanaPayChannel: channel,
+            customerKycId: customerKycId || undefined
+          }
+        })
+      });
+      const payload = await safeReadJson<{
+        error?: string;
+        authorizationUrl?: string;
+        authorization_url?: string;
+        accessCode?: string;
+        access_code?: string;
+        reference?: string;
+        amountLocal?: number;
+        currency?: string;
+      }>(res);
+      if (!res.ok) {
+        throw new Error(payload.error || 'Could not initialize Paystack checkout session.');
+      }
+
+      const rawUrl = payload.authorizationUrl || payload.authorization_url || '';
+      const safeUrl =
+        rawUrl.startsWith('https://checkout.paystack.com/') ||
+        rawUrl.startsWith('https://standard.paystack.co/')
+          ? rawUrl
+          : '';
+      if (!safeUrl) {
+        throw new Error('Paystack returned an invalid authorization URL.');
+      }
+
+      setPaystackSession({
+        authorizationUrl: safeUrl,
+        accessCode: payload.accessCode || payload.access_code || '',
+        reference: payload.reference || '',
+        amountLocal: typeof payload.amountLocal === 'number' ? payload.amountLocal : parsedAmountGhs,
+        currency: payload.currency || 'GHS'
+      });
+    } catch (err: unknown) {
+      setCheckoutError(
+        err instanceof Error ? err.message : 'Unable to initialize Paystack Hosted Checkout.'
+      );
+    } finally {
+      setInitializingPaystack(false);
+    }
+  };
+
+  const handleVerifyPaystackCheckout = async () => {
+    if (!paystackSession?.reference) return;
+    setCheckoutError(null);
+    setVerifyingPaystack(true);
+    try {
+      const res = await apiFetch('/api/monetization/paystack/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reference: paystackSession.reference,
+          motherAppStoryId: initialPlan?.boostArticleId
+        })
+      });
+      const payload = await safeReadJson<{
+        paid?: boolean;
+        error?: string;
+        message?: string;
+        transaction?: MonetizationTransaction;
+        summary?: MonetizationSummary;
+      }>(res);
+      if (!res.ok) {
+        throw new Error(payload.error || 'Paystack verification failed.');
+      }
+      if (!payload.paid) {
+        setCheckoutError(
+          payload.message || 'Payment has not settled yet. Complete checkout on Paystack and verify again.'
+        );
+        return;
+      }
+      setPaystackSession(null);
+      if (payload.transaction && payload.summary && onCheckoutSuccess) {
+        onCheckoutSuccess({
+          transaction: payload.transaction,
+          summary: payload.summary,
+          message: payload.message || 'Paystack transaction verified and credited.'
+        });
+      }
+    } catch (err: unknown) {
+      setCheckoutError(
+        err instanceof Error ? err.message : 'Unable to verify Paystack checkout.'
+      );
+    } finally {
+      setVerifyingPaystack(false);
     }
   };
 
@@ -929,18 +1061,68 @@ export function GhanaPayGateway({
               </p>
             </div>
 
-            <button
-              type="submit"
-              disabled={submitting}
-              className="px-4 py-2.5 text-xs font-semibold text-white bg-[#14532D] hover:bg-[#166534] rounded-md disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
-            >
-              {submitting
-                ? 'Processing via GhanaPay…'
-                : paymentScope === 'third_party'
-                  ? `Send GH₵ ${estimatedTotalGhs.toFixed(2)} to Third Party`
-                  : `Pay GH₵ ${estimatedTotalGhs.toFixed(2)} via GhanaPay / MTN MoMo`}
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {paymentScope === 'merchant' && (
+                <button
+                  type="button"
+                  disabled={initializingPaystack || submitting}
+                  onClick={() => void handleInitializePaystackCheckout()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold text-[#141413] dark:text-[#F5F3EE] bg-white dark:bg-[#1C1B19] border border-[#14532D] dark:border-[#4ADE80] rounded-md hover:bg-[#F0FDF4] dark:hover:bg-[#0E2416] disabled:opacity-60 transition-colors whitespace-nowrap"
+                >
+                  <CreditCard className="w-3.5 h-3.5 text-[#14532D] dark:text-[#4ADE80]" />
+                  <span>
+                    {initializingPaystack
+                      ? 'Initializing Paystack…'
+                      : 'Paystack Checkout (MoMo · Card)'}
+                  </span>
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={submitting || initializingPaystack}
+                className="px-4 py-2.5 text-xs font-semibold text-white bg-[#14532D] hover:bg-[#166534] rounded-md disabled:opacity-60 transition-colors whitespace-nowrap"
+              >
+                {submitting
+                  ? 'Processing via GhanaPay…'
+                  : paymentScope === 'third_party'
+                    ? `Send GH₵ ${estimatedTotalGhs.toFixed(2)} to Third Party`
+                    : `Pay GH₵ ${estimatedTotalGhs.toFixed(2)} via GhanaPay / MTN MoMo`}
+              </button>
+            </div>
           </div>
+
+          {paystackSession && paymentScope === 'merchant' && (
+            <div className="p-3.5 bg-[#F0FDF4] dark:bg-[#0E2416] border border-[#86EFAC] dark:border-[#166534] rounded-md flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+              <div className="min-w-0 space-y-0.5">
+                <p className="font-semibold text-[#14532D] dark:text-[#86EFAC]">
+                  Paystack Hosted Checkout Initialized · {paystackSession.currency}{' '}
+                  {paystackSession.amountLocal.toFixed(2)}
+                </p>
+                <p className="font-mono text-[11px] text-[#166534] dark:text-[#BBF7D0] truncate">
+                  Ref: {paystackSession.reference} · Access: {paystackSession.accessCode}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <a
+                  href={paystackSession.authorizationUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 font-semibold text-white bg-[#141413] dark:bg-[#F5F3EE] dark:text-[#141413] rounded-sm hover:opacity-90"
+                >
+                  <span>Continue to Paystack</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+                <button
+                  type="button"
+                  disabled={verifyingPaystack}
+                  onClick={() => void handleVerifyPaystackCheckout()}
+                  className="px-3 py-1.5 font-semibold text-white bg-[#14532D] hover:bg-[#166534] rounded-sm disabled:opacity-60"
+                >
+                  {verifyingPaystack ? 'Verifying…' : 'Verify Payment'}
+                </button>
+              </div>
+            </div>
+          )}
 
           {checkoutError && (
             <p

@@ -1,0 +1,19 @@
+{
+  "enabled": false,
+  "triggerMode": "threshold_sweep",
+  "minimumThresholdUsd": 5,
+  "reserveFloorUsd": 0,
+  "scheduleInterval": "daily",
+  "targetMethodId": null,
+  "sourceScope": "all_channels",
+  "lastSweepAt": null,
+  "nextSweepAt": null,
+  "lastStatus": "idle",
+  "lastMessage": "Automatic Paystack payouts saved and paused.",
+  "consecutiveFailures": 0,
+  "autoPausedDueToFailures": false,
+  "totalAutoSettledUsd": 0,
+  "totalAutoRunsCount": 0,
+  "updatedAt": "2026-12-12T04:30:38.292Z",
+  "history": []
+}

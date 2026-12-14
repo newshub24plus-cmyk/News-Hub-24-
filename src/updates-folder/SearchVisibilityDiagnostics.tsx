@@ -1,6 +1,6 @@
 import { AlertTriangle, CheckCircle2, ExternalLink, Globe, RefreshCw, SearchCheck, Send, ShieldAlert } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
-import { safeReadJson } from '../lib/safeJson';
+import { apiFetch, safeReadJson } from '../lib/safeJson';
 
 export interface SearchVisibilityCheck {
   id: string;
@@ -79,7 +79,7 @@ export function SearchVisibilityDiagnostics({
   const handlePingDistribution = async () => {
     setPingingChannels(true);
     try {
-      const res = await fetch('/api/distribution/ping', { method: 'POST' });
+      const res = await apiFetch('/api/distribution/ping', { method: 'POST' });
       const data = await safeReadJson(res);
       if (res.ok && Array.isArray(data.results)) {
         setPingResult({
@@ -99,7 +99,7 @@ export function SearchVisibilityDiagnostics({
     setFeedback(null);
     setSaving(true);
     try {
-      const res = await fetch('/api/search-verification', {
+      const res = await apiFetch('/api/search-verification', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

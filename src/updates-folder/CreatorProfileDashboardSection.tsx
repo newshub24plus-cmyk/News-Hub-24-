@@ -20,7 +20,7 @@ import {
   syncMomoWithdrawalOrderToFirestore,
   syncVerifiableRecordToFirestore
 } from '../lib/firebase';
-import { safeReadJson } from '../lib/safeJson';
+import { apiFetch, safeReadJson, safeWithdrawalPost } from '../lib/safeJson';
 import {
   DEFAULT_WITHDRAWAL_PATTERN_META,
   isPrefixWithdrawalId,
@@ -486,7 +486,7 @@ export function CreatorProfileDashboardSection({
           ? transferableSources.map((s) => s.accountKey)
           : selectedSources;
 
-      const res = await fetch('/api/creator/wallet/transfer-from-connected', {
+      const res = await apiFetch('/api/creator/wallet/transfer-from-connected', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -536,22 +536,16 @@ export function CreatorProfileDashboardSection({
     setWithdrawFeedback(null);
     setWithdrawingAccountKey(src.accountKey);
     try {
-      const res = await fetch('/api/creator/accounts/withdraw', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const payload = await safeWithdrawalPost<Record<string, any>>(
+        '/api/creator/accounts/withdraw',
+        {
           accountKey: src.accountKey,
           methodId: activeMethod?.id,
           requireLiveGateway,
           idempotencyKey: generateIdempotencyKey()
-        })
-      });
-      const payload = await safeReadJson(res);
-      if (!res.ok) {
-        throw new Error(
-          payload.error || `Unable to withdraw ${src.accountName}. Creator Wallet was not debited.`
-        );
-      }
+        },
+        `Unable to withdraw ${src.accountName}. Creator Wallet was not debited.`
+      );
 
       if (auth.currentUser?.emailVerified && payload.verifiableRecord) {
         const wd = payload.withdrawal as OwnerWithdrawalRecord | undefined;
@@ -644,23 +638,17 @@ export function CreatorProfileDashboardSection({
 
     setWithdrawing(true);
     try {
-      const res = await fetch('/api/creator/wallet/withdraw-external', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const payload = await safeWithdrawalPost<Record<string, any>>(
+        '/api/creator/wallet/withdraw-external',
+        {
           methodId: activeMethod.id,
           amountUsd: Number(parsedWithdrawAmount.toFixed(2)),
           note: withdrawNoteInput.trim() || undefined,
           idempotencyKey: generateIdempotencyKey(),
           requireLiveGateway
-        })
-      });
-      const payload = await safeReadJson(res);
-      if (!res.ok) {
-        throw new Error(
-          payload.error || 'External withdrawal could not be processed. Creator Wallet was not debited.'
-        );
-      }
+        },
+        'External withdrawal could not be processed. Creator Wallet was not debited.'
+      );
 
       if (auth.currentUser?.emailVerified && payload.verifiableRecord) {
         const wd = payload.withdrawal as OwnerWithdrawalRecord | undefined;
@@ -727,7 +715,7 @@ export function CreatorProfileDashboardSection({
     setPayoutActionFeedback(null);
     setDispatchingId(withdrawalId);
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/owner/withdrawals/${encodeURIComponent(withdrawalId)}/dispatch-live`,
         {
           method: 'POST',
@@ -759,7 +747,7 @@ export function CreatorProfileDashboardSection({
     setPayoutActionFeedback(null);
     setReversingId(withdrawalId);
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/owner/withdrawals/${encodeURIComponent(withdrawalId)}/reverse`,
         {
           method: 'POST',

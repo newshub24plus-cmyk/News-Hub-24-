@@ -2,16 +2,16 @@
   "activeSubscribers": 0,
   "baseMrrUsd": 0,
   "adRevenueUsd": 0,
-  "pendingPayoutUsd": 13.67,
+  "pendingPayoutUsd": 46.15,
   "verifiedRealRevenueUsd": 0,
   "verifiedRealTransactionCount": 0,
   "verifiedExternalRefs": [],
   "payoutConfig": {
-    "methodId": "ghana-momo",
-    "accountLabel": "MTN MoMo Ghana (•••• 1975)",
+    "methodId": "ghana-pay",
+    "accountLabel": "Paystack Merchant App (•••• 1975)",
     "recipientEmail": "newshub24plus@gmail.com",
     "currency": "GHS",
-    "updatedAt": "2026-11-25T18:20:00.000Z"
+    "updatedAt": "2026-12-10T04:30:03.806Z"
   },
   "transactions": []
 }

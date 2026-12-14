@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import type { NewsArticle } from '../data/newsData';
-import { safeReadJson } from '../lib/safeJson';
+import { apiFetch, safeReadJson } from '../lib/safeJson';
 import { CreatorStudioPaymentCard } from './CreatorStudioPaymentCard';
 import { GhanaPayGateway } from './GhanaPayGateway';
 import type { OwnerWithdrawalRecord } from './OwnerWithdrawalSection';
@@ -256,6 +256,24 @@ export function MonetizationSection({
   const [registerPaystackAccessCode, setRegisterPaystackAccessCode] = useState<string>('');
   const [registerPaystackUrl, setRegisterPaystackUrl] = useState<string>('');
   const [registeringPaystack, setRegisteringPaystack] = useState<boolean>(false);
+  const [initPaystackEmail, setInitPaystackEmail] = useState<string>('');
+  const [initPaystackAmountLocal, setInitPaystackAmountLocal] = useState<string>('50');
+  const [initPaystackCurrency, setInitPaystackCurrency] = useState<'GHS' | 'NGN' | 'KES' | 'ZAR' | 'USD'>('GHS');
+  const [initPaystackChannelPreset, setInitPaystackChannelPreset] = useState<
+    'all' | 'mobile_money' | 'card' | 'bank_transfer'
+  >('all');
+  const [initPaystackDescription, setInitPaystackDescription] = useState<string>(
+    'News Hub 24+ Paystack Checkout'
+  );
+  const [initializingPaystack, setInitializingPaystack] = useState<boolean>(false);
+  const [latestInitializedPaystack, setLatestInitializedPaystack] = useState<{
+    authorizationUrl: string;
+    accessCode: string;
+    reference: string;
+    amountLocal: number;
+    amountSubunit: number;
+    currency: string;
+  } | null>(null);
 
   const [withdrawalStatusFilter, setWithdrawalStatusFilter] = useState<
     'all' | NormalizedWithdrawalStatus
@@ -281,8 +299,8 @@ export function MonetizationSection({
     setLoadingRealSession(true);
     try {
       const [res, psRes] = await Promise.all([
-        fetch('/api/monetization/real-session'),
-        fetch('/api/monetization/paystack/transactions')
+        apiFetch('/api/monetization/real-session'),
+        apiFetch('/api/monetization/paystack/transactions')
       ]);
       if (res.ok) {
         const json = await safeReadJson<RealVerifiedSessionResponse>(res);
@@ -309,8 +327,8 @@ export function MonetizationSection({
     setLoadingSubsAds(true);
     try {
       const [subsRes, adsRes] = await Promise.all([
-        fetch('/api/monetization/subscriptions'),
-        fetch('/api/monetization/ads-live')
+        apiFetch('/api/monetization/subscriptions'),
+        apiFetch('/api/monetization/ads-live')
       ]);
       if (subsRes.ok) {
         const subsJson = await safeReadJson<{
@@ -344,7 +362,7 @@ export function MonetizationSection({
     setSubsAdsFeedback(null);
     setTogglingSubId(subId);
     try {
-      const res = await fetch(`/api/monetization/subscriptions/${encodeURIComponent(subId)}/status`, {
+      const res = await apiFetch(`/api/monetization/subscriptions/${encodeURIComponent(subId)}/status`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status })
@@ -368,7 +386,7 @@ export function MonetizationSection({
     setSubsAdsFeedback(null);
     setRecordingSponsorClickId(campaignId);
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/monetization/sponsored-campaigns/${encodeURIComponent(campaignId)}/click`,
         { method: 'POST' }
       );
@@ -405,7 +423,7 @@ export function MonetizationSection({
     setRealSessionFeedback(null);
     setClearingSimulated(true);
     try {
-      const res = await fetch('/api/monetization/real-session/clear-simulated', {
+      const res = await apiFetch('/api/monetization/real-session/clear-simulated', {
         method: 'POST'
       });
       const payload = await safeReadJson(res);
@@ -445,7 +463,7 @@ export function MonetizationSection({
     }
     setVerifyingReference(true);
     try {
-      const res = await fetch('/api/monetization/real-session/verify-reference', {
+      const res = await apiFetch('/api/monetization/real-session/verify-reference', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -484,7 +502,7 @@ export function MonetizationSection({
     setRealSessionFeedback(null);
     setVerifyingPaystackRef(reference);
     try {
-      const res = await fetch('/api/monetization/paystack/verify', {
+      const res = await apiFetch('/api/monetization/paystack/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reference })
@@ -535,7 +553,7 @@ export function MonetizationSection({
       rawUrlInput && !/^https?:\/\//i.test(rawUrlInput) ? `https://${rawUrlInput}` : rawUrlInput;
     setRegisteringPaystack(true);
     try {
-      const res = await fetch('/api/monetization/paystack/register', {
+      const res = await apiFetch('/api/monetization/paystack/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -571,10 +589,110 @@ export function MonetizationSection({
     }
   };
 
+  const handleInitializePaystackTransaction = async (e: FormEvent) => {
+    e.preventDefault();
+    setRealSessionFeedback(null);
+    const cleanEmail = initPaystackEmail.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setRealSessionFeedback({
+        type: 'error',
+        text: 'Enter a valid customer email address to initialize a Paystack checkout session.'
+      });
+      return;
+    }
+    const parsedAmount = Number(initPaystackAmountLocal);
+    if (!Number.isFinite(parsedAmount) || parsedAmount < 1) {
+      setRealSessionFeedback({
+        type: 'error',
+        text: 'Enter an amount of at least 1.00 in the selected Paystack currency.'
+      });
+      return;
+    }
+
+    const channelsMap: Record<
+      'all' | 'mobile_money' | 'card' | 'bank_transfer',
+      Array<'mobile_money' | 'card' | 'bank' | 'bank_transfer'>
+    > = {
+      all: ['mobile_money', 'card', 'bank', 'bank_transfer'],
+      mobile_money: ['mobile_money'],
+      card: ['card'],
+      bank_transfer: ['bank', 'bank_transfer']
+    };
+
+    setInitializingPaystack(true);
+    try {
+      const res = await apiFetch('/api/monetization/paystack/initialize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: cleanEmail,
+          amountLocal: parsedAmount,
+          currency: initPaystackCurrency,
+          planName: initPaystackDescription.trim() || 'News Hub 24+ Paystack Checkout',
+          channels: channelsMap[initPaystackChannelPreset]
+        })
+      });
+      const payload = await safeReadJson<{
+        error?: string;
+        authorizationUrl?: string;
+        authorization_url?: string;
+        accessCode?: string;
+        access_code?: string;
+        reference?: string;
+        amountLocal?: number;
+        amountSubunit?: number;
+        currency?: string;
+        transactions?: typeof paystackTransactions;
+        message?: string;
+      }>(res);
+      if (!res.ok) {
+        throw new Error(payload.error || 'Paystack transaction initialization failed.');
+      }
+
+      const rawAuthUrl = payload.authorizationUrl || payload.authorization_url || '';
+      const safeAuthUrl =
+        rawAuthUrl.startsWith('https://checkout.paystack.com/') ||
+        rawAuthUrl.startsWith('https://standard.paystack.co/')
+          ? rawAuthUrl
+          : '';
+      if (!safeAuthUrl) {
+        throw new Error('Paystack did not return a trusted checkout authorization URL.');
+      }
+
+      if (Array.isArray(payload.transactions)) {
+        setPaystackTransactions(payload.transactions);
+      }
+      setLatestInitializedPaystack({
+        authorizationUrl: safeAuthUrl,
+        accessCode: payload.accessCode || payload.access_code || '',
+        reference: payload.reference || '',
+        amountLocal: typeof payload.amountLocal === 'number' ? payload.amountLocal : parsedAmount,
+        amountSubunit:
+          typeof payload.amountSubunit === 'number'
+            ? payload.amountSubunit
+            : Math.round(parsedAmount * 100),
+        currency: payload.currency || initPaystackCurrency
+      });
+      setRealSessionFeedback({
+        type: 'success',
+        text:
+          payload.message ||
+          `Paystack transaction initialized (${initPaystackCurrency} ${parsedAmount.toFixed(2)}).`
+      });
+    } catch (err: unknown) {
+      setRealSessionFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to initialize Paystack transaction.'
+      });
+    } finally {
+      setInitializingPaystack(false);
+    }
+  };
+
   const fetchFallbackWithdrawals = useCallback(async () => {
     setLoadingWithdrawals(true);
     try {
-      const res = await fetch('/api/owner/payouts');
+      const res = await apiFetch('/api/owner/payouts');
       if (res.ok) {
         const json = await safeReadJson<{ withdrawals?: OwnerWithdrawalRecord[] }>(res);
         if (Array.isArray(json.withdrawals)) {
@@ -721,7 +839,7 @@ export function MonetizationSection({
     setBoostFeedback(null);
     setBoostSubmitting(true);
     try {
-      const res = await fetch(`/api/articles/${encodeURIComponent(selectedBoostArticle.id)}/boost`, {
+      const res = await apiFetch(`/api/articles/${encodeURIComponent(selectedBoostArticle.id)}/boost`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -754,7 +872,7 @@ export function MonetizationSection({
   const handleToggleBoost = async (boostId: string) => {
     setBoostFeedback(null);
     try {
-      const res = await fetch(`/api/trending-boosts/${encodeURIComponent(boostId)}/toggle`, {
+      const res = await apiFetch(`/api/trending-boosts/${encodeURIComponent(boostId)}/toggle`, {
         method: 'PATCH'
       });
       const payload = await safeReadJson(res);
@@ -775,7 +893,7 @@ export function MonetizationSection({
     setBoostFeedback(null);
     setReversingBoostId(boostId);
     try {
-      const res = await fetch(`/api/trending-boosts/${encodeURIComponent(boostId)}/reverse`, {
+      const res = await apiFetch(`/api/trending-boosts/${encodeURIComponent(boostId)}/reverse`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason: 'Wrong ad boost reversed from publisher studio' })
@@ -813,7 +931,7 @@ export function MonetizationSection({
 
     setSavingPayout(true);
     try {
-      const res = await fetch('/api/monetization/payout-method', {
+      const res = await apiFetch('/api/monetization/payout-method', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -843,7 +961,7 @@ export function MonetizationSection({
     setTxFeedback(null);
     setSubmittingTxReversal(true);
     try {
-      const res = await fetch(`/api/monetization/transactions/${encodeURIComponent(txId)}/reverse`, {
+      const res = await apiFetch(`/api/monetization/transactions/${encodeURIComponent(txId)}/reverse`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason: reverseTxReason.trim() || 'Wrong transaction reversed' })
@@ -1491,16 +1609,184 @@ export function MonetizationSection({
               <div className="px-5 py-3.5 bg-[#F5F2EB] dark:bg-[#1C1B19] border-b border-[#E5E2DC] dark:border-[#2C2A26] flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div>
                   <h3 className="font-serif text-base font-semibold text-[#141413] dark:text-[#F5F3EE]">
-                    Paystack API Checkout Transactions
+                    Paystack Initialize &amp; Checkout Transactions
                   </h3>
                   <p className="text-[11px] text-[#57534E] dark:text-[#A8A29E] mt-0.5">
-                    Registered Paystack authorization URLs, access codes, and live verification status.
+                    Create live checkout sessions via <span className="font-mono">POST https://api.paystack.co/transaction/initialize</span>, launch Paystack checkout, and verify paid settlements.
                   </p>
                 </div>
                 <span className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E] tabular-nums">
                   {paystackTransactions.length} tracked
                 </span>
               </div>
+
+              {/* Initialize Paystack Transaction Form (POST https://api.paystack.co/transaction/initialize) */}
+              <form
+                onSubmit={handleInitializePaystackTransaction}
+                noValidate
+                className="p-4 bg-[#F0FDF4] dark:bg-[#0E2416] border-b border-[#BBF7D0] dark:border-[#166534] space-y-3 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-[#14532D] dark:text-[#86EFAC] flex items-center gap-1.5">
+                    <CreditCard className="w-3.5 h-3.5" />
+                    <span>Initialize Live Paystack Transaction</span>
+                  </span>
+                  <span className="font-mono text-[11px] text-[#166534] dark:text-[#4ADE80]">
+                    POST /api/monetization/paystack/initialize
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 items-end">
+                  <div>
+                    <label
+                      htmlFor="ps-init-email"
+                      className="block text-[11px] font-medium text-[#14532D] dark:text-[#BBF7D0] mb-1"
+                    >
+                      Customer Email *
+                    </label>
+                    <input
+                      id="ps-init-email"
+                      type="email"
+                      required
+                      value={initPaystackEmail}
+                      onChange={(e) => setInitPaystackEmail(e.target.value)}
+                      placeholder="customer@email.com"
+                      className="w-full px-2.5 py-1.5 bg-white dark:bg-[#10100F] border border-[#BBF7D0] dark:border-[#166534] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="ps-init-amount"
+                      className="block text-[11px] font-medium text-[#14532D] dark:text-[#BBF7D0] mb-1"
+                    >
+                      Amount ({initPaystackCurrency}) *
+                    </label>
+                    <input
+                      id="ps-init-amount"
+                      type="number"
+                      min="1"
+                      step="0.5"
+                      required
+                      value={initPaystackAmountLocal}
+                      onChange={(e) => setInitPaystackAmountLocal(e.target.value)}
+                      className="w-full px-2.5 py-1.5 font-mono bg-white dark:bg-[#10100F] border border-[#BBF7D0] dark:border-[#166534] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="ps-init-currency"
+                      className="block text-[11px] font-medium text-[#14532D] dark:text-[#BBF7D0] mb-1"
+                    >
+                      Currency
+                    </label>
+                    <select
+                      id="ps-init-currency"
+                      value={initPaystackCurrency}
+                      onChange={(e) =>
+                        setInitPaystackCurrency(
+                          e.target.value as 'GHS' | 'NGN' | 'KES' | 'ZAR' | 'USD'
+                        )
+                      }
+                      className="w-full px-2.5 py-1.5 bg-white dark:bg-[#10100F] border border-[#BBF7D0] dark:border-[#166534] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                    >
+                      <option value="GHS">GHS (Ghana Cedi)</option>
+                      <option value="NGN">NGN (Naira)</option>
+                      <option value="KES">KES (Kenya Shilling)</option>
+                      <option value="ZAR">ZAR (Rand)</option>
+                      <option value="USD">USD (Dollar)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="ps-init-channel"
+                      className="block text-[11px] font-medium text-[#14532D] dark:text-[#BBF7D0] mb-1"
+                    >
+                      Payment Channels
+                    </label>
+                    <select
+                      id="ps-init-channel"
+                      value={initPaystackChannelPreset}
+                      onChange={(e) =>
+                        setInitPaystackChannelPreset(
+                          e.target.value as 'all' | 'mobile_money' | 'card' | 'bank_transfer'
+                        )
+                      }
+                      className="w-full px-2.5 py-1.5 bg-white dark:bg-[#10100F] border border-[#BBF7D0] dark:border-[#166534] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                    >
+                      <option value="all">MoMo + Card + Bank</option>
+                      <option value="mobile_money">Mobile Money Only</option>
+                      <option value="card">Card Only</option>
+                      <option value="bank_transfer">Bank / Transfer</option>
+                    </select>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={initializingPaystack}
+                    className="px-3 py-1.5 text-xs font-semibold text-white bg-[#14532D] hover:bg-[#166534] rounded-sm disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {initializingPaystack ? 'Initializing…' : 'Initialize Paystack Checkout'}
+                  </button>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="ps-init-desc"
+                    className="block text-[11px] font-medium text-[#14532D] dark:text-[#BBF7D0] mb-1"
+                  >
+                    Order / Payment Label
+                  </label>
+                  <input
+                    id="ps-init-desc"
+                    type="text"
+                    value={initPaystackDescription}
+                    onChange={(e) => setInitPaystackDescription(e.target.value)}
+                    placeholder="News Hub 24+ Patron Support"
+                    className="w-full px-2.5 py-1.5 bg-white dark:bg-[#10100F] border border-[#BBF7D0] dark:border-[#166534] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                  />
+                </div>
+
+                {latestInitializedPaystack && (
+                  <div className="p-3 bg-white dark:bg-[#141413] border border-[#86EFAC] dark:border-[#166534] rounded-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="font-semibold text-[#14532D] dark:text-[#4ADE80]">
+                        Paystack Session Ready · {latestInitializedPaystack.currency}{' '}
+                        {latestInitializedPaystack.amountLocal.toFixed(2)} (
+                        {latestInitializedPaystack.amountSubunit.toLocaleString()} subunits)
+                      </p>
+                      <p className="font-mono text-[11px] text-[#44403C] dark:text-[#D6D3CD] break-all">
+                        Ref: {latestInitializedPaystack.reference} · Access Code:{' '}
+                        {latestInitializedPaystack.accessCode}
+                      </p>
+                      <p className="font-mono text-[11px] text-[#57534E] dark:text-[#A8A29E] truncate">
+                        {latestInitializedPaystack.authorizationUrl}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <a
+                        href={latestInitializedPaystack.authorizationUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-[11px] font-semibold text-white bg-[#141413] dark:bg-[#F5F3EE] dark:text-[#141413] rounded-sm hover:opacity-90"
+                      >
+                        <span>Open Paystack Checkout</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                      <button
+                        type="button"
+                        disabled={verifyingPaystackRef === latestInitializedPaystack.reference}
+                        onClick={() =>
+                          void handleVerifyTrackedPaystack(latestInitializedPaystack.reference)
+                        }
+                        className="px-3 py-1.5 text-[11px] font-semibold text-white bg-[#14532D] hover:bg-[#166534] rounded-sm disabled:opacity-50"
+                      >
+                        {verifyingPaystackRef === latestInitializedPaystack.reference
+                          ? 'Verifying…'
+                          : 'Verify & Credit'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </form>
 
               {paystackTransactions.length > 0 && (
                 <div className="divide-y divide-[#E5E2DC] dark:divide-[#2C2A26]">

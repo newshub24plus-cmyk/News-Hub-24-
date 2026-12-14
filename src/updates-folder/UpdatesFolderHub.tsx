@@ -13,7 +13,7 @@ import {
 import { useEffect, useState, type FormEvent } from 'react';
 import type { NewsArticle, VideoReelItem } from '../data/newsData';
 import { VIDEO_REELS } from '../data/newsData';
-import { safeReadJsonOrNull } from '../lib/safeJson';
+import { apiFetch, safeReadJsonOrNull } from '../lib/safeJson';
 import { AirtimeBundleRevenueSection } from './AirtimeBundleRevenueSection';
 import {
   AutoUpdateSystemSection,
@@ -69,6 +69,8 @@ import { PlatformThresholdSection, type PlatformThresholdsResponse } from './Pla
 import type { SearchVisibilityAuditResponse } from './SearchVisibilityDiagnostics';
 import { SecurityShieldSection } from './SecurityShieldSection';
 import { SiteApiKeySection } from './SiteApiKeySection';
+import { ComplianceWalletLedgerSection } from './ComplianceWalletLedgerSection';
+import { PaymentValidationJsonServerSection } from './PaymentValidationJsonServerSection';
 import { TreasuryIntegrityYieldSection } from './TreasuryIntegrityYieldSection';
 import {
   VideoReelsHubSection,
@@ -91,6 +93,8 @@ const HASH_TO_TAB: Record<string, UpdatesFolderTab> = {
   'creator-profile': 'profile',
   'mother-app': 'treasury',
   'owner-withdrawals': 'treasury',
+  'compliance-ledger': 'treasury',
+  'payment-json-server': 'treasury',
   'treasury-integrity': 'treasury',
   monetization: 'monetization',
   'global-transfers': 'monetization',
@@ -548,7 +552,7 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
               if (nextPlatformThresholds) {
                 setPlatformThresholds(nextPlatformThresholds as PlatformThresholdsResponse);
               }
-              fetch('/api/monetization')
+              apiFetch('/api/monetization')
                 .then((res) => (res.ok ? safeReadJsonOrNull<MonetizationStateResponse>(res) : null))
                 .then((freshMon: MonetizationStateResponse | null) => {
                   if (freshMon) setMonetization(freshMon);
@@ -614,7 +618,7 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
                     : prev
                 );
               }
-              fetch('/api/monetization')
+              apiFetch('/api/monetization')
                 .then((res) => (res.ok ? safeReadJsonOrNull<MonetizationStateResponse>(res) : null))
                 .then((freshMon: MonetizationStateResponse | null) => {
                   if (freshMon) setMonetization(freshMon);
@@ -625,13 +629,29 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
             }}
           />
 
+          <ComplianceWalletLedgerSection
+            externalRefreshKey={trendsRefreshKey}
+            onComplianceUpdated={({ ownerPayouts: nextOwnerPayouts }) => {
+              if (nextOwnerPayouts) {
+                setOwnerPayouts(nextOwnerPayouts as OwnerPayoutsResponse);
+              } else {
+                refreshOwnerPayouts();
+              }
+              refreshRewardsSummary();
+              onRefreshCreatorProfile();
+              bumpTrendsRefreshKey();
+            }}
+          />
+
+          <PaymentValidationJsonServerSection externalRefreshKey={trendsRefreshKey} />
+
           <TreasuryIntegrityYieldSection
             externalRefreshKey={trendsRefreshKey}
             onTreasuryMutated={() => {
               refreshOwnerPayouts();
               refreshRewardsSummary();
               onRefreshCreatorProfile();
-              fetch('/api/monetization')
+              apiFetch('/api/monetization')
                 .then((res) => (res.ok ? safeReadJsonOrNull<MonetizationStateResponse>(res) : null))
                 .then((freshMon: MonetizationStateResponse | null) => {
                   if (freshMon) setMonetization(freshMon);
@@ -681,7 +701,7 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
               refreshRewardsSummary();
               onRefreshCreatorProfile();
               bumpTrendsRefreshKey();
-              fetch('/api/revenue-engine')
+              apiFetch('/api/revenue-engine')
                 .then((res) => (res.ok ? safeReadJsonOrNull<RevenueEngineResponse>(res) : null))
                 .then((rev: RevenueEngineResponse | null) => {
                   if (rev) setRevenueEngine(rev);
@@ -743,13 +763,13 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
           <GlobalFinancialPlatformSection
             fxRates={monetization?.fxRates}
             onFinancialActivitySettled={() => {
-              fetch('/api/monetization')
+              apiFetch('/api/monetization')
                 .then((res) => (res.ok ? safeReadJsonOrNull<MonetizationStateResponse>(res) : null))
                 .then((freshMon: MonetizationStateResponse | null) => {
                   if (freshMon) setMonetization(freshMon);
                 })
                 .catch(() => {});
-              fetch('/api/notifications')
+              apiFetch('/api/notifications')
                 .then((res) => (res.ok ? safeReadJsonOrNull<NotificationsStateResponse>(res) : null))
                 .then((freshNotifs: NotificationsStateResponse | null) => {
                   if (freshNotifs) setNotificationsState(freshNotifs);
@@ -801,7 +821,7 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
                     : prev
                 );
               }
-              fetch('/api/monetization')
+              apiFetch('/api/monetization')
                 .then((res) => (res.ok ? safeReadJsonOrNull<MonetizationStateResponse>(res) : null))
                 .then((freshMon: MonetizationStateResponse | null) => {
                   if (freshMon) setMonetization(freshMon);
@@ -853,7 +873,7 @@ export function UpdatesFolderHub(props: UpdatesFolderHubProps) {
               }
               refreshRewardsSummary();
               onRefreshCreatorProfile();
-              fetch('/api/notifications')
+              apiFetch('/api/notifications')
                 .then((res) => (res.ok ? safeReadJsonOrNull<NotificationsStateResponse>(res) : null))
                 .then((freshNotifs: NotificationsStateResponse | null) => {
                   if (freshNotifs) setNotificationsState(freshNotifs);

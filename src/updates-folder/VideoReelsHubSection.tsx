@@ -27,7 +27,7 @@ import {
   type VideoReelItem
 } from '../data/newsData';
 import type { PayoutConfig } from './MonetizationSection';
-import { safeReadJson } from '../lib/safeJson';
+import { safeReadJson, safeWithdrawalPost } from '../lib/safeJson';
 
 export type RevenueChannel = 'website' | 'android_apk' | 'base44_app';
 
@@ -497,15 +497,11 @@ export function VideoReelsHubSection({
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
           ? crypto.randomUUID()
           : `hub-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      const res = await fetch('/api/revenue-engine/withdraw', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idempotencyKey })
-      });
-      const payload = await safeReadJson<any>(res);
-      if (!res.ok) {
-        throw new Error(payload.error || 'Unable to process creator withdrawal.');
-      }
+      const payload = await safeWithdrawalPost<any>(
+        '/api/revenue-engine/withdraw',
+        { idempotencyKey },
+        'Unable to process creator withdrawal.'
+      );
       onWithdrawSuccess({
         withdrawalId: payload.withdrawalId,
         amountUsd: payload.amountUsd,

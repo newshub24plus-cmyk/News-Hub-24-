@@ -13,7 +13,7 @@ import {
   type NewsArticle,
   type VideoReelItem
 } from '../data/newsData';
-import { safeReadJson } from '../lib/safeJson';
+import { apiFetch, safeReadJson } from '../lib/safeJson';
 
 export interface PublicCommercialPackage {
   id: string;
@@ -166,7 +166,7 @@ export function PublicCommercialPortal({
     setPendingSolanaOrder(null);
     setSubmitting(true);
     try {
-      const res = await fetch('/api/commercials/orders', {
+      const res = await apiFetch('/api/commercials/orders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -223,7 +223,7 @@ export function PublicCommercialPortal({
     setVerifyingSolana(true);
     setOrderFeedback(null);
     try {
-      const res = await fetch('/api/commercials/orders/verify', {
+      const res = await apiFetch('/api/commercials/orders/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

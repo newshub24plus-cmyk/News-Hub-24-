@@ -19,7 +19,7 @@ import {
   syncUssdReceiptToFirestore
 } from '../lib/firebase';
 import type { AfricaFxRates } from './PaymentModal';
-import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
+import { apiFetch, safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 type ContinentKey = 'Africa' | 'Europe' | 'North America' | 'Asia & Middle East';
 
@@ -309,11 +309,11 @@ export function GlobalFinancialPlatformSection({
     setLoadingInitial(true);
     try {
       const [kycRes, corrRes, airRes, ussdRes, ussdStatusRes] = await Promise.all([
-        fetch('/api/kyc/profiles'),
-        fetch('/api/remittance/corridors'),
-        fetch('/api/airtime/catalog'),
-        fetch('/api/ussd/sessions'),
-        fetch('/api/ussd/status')
+        apiFetch('/api/kyc/profiles'),
+        apiFetch('/api/remittance/corridors'),
+        apiFetch('/api/airtime/catalog'),
+        apiFetch('/api/ussd/sessions'),
+        apiFetch('/api/ussd/status')
       ]);
 
       if (kycRes.ok) {
@@ -375,7 +375,7 @@ export function GlobalFinancialPlatformSection({
     const parsedAmt = Number(sendAmountUsdInput);
     if (!Number.isFinite(parsedAmt) || parsedAmt < 1) return;
     const ctrl = new AbortController();
-    fetch('/api/remittance/quote', {
+    apiFetch('/api/remittance/quote', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: ctrl.signal,
@@ -416,7 +416,7 @@ export function GlobalFinancialPlatformSection({
     const parsedUsd = Number(airtimeAmountUsd);
     if (!Number.isFinite(parsedUsd) || parsedUsd < 1) return;
     const ctrl = new AbortController();
-    fetch('/api/airtime/quote', {
+    apiFetch('/api/airtime/quote', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: ctrl.signal,
@@ -458,7 +458,7 @@ export function GlobalFinancialPlatformSection({
 
     setSubmittingRemit(true);
     try {
-      const res = await fetch('/api/remittance/send', {
+      const res = await apiFetch('/api/remittance/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -514,7 +514,7 @@ export function GlobalFinancialPlatformSection({
       return;
     }
     try {
-      const res = await fetch(`/api/remittance/track/${encodeURIComponent(clean)}`);
+      const res = await apiFetch(`/api/remittance/track/${encodeURIComponent(clean)}`);
       const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'MTCN record not found.');
@@ -529,7 +529,7 @@ export function GlobalFinancialPlatformSection({
     setPickingUpMtcn(mtcn);
     setTrackingError(null);
     try {
-      const res = await fetch('/api/remittance/pickup', {
+      const res = await apiFetch('/api/remittance/pickup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mtcn, pickupCode })
@@ -558,7 +558,7 @@ export function GlobalFinancialPlatformSection({
     setAirtimeFeedback(null);
     setSubmittingAirtime(true);
     try {
-      const res = await fetch('/api/airtime/purchase', {
+      const res = await apiFetch('/api/airtime/purchase', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -600,7 +600,7 @@ export function GlobalFinancialPlatformSection({
   const sendUssdCommand = async (rawCmd: string, resetSession = false) => {
     setDialingUssd(true);
     try {
-      const res = await fetch('/api/ussd/789', {
+      const res = await apiFetch('/api/ussd/789', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -623,7 +623,7 @@ export function GlobalFinancialPlatformSection({
 
       if (payload.screenType === 'END') {
         onFinancialActivitySettled?.();
-        const sessRes = await fetch('/api/ussd/sessions');
+        const sessRes = await apiFetch('/api/ussd/sessions');
         if (sessRes.ok) {
           const sj = await safeReadJson<{ receipts?: UssdReceipt[] }>(sessRes);
           if (Array.isArray(sj.receipts)) {
@@ -650,7 +650,7 @@ export function GlobalFinancialPlatformSection({
     setKycFeedback(null);
     setSubmittingKyc(true);
     try {
-      const res = await fetch('/api/kyc/profiles', {
+      const res = await apiFetch('/api/kyc/profiles', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

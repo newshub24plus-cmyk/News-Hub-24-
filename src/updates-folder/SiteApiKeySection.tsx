@@ -12,7 +12,7 @@ import {
   Unlock
 } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { safeReadJson } from '../lib/safeJson';
+import { apiFetch, safeReadJson } from '../lib/safeJson';
 
 type SiteApiScopeId = 'articles:read' | 'reels:read' | 'analytics:read' | 'articles:write';
 
@@ -108,7 +108,7 @@ export function SiteApiKeySection() {
       if (effectiveToken) {
         headers.Authorization = `Bearer ${effectiveToken}`;
       }
-      const res = await fetch('/api/developer/keys', { headers });
+      const res = await apiFetch('/api/developer/keys', { headers });
       const json = await safeReadJson<DeveloperKeysResponse & { error?: string }>(res);
       if (!res.ok) {
         throw new Error(json.error || 'Failed to load site API key configuration.');
@@ -142,7 +142,7 @@ export function SiteApiKeySection() {
 
     setAuthSubmitting(true);
     try {
-      const res = await fetch(endpoint, {
+      const res = await apiFetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passcode: trimmed })
@@ -192,7 +192,7 @@ export function SiteApiKeySection() {
 
     setCreatingKey(true);
     try {
-      const res = await fetch('/api/developer/keys', {
+      const res = await apiFetch('/api/developer/keys', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -239,7 +239,7 @@ export function SiteApiKeySection() {
     setError(null);
     setStatusMessage(null);
     try {
-      const res = await fetch(`/api/developer/keys/${encodeURIComponent(keyId)}/rotate`, {
+      const res = await apiFetch(`/api/developer/keys/${encodeURIComponent(keyId)}/rotate`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${adminToken}`
@@ -280,7 +280,7 @@ export function SiteApiKeySection() {
     setError(null);
     setStatusMessage(null);
     try {
-      const res = await fetch(`/api/developer/keys/${encodeURIComponent(keyId)}/revoke`, {
+      const res = await apiFetch(`/api/developer/keys/${encodeURIComponent(keyId)}/revoke`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${adminToken}`
@@ -327,7 +327,7 @@ export function SiteApiKeySection() {
     setTestingEndpoint(true);
     setTestResult(null);
     try {
-      const res = await fetch(selectedTestPath, {
+      const res = await apiFetch(selectedTestPath, {
         headers: {
           'x-api-key': testApiKey.trim()
         }

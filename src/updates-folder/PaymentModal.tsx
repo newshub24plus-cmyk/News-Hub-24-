@@ -1,7 +1,7 @@
 import { CheckCircle2, Coins, CreditCard, ExternalLink, Lock, Smartphone, UserCheck, X } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { GhanaPayGateway } from './GhanaPayGateway';
-import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
+import { apiFetch, safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 export interface AfricaFxRates {
   USD: 1;
@@ -307,7 +307,7 @@ export function PaymentModal({
     setAfricaCurrency('GHS');
     setCorridorType('domestic');
 
-    fetch('/api/kyc/profiles')
+    apiFetch('/api/kyc/profiles')
       .then((res) => safeReadJsonOrNull<{ profiles?: CustomerKycProfileOption[] }>(res))
       .then((json: { profiles?: CustomerKycProfileOption[] } | null) => {
         if (json && Array.isArray(json.profiles)) {
@@ -355,7 +355,7 @@ export function PaymentModal({
         : africaCurrency;
 
     const controller = new AbortController();
-    fetch(
+    apiFetch(
       `/api/monetization/quote?methodId=${encodeURIComponent(selectedMethodId)}&amountUsd=${encodeURIComponent(String(priceUsd))}&currencyLocal=${encodeURIComponent(targetCurrency)}&corridorType=${encodeURIComponent(corridorType)}`,
       { signal: controller.signal }
     )
@@ -455,7 +455,7 @@ export function PaymentModal({
     setError(null);
     setPreparingGateway(true);
     try {
-      const res = await fetch('/api/monetization/solana/prepare', {
+      const res = await apiFetch('/api/monetization/solana/prepare', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -484,7 +484,7 @@ export function PaymentModal({
     }
     setSubmitting(true);
     try {
-      const res = await fetch('/api/monetization/solana/verify', {
+      const res = await apiFetch('/api/monetization/solana/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -544,7 +544,7 @@ export function PaymentModal({
       } else if (isAfricaRail && momoPhone.trim()) {
         hintParts.push(`${momoNetwork} ${momoPhone.trim()}`);
       }
-      const res = await fetch('/api/monetization/checkout', {
+      const res = await apiFetch('/api/monetization/checkout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'nh24-standalone-2026.6';
+const CACHE_NAME = 'nh24-standalone-2026.5';
 const STATIC_ASSETS = [
   '/manifest.webmanifest',
   '/icon.svg',
@@ -96,9 +96,14 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
 
   const normalizedPath = url.pathname.replace(/^\/{2,}/, '/').toLowerCase();
+  const isApiPath = normalizedPath === '/api' || normalizedPath.startsWith('/api/');
+  const acceptHeader = (request.headers.get('accept') || '').toLowerCase();
+  const isAjaxJson =
+    request.headers.get('x-requested-with') === 'XMLHttpRequest' ||
+    acceptHeader.includes('application/json');
 
-  // Never intercept or cache Vite dev modules or Cloud Run / AI Studio preview hosts (prevents IAP/session HTML cache)
-  if (isPreviewHost() || isViteDevAsset(url.pathname)) {
+  // Never intercept or cache Vite dev modules, Cloud Run / AI Studio preview hosts, or explicit live JSON API calls
+  if (isPreviewHost() || isViteDevAsset(url.pathname) || (isApiPath && isAjaxJson)) {
     return;
   }
 

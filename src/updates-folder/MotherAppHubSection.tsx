@@ -25,7 +25,7 @@ import {
   syncMotherAppRevenueEventToFirestore
 } from '../lib/firebase';
 import type { OwnerWithdrawalMethod } from './OwnerWithdrawalSection';
-import { safeReadJson } from '../lib/safeJson';
+import { apiFetch, safeReadJson, safeWithdrawalPost } from '../lib/safeJson';
 
 export type MotherAppStreamType =
   | 'sponsored_story_slot'
@@ -299,7 +299,7 @@ export function MotherAppHubSection({
   const fetchSummary = useCallback(async () => {
     setLoadError(null);
     try {
-      const res = await fetch('/api/mother-app/summary');
+      const res = await apiFetch('/api/mother-app/summary');
       if (!res.ok) throw new Error('Unable to load Master Treasury & Base44 Mother App summary.');
       const data = await safeReadJson<MotherAppSummaryResponse>(res);
       setSummary(data);
@@ -426,7 +426,7 @@ export function MotherAppHubSection({
     setFeedback(null);
     setVerifyingHandshake(true);
     try {
-      const res = await fetch('/api/mother-app/verify-handshake', {
+      const res = await apiFetch('/api/mother-app/verify-handshake', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ motherAppUrl: urlInput.trim() })
@@ -504,7 +504,7 @@ export function MotherAppHubSection({
         }
       }
 
-      const res = await fetch(endpoint, {
+      const res = await apiFetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payloadBody)
@@ -547,7 +547,7 @@ export function MotherAppHubSection({
     setFeedback(null);
     setConsolidatingKey(options.keyLabel);
     try {
-      const res = await fetch('/api/master-treasury/consolidate-all', {
+      const res = await apiFetch('/api/master-treasury/consolidate-all', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -585,18 +585,14 @@ export function MotherAppHubSection({
     setFeedback(null);
     setSubmitting(true);
     try {
-      const res = await fetch('/api/mother-app/withdraw', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const data = await safeWithdrawalPost<Record<string, any>>(
+        '/api/mother-app/withdraw',
+        {
           methodId: selectedMethodId || undefined,
           amountUsd: summary?.availableOwnerBalanceUsd
-        })
-      });
-      const data = await safeReadJson(res);
-      if (!res.ok) {
-        throw new Error(data.error || 'Unable to withdraw Master Treasury balance.');
-      }
+        },
+        'Unable to withdraw Master Treasury balance.'
+      );
       if (data.summary) {
         setSummary(data.summary as MotherAppSummaryResponse);
       }

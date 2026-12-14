@@ -8,7 +8,7 @@ import {
   Upload
 } from 'lucide-react';
 import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
-import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
+import { apiFetch, safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 export interface SecurityIncidentItem {
   id: string;
@@ -101,7 +101,7 @@ export function SecurityShieldSection() {
 
   const fetchSecurityStatus = async () => {
     try {
-      const res = await fetch('/api/security/status');
+      const res = await apiFetch('/api/security/status');
       if (!res.ok) return;
       const json = await safeReadJsonOrNull<SecurityStatusResponse>(res);
       if (!json) return;
@@ -123,7 +123,7 @@ export function SecurityShieldSection() {
   const handleVerifyApk = async () => {
     setVerifyingApk(true);
     try {
-      const res = await fetch('/api/security/verify-apk', { method: 'POST' });
+      const res = await apiFetch('/api/security/verify-apk', { method: 'POST' });
       const payload = await safeReadJsonOrNull<{
         report: ApkIntegrityReport;
         status: SecurityStatusResponse;
@@ -171,7 +171,7 @@ export function SecurityShieldSection() {
 
     setScanning(true);
     try {
-      const res = await fetch('/api/security/scan', {
+      const res = await apiFetch('/api/security/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

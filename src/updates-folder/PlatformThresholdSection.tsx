@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import type { NewsArticle, VideoReelItem } from '../data/newsData';
-import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
+import { apiFetch, safeReadJson, safeReadJsonOrNull, safeWithdrawalPost } from '../lib/safeJson';
 
 export type ConnectedVideoPlatform =
   | 'website'
@@ -304,7 +304,7 @@ export function PlatformThresholdSection({
 
     setSavingConfig(true);
     try {
-      const res = await fetch('/api/platform-thresholds/config', {
+      const res = await apiFetch('/api/platform-thresholds/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -347,7 +347,7 @@ export function PlatformThresholdSection({
 
     setSavingConfig(true);
     try {
-      const res = await fetch('/api/platform-thresholds/config', {
+      const res = await apiFetch('/api/platform-thresholds/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -392,7 +392,7 @@ export function PlatformThresholdSection({
 
     setIngesting(true);
     try {
-      const res = await fetch('/api/platform-thresholds/ingest', {
+      const res = await apiFetch('/api/platform-thresholds/ingest', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -428,7 +428,7 @@ export function PlatformThresholdSection({
     setFeedback(null);
     setSyncingMeta(true);
     try {
-      const res = await fetch('/api/platform-thresholds/sync-meta', { method: 'POST' });
+      const res = await apiFetch('/api/platform-thresholds/sync-meta', { method: 'POST' });
       const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Meta Graph API credentials not configured.');
@@ -453,7 +453,7 @@ export function PlatformThresholdSection({
     setFeedback(null);
     setCollectingRevenue(true);
     try {
-      const res = await fetch('/api/platform-thresholds/collect-revenue', {
+      const res = await apiFetch('/api/platform-thresholds/collect-revenue', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({})
@@ -491,7 +491,7 @@ export function PlatformThresholdSection({
     }
     setLinkingFacebook(true);
     try {
-      const res = await fetch('/api/platforms/facebook/link', {
+      const res = await apiFetch('/api/platforms/facebook/link', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ facebookUrl: trimmed })
@@ -516,7 +516,7 @@ export function PlatformThresholdSection({
     setFeedback(null);
     setConnectingFbOAuth(true);
     try {
-      const res = await fetch('/api/auth/facebook/url');
+      const res = await apiFetch('/api/auth/facebook/url');
       const payload = await safeReadJson(res);
       if (!res.ok) {
         throw new Error(payload.error || 'Meta OAuth credentials are not configured yet.');
@@ -526,7 +526,7 @@ export function PlatformThresholdSection({
         const onMsg = (evt: MessageEvent) => {
           if (evt.data && evt.data.type === 'OAUTH_AUTH_SUCCESS' && evt.data.provider === 'facebook') {
             window.removeEventListener('message', onMsg);
-            fetch('/api/platform-thresholds')
+            apiFetch('/api/platform-thresholds')
               .then((r) => safeReadJsonOrNull<PlatformThresholdsResponse>(r))
               .then((fresh) => {
                 if (fresh) onDataUpdated({ platformThresholds: fresh });
@@ -565,15 +565,11 @@ export function PlatformThresholdSection({
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
           ? crypto.randomUUID()
           : `plat-wd-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const res = await fetch('/api/creator/accounts/withdraw', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ accountKey, idempotencyKey })
-      });
-      const payload = await safeReadJson<any>(res);
-      if (!res.ok) {
-        throw new Error(payload.error || `Unable to withdraw ${label} creator account.`);
-      }
+      const payload = await safeWithdrawalPost<Record<string, any>>(
+        '/api/creator/accounts/withdraw',
+        { accountKey, idempotencyKey },
+        `Unable to withdraw ${label} creator account.`
+      );
       if (payload.platformThresholds) {
         onDataUpdated({
           platformThresholds: payload.platformThresholds,
@@ -614,7 +610,7 @@ export function PlatformThresholdSection({
     const chosenArticle = articles.find((a) => a.slug === fbShareStorySlug) ?? articles[0];
     if (!chosenArticle) return;
     try {
-      await fetch(
+      await apiFetch(
         `/api/articles/${encodeURIComponent(chosenArticle.id)}/publish-across-platforms`,
         {
           method: 'POST',

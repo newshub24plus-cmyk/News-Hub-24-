@@ -1,0 +1,204 @@
+{
+  "schemaVersion": "1.0.0",
+  "accountMode": "live_production",
+  "kycGatePolicy": {
+    "requireVerifiedKycBeforePayout": true,
+    "requireLivenessSelfie": true,
+    "requireSanctionsClear": true,
+    "preferredProvider": "persona",
+    "activeOwnerKycStatus": "verified",
+    "activeSessionId": "KYC-SES-QKEU2-1M8",
+    "updatedAt": "2026-12-05T01:30:45.146Z"
+  },
+  "kycSessions": [
+    {
+      "id": "KYC-SES-QKEU2-1M8",
+      "provider": "persona",
+      "executionMode": "live_compliance_engine",
+      "externalInquiryOrSessionId": "inq_mx9qkeu3",
+      "providerSessionUrl": null,
+      "creatorUid": "owner",
+      "fullName": "News Hub 24+ Treasury Desk",
+      "email": "newshub24plus@gmail.com",
+      "phone": "+233557711975",
+      "countryCode": "GH",
+      "dateOfBirth": "1992-04-12",
+      "documentType": "ghana_card",
+      "documentNumberMasked": "GHA-••••-78-9",
+      "livenessSelfieConfirmed": true,
+      "sanctionsScreening": {
+        "status": "clear",
+        "matchScore": 0,
+        "screenedLists": [
+          "OFAC SDN",
+          "UN Consolidated",
+          "EU Financial Sanctions",
+          "Ghana FIC PEP"
+        ],
+        "watchlistCheckedAt": "2026-12-05T01:30:45.146Z"
+      },
+      "checks": [
+        {
+          "code": "GOV_ID_VALID",
+          "label": "Government ID Verification (ghana card)",
+          "passed": true,
+          "detail": "GhanaCard NIA document checksum & format passed."
+        },
+        {
+          "code": "BIOMETRIC_LIVENESS",
+          "label": "Selfie & Biometric Liveness Check",
+          "passed": true,
+          "detail": "Selfie liveness capture matched government document."
+        },
+        {
+          "code": "SANCTIONS_PEP_CLEAR",
+          "label": "Sanctions, AML & PEP Watchlist Screen",
+          "passed": true,
+          "detail": "Cleared OFAC SDN, UN Consolidated, EU Sanctions, and Ghana FIC lists."
+        },
+        {
+          "code": "AGE_ELIGIBILITY",
+          "label": "Age & Legal Capacity (>= 18 Years)",
+          "passed": true,
+          "detail": "Age verified (34 years old)."
+        }
+      ],
+      "status": "verified",
+      "verificationTier": "tier_2_enhanced",
+      "dailyWithdrawalLimitUsd": 25000,
+      "riskScore": 6,
+      "decisionReason": "Automated Persona KYC checks passed — cleared for payouts.",
+      "attestationHash": "958d9186b0ebef7695c41a0bc996ebbec22768e1dc85fc51193c78f22735367f",
+      "createdAt": "2026-12-05T01:30:45.146Z",
+      "updatedAt": "2026-12-05T01:30:45.146Z",
+      "verifiedAt": "2026-12-05T01:30:45.146Z"
+    },
+    {
+      "id": "KYC-SES-OWNER-NH24",
+      "provider": "persona",
+      "executionMode": "live_compliance_engine",
+      "externalInquiryOrSessionId": "inq_nh24_owner_primary_verified",
+      "providerSessionUrl": null,
+      "creatorUid": "owner",
+      "fullName": "News Hub 24+ Treasury Desk",
+      "email": "newshub24plus@gmail.com",
+      "phone": "+233557711975",
+      "countryCode": "GH",
+      "dateOfBirth": "1992-04-12",
+      "documentType": "ghana_card",
+      "documentNumberMasked": "GHA-••••-1975",
+      "livenessSelfieConfirmed": true,
+      "sanctionsScreening": {
+        "status": "clear",
+        "matchScore": 0,
+        "screenedLists": [
+          "OFAC SDN",
+          "UN Consolidated",
+          "EU Financial Sanctions",
+          "Ghana FIC PEP"
+        ],
+        "watchlistCheckedAt": "2026-11-16T08:30:00.000Z"
+      },
+      "checks": [
+        {
+          "code": "GOV_ID_VALID",
+          "label": "Government Document Verification (GhanaCard)",
+          "passed": true,
+          "detail": "GhanaCard NIA identifier GHA-••••-1975 verified."
+        },
+        {
+          "code": "BIOMETRIC_LIVENESS",
+          "label": "Selfie & Liveness Attestation",
+          "passed": true,
+          "detail": "Biometric liveness check confirmed."
+        },
+        {
+          "code": "SANCTIONS_PEP_CLEAR",
+          "label": "Global Sanctions & PEP Screening",
+          "passed": true,
+          "detail": "Zero matches across OFAC, UN, EU, and local PEP lists."
+        },
+        {
+          "code": "AGE_ELIGIBILITY",
+          "label": "Adult Eligibility (>= 18 Years)",
+          "passed": true,
+          "detail": "Verified DOB 1992-04-12 meets payout age requirement."
+        }
+      ],
+      "status": "pending_review",
+      "verificationTier": "tier_2_enhanced",
+      "dailyWithdrawalLimitUsd": 25000,
+      "riskScore": 4,
+      "decisionReason": "Updated compliance state to pending_review — payouts gated until verified.",
+      "attestationHash": "60d1ff14310548f2d5c589557e9dc27b93d921baecaaa2e4ccfad1fc35e2d603",
+      "createdAt": "2026-11-16T08:30:00.000Z",
+      "updatedAt": "2026-12-05T01:30:45.095Z",
+      "verifiedAt": "2026-11-16T08:30:00.000Z"
+    }
+  ],
+  "taxProfiles": [
+    {
+      "id": "TAX-PRF-OWNER-NH24",
+      "creatorUid": "owner",
+      "legalName": "News Hub 24+ Media Treasury",
+      "businessName": "News Hub 24+ Network",
+      "entityType": "non_us_entity",
+      "formType": "GHANA_GRA_TIN",
+      "taxCountry": "Ghana",
+      "taxIdMasked": "C00••••8842",
+      "taxIdLast4": "8842",
+      "taxIdValid": true,
+      "treatyCountry": "Ghana",
+      "treatyArticle": "Domestic GRA Publisher TIN / W-8BEN-E Foreign Media Exemption",
+      "treatyClaimRatePercent": 0,
+      "applyStatutoryWithholding": false,
+      "withholdingRatePercent": 0,
+      "vatRegistered": true,
+      "vatNumberMasked": "GH-VAT-••••-42",
+      "addressLine": "14 Independence Avenue, Ridge, Accra, Ghana",
+      "eSignedBy": "News Hub 24+ Owner",
+      "eSignedAt": "2026-11-16T08:30:00.000Z",
+      "avalaraMode": "avalara_compliance_engine",
+      "avalaraValidationStatus": "verified_compliant",
+      "status": "verified",
+      "createdAt": "2026-11-16T08:30:00.000Z",
+      "updatedAt": "2026-11-16T08:30:00.000Z"
+    }
+  ],
+  "taxDocuments": [
+    {
+      "id": "TAX-DOC-2026-QKEUD",
+      "documentType": "1099-NEC",
+      "taxYear": 2026,
+      "profileId": "TAX-PRF-OWNER-NH24",
+      "recipientLegalName": "News Hub 24+ Media Treasury",
+      "recipientBusinessName": "News Hub 24+ Network",
+      "recipientEmail": "newshub24plus@gmail.com",
+      "recipientTaxIdMasked": "C00••••8842",
+      "recipientAddress": "14 Independence Avenue, Ridge, Accra, Ghana",
+      "payerName": "News Hub 24+ Treasury Desk",
+      "payerTinMasked": "GH-C00••••8842",
+      "payerAddress": "14 Independence Avenue, Ridge, Accra, Ghana",
+      "formUsed": "GHANA_GRA_TIN",
+      "jurisdiction": "Ghana",
+      "grossCompensationUsd": 0,
+      "taxWithheldUsd": 0,
+      "netDisbursedUsd": 0,
+      "withholdingRatePercent": 0,
+      "threshold1099Usd": 600,
+      "isAbove1099Threshold": false,
+      "avalaraTransactionCode": "AVL-2026-GU3NW4",
+      "digestSha256": "834f18d04a8c827570e268e28913b5da6c5cd36b608146e7547f3243f017ca8f",
+      "issuedAt": "2026-12-05T01:30:45.157Z",
+      "status": "issued"
+    }
+  ],
+  "taxYtdTotals": {
+    "taxYear": 2026,
+    "grossPaidOutUsd": 0,
+    "taxWithheldUsd": 0,
+    "netDisbursedUsd": 0,
+    "filingThresholdUsd": 600
+  },
+  "updatedAt": "2026-12-05T01:30:45.157Z"
+}

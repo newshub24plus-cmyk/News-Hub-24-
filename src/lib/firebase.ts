@@ -1,9 +1,14 @@
 import { initializeApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
+  createUserWithEmailAndPassword,
   getAuth,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  updateProfile,
   type User
 } from 'firebase/auth';
 import {
@@ -156,6 +161,72 @@ export async function signInWithGhanaPayGoogle(): Promise<User> {
   const result = await signInWithPopup(auth, googleProvider);
   await ensureGhanaPayAccount(result.user);
   return result.user;
+}
+
+export async function signInWithEmailAccount(
+  email: string,
+  password: string
+): Promise<{ user: User; profile: GhanaPayAccountProfile | null }> {
+  const result = await signInWithEmailAndPassword(auth, email.trim(), password);
+  let profile: GhanaPayAccountProfile | null = null;
+  if (result.user.emailVerified) {
+    profile = await ensureGhanaPayAccount(result.user);
+  }
+  return { user: result.user, profile };
+}
+
+export async function signUpWithEmailAccount(params: {
+  fullName: string;
+  email: string;
+  password: string;
+}): Promise<{ user: User; verificationSent: boolean }> {
+  const cleanName = clampStr(params.fullName, 120, 'News Hub Member');
+  const result = await createUserWithEmailAndPassword(auth, params.email.trim(), params.password);
+  if (cleanName) {
+    await updateProfile(result.user, { displayName: cleanName }).catch(() => {});
+  }
+  let verificationSent = false;
+  try {
+    await sendEmailVerification(result.user);
+    verificationSent = true;
+  } catch {
+    verificationSent = false;
+  }
+  return { user: result.user, verificationSent };
+}
+
+export async function sendAccountPasswordReset(email: string): Promise<void> {
+  await sendPasswordResetEmail(auth, email.trim());
+}
+
+export async function resendAccountVerificationEmail(user: User): Promise<void> {
+  await sendEmailVerification(user);
+}
+
+export async function refreshCurrentUserVerification(): Promise<{
+  user: User | null;
+  profile: GhanaPayAccountProfile | null;
+}> {
+  const current = auth.currentUser;
+  if (!current) return { user: null, profile: null };
+  await current.reload();
+  const refreshed = auth.currentUser;
+  if (refreshed?.emailVerified) {
+    const profile = await ensureGhanaPayAccount(refreshed);
+    return { user: refreshed, profile };
+  }
+  return { user: refreshed, profile: null };
+}
+
+export async function loadGhanaPayAccount(uid: string): Promise<GhanaPayAccountProfile | null> {
+  if (!auth.currentUser || auth.currentUser.uid !== uid) return null;
+  const path = `ghanapay_accounts/${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'ghanapay_accounts', uid));
+    return snap.exists() ? (snap.data() as GhanaPayAccountProfile) : null;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
 }
 
 export async function signOutGhanaPay(): Promise<void> {

@@ -11,7 +11,7 @@ import {
   TrendingUp
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
-import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
+import { apiFetch, safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 interface TreasuryAccountItem {
   id: string;
@@ -189,7 +189,7 @@ export function TreasuryIntegrityYieldSection({
   const loadTreasury = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/treasury/overview');
+      const res = await apiFetch('/api/treasury/overview');
       if (res.ok) {
         const data = await safeReadJsonOrNull<TreasuryOverviewResponse>(res);
         if (data) {
@@ -214,7 +214,7 @@ export function TreasuryIntegrityYieldSection({
     async (amt: number, currency: string, corridor: 'domestic' | 'intra_africa' | 'cross_continent') => {
       setRouteBusy(true);
       try {
-        const res = await fetch('/api/treasury/optimize-route', {
+        const res = await apiFetch('/api/treasury/optimize-route', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -250,7 +250,7 @@ export function TreasuryIntegrityYieldSection({
     setFeedback(null);
     setAuditBusy(true);
     try {
-      const res = await fetch('/api/treasury/reconcile', { method: 'POST' });
+      const res = await apiFetch('/api/treasury/reconcile', { method: 'POST' });
       const data = await safeReadJson<{ error?: string; overview?: TreasuryOverviewResponse; message?: string }>(res);
       if (!res.ok) throw new Error(data.error || 'Audit failed.');
       if (data.overview) setOverview(data.overview as TreasuryOverviewResponse);
@@ -277,7 +277,7 @@ export function TreasuryIntegrityYieldSection({
     }
     setPolicyBusy(true);
     try {
-      const res = await fetch('/api/treasury/allocate', {
+      const res = await apiFetch('/api/treasury/allocate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -309,7 +309,7 @@ export function TreasuryIntegrityYieldSection({
     setFeedback(null);
     setHarvestBusy(true);
     try {
-      const res = await fetch('/api/treasury/harvest-yield', { method: 'POST' });
+      const res = await apiFetch('/api/treasury/harvest-yield', { method: 'POST' });
       const data = await safeReadJson<{ error?: string; overview?: TreasuryOverviewResponse; message?: string }>(res);
       if (!res.ok) throw new Error(data.error || 'Could not harvest yield.');
       if (data.overview) setOverview(data.overview as TreasuryOverviewResponse);

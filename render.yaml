@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: nh24-live-payout-server
+    runtime: node
+    plan: free
+    buildCommand: npm install --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PAYMENT_SECRET_KEY
+        sync: false
+      - key: PAYOUT_SERVER_AUTH_TOKEN
+        generateValue: true

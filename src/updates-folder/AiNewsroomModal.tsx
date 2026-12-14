@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { ARTICLE_CATALOGS, type NewsArticle } from '../data/newsData';
-import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
+import { apiFetch, safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 export type AiRegionFocus = 'Global' | 'Europe & Asia' | 'Europe' | 'Asia';
 
@@ -131,7 +131,7 @@ export function AiNewsroomModal({
     if (!isOpen) return;
     setSelectedCatalog(defaultCatalog === 'All' ? 'auto' : defaultCatalog);
 
-    fetch('/api/ai-assistant/status')
+    apiFetch('/api/ai-assistant/status')
       .then((res) => (res.ok ? safeReadJsonOrNull<AiDeskStatusResponse>(res) : null))
       .then((data: AiDeskStatusResponse | null) => {
         if (!data) return;
@@ -163,7 +163,7 @@ export function AiNewsroomModal({
     setPublishing(true);
 
     try {
-      const res = await fetch('/api/ai-assistant/publish-trending', {
+      const res = await apiFetch('/api/ai-assistant/publish-trending', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -206,7 +206,7 @@ export function AiNewsroomModal({
     setRadarError(null);
     setScanningRadar(true);
     try {
-      const res = await fetch('/api/ai-assistant/discover-briefings', {
+      const res = await apiFetch('/api/ai-assistant/discover-briefings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -230,7 +230,7 @@ export function AiNewsroomModal({
     setRadarError(null);
     setPublishingTopicId(topic.id);
     try {
-      const res = await fetch('/api/ai-assistant/publish-trending', {
+      const res = await apiFetch('/api/ai-assistant/publish-trending', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -269,7 +269,7 @@ export function AiNewsroomModal({
     setSchedulerFeedback(null);
     setSavingScheduler(true);
     try {
-      const res = await fetch('/api/ai-assistant/auto-scheduler', {
+      const res = await apiFetch('/api/ai-assistant/auto-scheduler', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

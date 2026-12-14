@@ -31,7 +31,7 @@ import {
   type GmailMessageSummary,
   type GoogleSlidesPresentationSummary
 } from '../lib/workspaceAuth';
-import { safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
+import { apiFetch, safeReadJson, safeReadJsonOrNull } from '../lib/safeJson';
 
 export interface WorkspaceEditorialNote {
   id: string;
@@ -132,7 +132,7 @@ export function WorkspaceHubSection({
   const loadEditorialNotes = useCallback(async () => {
     setLoadingNotes(true);
     try {
-      const res = await fetch('/api/workspace/notes');
+      const res = await apiFetch('/api/workspace/notes');
       if (res.ok) {
         const json = await safeReadJsonOrNull<{ notes?: WorkspaceEditorialNote[] }>(res);
         if (json && Array.isArray(json.notes)) {
@@ -309,7 +309,7 @@ export function WorkspaceHubSection({
     setSavingNote(true);
     setNotesFeedback(null);
     try {
-      const res = await fetch('/api/workspace/notes', {
+      const res = await apiFetch('/api/workspace/notes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -373,7 +373,7 @@ export function WorkspaceHubSection({
           text: `Added slide to "${updated.title}" — now ${updated.slideCount} slides.`
         });
       } else if (confirmState.kind === 'note_delete') {
-        const res = await fetch(`/api/workspace/notes/${encodeURIComponent(confirmState.payload.noteId)}`, {
+        const res = await apiFetch(`/api/workspace/notes/${encodeURIComponent(confirmState.payload.noteId)}`, {
           method: 'DELETE'
         });
         const json = await safeReadJson<{ error?: string; notes?: WorkspaceEditorialNote[] }>(res);

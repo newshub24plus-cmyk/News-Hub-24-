@@ -17,7 +17,7 @@ import {
   syncSystemAnnualUpdateToFirestore,
   type SystemAnnualUpdateFirestore
 } from '../lib/firebase';
-import { safeReadJson } from '../lib/safeJson';
+import { apiFetch, safeReadJson } from '../lib/safeJson';
 
 export type AutoUpdateChannel = 'production_stable' | 'rapid_security' | 'hydrogen_preview';
 export type AutoUpdateTriggerSource =
@@ -146,7 +146,7 @@ export function AutoUpdateSystemSection({
     setSavingSettings(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/auto-update/settings', {
+      const res = await apiFetch('/api/auto-update/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(patch)
@@ -175,7 +175,7 @@ export function AutoUpdateSystemSection({
     setChecking(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/auto-update/check', { method: 'POST' });
+      const res = await apiFetch('/api/auto-update/check', { method: 'POST' });
       const payload = await safeReadJson<{
         autoUpdate?: AutoUpdateStatusResponse;
         message?: string;
@@ -201,7 +201,7 @@ export function AutoUpdateSystemSection({
     setInstallingMode(mode);
     setNotice(null);
     try {
-      const res = await fetch('/api/auto-update/install', {
+      const res = await apiFetch('/api/auto-update/install', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode })
@@ -255,7 +255,7 @@ export function AutoUpdateSystemSection({
     setAuditing(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/auto-update/hydrogen-audit', { method: 'POST' });
+      const res = await apiFetch('/api/auto-update/hydrogen-audit', { method: 'POST' });
       const payload = await safeReadJson<{
         autoUpdate?: AutoUpdateStatusResponse;
         audit?: { ok: boolean; status: string; detail: string };

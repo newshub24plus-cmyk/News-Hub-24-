@@ -17,7 +17,7 @@ import {
   type NewsArticle,
   type VideoReelItem
 } from '../data/newsData';
-import { safeReadJsonOrNull } from '../lib/safeJson';
+import { apiFetch, safeReadJsonOrNull } from '../lib/safeJson';
 
 export interface ActiveCommercialSlot {
   id?: string;
@@ -136,7 +136,7 @@ export function ReelPlayerModal({
     ) => {
       if (!reel) return;
       try {
-        const res = await fetch(`/api/reels/${encodeURIComponent(reel.id)}/monetize-commercial`, {
+        const res = await apiFetch(`/api/reels/${encodeURIComponent(reel.id)}/monetize-commercial`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -210,7 +210,7 @@ export function ReelPlayerModal({
 
     if (!qualifiedWatchFiredRef.current && elapsedSec >= 3) {
       qualifiedWatchFiredRef.current = true;
-      void fetch('/api/revenue-engine/video-watch', {
+      void apiFetch('/api/revenue-engine/video-watch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -229,7 +229,7 @@ export function ReelPlayerModal({
 
     if (!instreamWatchFiredRef.current && elapsedSec >= 12) {
       instreamWatchFiredRef.current = true;
-      void fetch('/api/revenue-engine/video-watch', {
+      void apiFetch('/api/revenue-engine/video-watch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -19,7 +19,7 @@ import {
 } from '../lib/firebase';
 import type { OwnerWithdrawalMethod } from './OwnerWithdrawalSection';
 import type { RevenueChannel } from './VideoReelsHubSection';
-import { safeReadJson } from '../lib/safeJson';
+import { apiFetch, safeReadJson, safeWithdrawalPost } from '../lib/safeJson';
 
 export interface CarrierBundleRateProfile {
   code: string;
@@ -202,7 +202,7 @@ export function AirtimeBundleRevenueSection({
   const fetchSummary = useCallback(async () => {
     setLoadError(null);
     try {
-      const res = await fetch('/api/airtime-bundles/summary');
+      const res = await apiFetch('/api/airtime-bundles/summary');
       if (!res.ok) {
         throw new Error('Could not load airtime bundle telemetry.');
       }
@@ -344,21 +344,17 @@ export function AirtimeBundleRevenueSection({
     setSubmittingAction(true);
     setActiveRowId(sessionId ?? null);
     try {
-      const res = await fetch('/api/airtime-bundles/convert', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const payload = await safeWithdrawalPost<any>(
+        '/api/airtime-bundles/convert',
+        {
           mode: sessionId ? 'session_id' : 'pending_all',
           sessionId,
           withdrawNow,
           withdrawFullAvailable: withdrawNow && withdrawFullPool,
           methodId: selectedMethodId || undefined
-        })
-      });
-      const payload = await safeReadJson<any>(res);
-      if (!res.ok) {
-        throw new Error(payload.error || 'Unable to convert pending publication bundles.');
-      }
+        },
+        'Unable to convert pending publication bundles.'
+      );
       if (payload.summary) {
         setSummary(payload.summary as AirtimeBundleSummaryResponse);
       }
@@ -407,7 +403,7 @@ export function AirtimeBundleRevenueSection({
     setSubmittingAction(true);
     try {
       if (action === 'meter') {
-        const res = await fetch('/api/airtime-bundles/meter', {
+        const res = await apiFetch('/api/airtime-bundles/meter', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payloadBody)
@@ -423,21 +419,17 @@ export function AirtimeBundleRevenueSection({
         setWorkbenchTab('pending');
       } else {
         const withdrawNow = action === 'convert_withdraw';
-        const res = await fetch('/api/airtime-bundles/convert', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        const json = await safeWithdrawalPost<any>(
+          '/api/airtime-bundles/convert',
+          {
             mode: 'publication_session',
             ...payloadBody,
             withdrawNow,
             withdrawFullAvailable: withdrawNow && withdrawFullPool,
             methodId: selectedMethodId || undefined
-          })
-        });
-        const json = await safeReadJson<any>(res);
-        if (!res.ok) {
-          throw new Error(json.error || 'Could not convert publication bundle spend.');
-        }
+          },
+          'Could not convert publication bundle spend.'
+        );
         if (json.summary) {
           setSummary(json.summary as AirtimeBundleSummaryResponse);
         }
