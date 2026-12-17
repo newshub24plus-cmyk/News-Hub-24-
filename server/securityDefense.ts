@@ -854,6 +854,12 @@ export class SecurityDefenseEngine {
         reqPathLower === '/api/payouts/readiness' ||
         reqPathLower === '/api/payouts/server-status' ||
         reqPathLower === '/api/payouts/deploy-kit' ||
+        reqPathLower === '/api/items' ||
+        reqPathLower === '/api/users' ||
+        reqPathLower.startsWith('/api/users/') ||
+        reqPathLower === '/api/starter/status' ||
+        reqPathLower === '/api/starter/health' ||
+        reqPathLower === '/api/starter/kit' ||
         reqPathLower === '/api/payouts/initiate' ||
         reqPathLower === '/api/payouts/initiate/status' ||
         reqPathLower === '/api/starting-server/initiate' ||

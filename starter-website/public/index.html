@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Express JSON Server Starter</title>
+    <style>
+      :root {
+        --bg: #f8fafc;
+        --surface: #ffffff;
+        --surface-muted: #f1f5f9;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --text-muted: #475569;
+        --accent: #0f172a;
+        --ok: #15803d;
+        --err: #b91c1c;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.5;
+      }
+
+      .mono {
+        font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .topbar {
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+      }
+
+      .topbar-inner {
+        max-width: 1100px;
+        margin: 0 auto;
+        padding: 16px 24px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 32px;
+      }
+
+      .brand {
+        font-weight: 700;
+        font-size: 1rem;
+        color: var(--text);
+        text-decoration: none;
+        white-space: nowrap;
+      }
+
+      .nav {
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        font-size: 0.875rem;
+      }
+
+      .nav a {
+        color: var(--text-muted);
+        text-decoration: none;
+        white-space: nowrap;
+      }
+
+      .nav a:hover {
+        color: var(--text);
+        text-decoration: underline;
+      }
+
+      .btn-primary {
+        background: var(--accent);
+        color: #ffffff;
+        border: 1px solid var(--accent);
+        border-radius: 6px;
+        padding: 8px 16px;
+        font-size: 0.8125rem;
+        font-weight: 600;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+
+      .btn-danger {
+        background: transparent;
+        color: var(--err);
+        border: 1px solid #fecaca;
+        border-radius: 6px;
+        padding: 4px 10px;
+        font-size: 0.75rem;
+        font-weight: 600;
+        cursor: pointer;
+      }
+
+      .container {
+        max-width: 1100px;
+        margin: 0 auto;
+        padding: 32px 24px 64px;
+      }
+
+      h1 {
+        margin: 0 0 8px;
+        font-size: clamp(1.75rem, 3vw, 2.25rem);
+        letter-spacing: -0.025em;
+      }
+
+      .subtitle {
+        margin: 0 0 24px;
+        color: var(--text-muted);
+        font-size: 0.95rem;
+      }
+
+      .metrics-strip {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+        gap: 12px;
+        margin-bottom: 24px;
+      }
+
+      .metric-box {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 16px;
+      }
+
+      .metric-label {
+        font-size: 0.75rem;
+        color: var(--text-muted);
+        margin-bottom: 4px;
+      }
+
+      .metric-value {
+        font-size: 1rem;
+        font-weight: 700;
+      }
+
+      .metric-value.is-ok {
+        color: var(--ok);
+      }
+
+      .grid-2 {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+        gap: 20px;
+        margin-bottom: 24px;
+      }
+
+      .panel {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        overflow: hidden;
+      }
+
+      .panel-pad {
+        padding: 16px;
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.875rem;
+      }
+
+      th,
+      td {
+        padding: 10px 14px;
+        text-align: left;
+        border-bottom: 1px solid var(--border);
+      }
+
+      th {
+        background: var(--surface-muted);
+        font-size: 0.75rem;
+        color: var(--text-muted);
+      }
+
+      tr:last-child td {
+        border-bottom: 0;
+      }
+
+      input[type="text"],
+      input[type="email"] {
+        width: 100%;
+        padding: 8px 12px;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        font-family: inherit;
+        font-size: 0.875rem;
+      }
+
+      pre {
+        margin: 12px 0 0;
+        padding: 12px;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        font-size: 0.75rem;
+        overflow-x: auto;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a href="/app" class="brand">Express JSON Server</a>
+        <nav class="nav" aria-label="API endpoints">
+          <a href="/" target="_blank" rel="noopener noreferrer">GET /</a>
+          <a href="/health" target="_blank" rel="noopener noreferrer">GET /health</a>
+          <a href="/api/items" target="_blank" rel="noopener noreferrer">GET /api/items</a>
+          <a href="/api/users" target="_blank" rel="noopener noreferrer">GET /api/users</a>
+        </nav>
+        <button id="refresh-btn" type="button" class="btn-primary">Refresh Live Data</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <h1>Express JSON Server &amp; Users API</h1>
+      <p class="subtitle">
+        Live interface querying <span class="mono">/api/users</span> (<span class="mono">GET</span>,
+        <span class="mono">POST</span>, <span class="mono">DELETE</span>), <span class="mono">/api/items</span>,
+        <span class="mono">/health</span>, and <span class="mono">/api/echo</span>.
+      </p>
+
+      <section class="metrics-strip">
+        <div class="metric-box">
+          <div class="metric-label">Root Probe (GET /)</div>
+          <div id="root-status" class="metric-value mono">Checking…</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">Health (GET /health)</div>
+          <div id="health-status" class="metric-value mono">Checking…</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">Users Loaded (GET /api/users)</div>
+          <div id="users-count" class="metric-value mono">0</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">Items Loaded (GET /api/items)</div>
+          <div id="items-count" class="metric-value mono">0</div>
+        </div>
+      </section>
+
+      <section class="grid-2">
+        <div class="panel">
+          <div class="panel-pad" style="border-bottom: 1px solid var(--border);">
+            <h2 style="margin: 0 0 10px; font-size: 1rem;">Users Directory (/api/users)</h2>
+            <form id="user-form" style="display: grid; gap: 8px;">
+              <input id="user-name" type="text" placeholder="Full name" aria-label="User name" required />
+              <input id="user-email" type="email" placeholder="user@example.com" aria-label="User email" required />
+              <button type="submit" class="btn-primary" style="justify-self: start;">Add User (POST)</button>
+            </form>
+            <div id="user-feedback" style="margin-top: 8px; font-size: 0.78rem; color: var(--text-muted);"></div>
+          </div>
+          <div id="users-container" class="panel-pad">Loading users…</div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-pad" style="border-bottom: 1px solid var(--border);">
+            <h2 style="margin: 0; font-size: 1rem;">Plan Items (/api/items)</h2>
+          </div>
+          <div id="items-container" class="panel-pad">Loading items…</div>
+        </div>
+      </section>
+    </main>
+
+    <script>
+      const rootEl = document.getElementById('root-status');
+      const healthEl = document.getElementById('health-status');
+      const usersCountEl = document.getElementById('users-count');
+      const itemsCountEl = document.getElementById('items-count');
+      const usersContainer = document.getElementById('users-container');
+      const itemsContainer = document.getElementById('items-container');
+      const refreshBtn = document.getElementById('refresh-btn');
+      const userForm = document.getElementById('user-form');
+      const userNameInput = document.getElementById('user-name');
+      const userEmailInput = document.getElementById('user-email');
+      const userFeedback = document.getElementById('user-feedback');
+
+      function renderUsers(users) {
+        usersContainer.replaceChildren();
+        usersCountEl.textContent = String(users.length);
+        if (!users.length) {
+          usersContainer.textContent = 'No users found.';
+          return;
+        }
+        const table = document.createElement('table');
+        const thead = document.createElement('thead');
+        const headRow = document.createElement('tr');
+        ['ID', 'Name', 'Email', 'Action'].forEach((label) => {
+          const th = document.createElement('th');
+          th.textContent = label;
+          headRow.appendChild(th);
+        });
+        thead.appendChild(headRow);
+        table.appendChild(thead);
+
+        const tbody = document.createElement('tbody');
+        users.forEach((user) => {
+          const tr = document.createElement('tr');
+          const idTd = document.createElement('td');
+          idTd.className = 'mono';
+          idTd.textContent = String(user.id ?? '');
+          const nameTd = document.createElement('td');
+          nameTd.textContent = String(user.name ?? '');
+          const emailTd = document.createElement('td');
+          emailTd.className = 'mono';
+          emailTd.textContent = String(user.email ?? '');
+          const actionTd = document.createElement('td');
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'btn-danger';
+          delBtn.textContent = 'Delete';
+          delBtn.addEventListener('click', async () => {
+            const res = await fetch(`/api/users/${encodeURIComponent(String(user.id))}`, { method: 'DELETE' });
+            const msg = await res.json();
+            userFeedback.textContent = msg.message || msg.error || 'Updated';
+            await loadAll();
+          });
+          actionTd.appendChild(delBtn);
+          tr.append(idTd, nameTd, emailTd, actionTd);
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        usersContainer.appendChild(table);
+      }
+
+      function renderItems(items) {
+        itemsContainer.replaceChildren();
+        if (!items.length) {
+          itemsContainer.textContent = 'No items returned.';
+          return;
+        }
+        const table = document.createElement('table');
+        const thead = document.createElement('thead');
+        const headRow = document.createElement('tr');
+        ['ID', 'Name', 'Plan'].forEach((label) => {
+          const th = document.createElement('th');
+          th.textContent = label;
+          headRow.appendChild(th);
+        });
+        thead.appendChild(headRow);
+        table.appendChild(thead);
+
+        const tbody = document.createElement('tbody');
+        items.forEach((item) => {
+          const tr = document.createElement('tr');
+          const idTd = document.createElement('td');
+          idTd.className = 'mono';
+          idTd.textContent = String(item.id ?? '');
+          const nameTd = document.createElement('td');
+          nameTd.textContent = String(item.name ?? '');
+          const planTd = document.createElement('td');
+          planTd.className = 'mono';
+          planTd.textContent = String(item.plan ?? '');
+          tr.append(idTd, nameTd, planTd);
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        itemsContainer.appendChild(table);
+      }
+
+      async function loadAll() {
+        refreshBtn.disabled = true;
+        try {
+          const [rootRes, healthRes, usersRes, itemsRes] = await Promise.all([
+            fetch('/', { cache: 'no-store' }),
+            fetch('/health', { cache: 'no-store' }),
+            fetch('/api/users', { cache: 'no-store' }),
+            fetch('/api/items', { cache: 'no-store' })
+          ]);
+          const [rootData, healthData, usersData, itemsData] = await Promise.all([
+            rootRes.json(),
+            healthRes.json(),
+            usersRes.json(),
+            itemsRes.json()
+          ]);
+          rootEl.textContent = rootData.message || rootData.status || 'ok';
+          rootEl.className = 'metric-value mono is-ok';
+          healthEl.textContent = `${healthData.status} · ${healthData.uptimeSeconds}s`;
+          healthEl.className = 'metric-value mono is-ok';
+          renderUsers(Array.isArray(usersData) ? usersData : []);
+          const list = Array.isArray(itemsData) ? itemsData : Array.isArray(itemsData?.items) ? itemsData.items : [];
+          itemsCountEl.textContent = String(itemsData?.count ?? list.length);
+          renderItems(list);
+        } finally {
+          refreshBtn.disabled = false;
+        }
+      }
+
+      userForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        userFeedback.textContent = '';
+        const res = await fetch('/api/users', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: userNameInput.value.trim(),
+            email: userEmailInput.value.trim()
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          userFeedback.textContent = data.error || 'Unable to add user.';
+          return;
+        }
+        userNameInput.value = '';
+        userEmailInput.value = '';
+        userFeedback.textContent = `Added user #${data.id} (${data.name}).`;
+        await loadAll();
+      });
+
+      refreshBtn.addEventListener('click', () => void loadAll());
+      void loadAll();
+    </script>
+  </body>
+</html>

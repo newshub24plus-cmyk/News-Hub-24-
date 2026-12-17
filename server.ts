@@ -1,4 +1,6 @@
 import 'dotenv/config';
+import compression from 'compression';
+import cors from 'cors';
 import express, { type Request, type Response } from 'express';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
@@ -3631,6 +3633,14 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', true);
+  app.use(
+    compression({
+      filter: (req, res) => {
+        if (req.path === '/api/notifications/stream') return false;
+        return compression.filter(req, res);
+      }
+    })
+  );
   let viteReady = isProduction;
 
   // Express 4 does not catch rejected promises returned from async route handlers.
@@ -3868,6 +3878,9 @@ async function startServer() {
         }
         if (!res.hasHeader('X-NH24-Response-Time-Ms')) {
           res.setHeader('X-NH24-Response-Time-Ms', String(ms));
+        }
+        if (!res.hasHeader('Server-Timing')) {
+          res.setHeader('Server-Timing', `app;dur=${ms}`);
         }
         if (!res.hasHeader('X-NH24-Payout-Starting-Server')) {
           res.setHeader(
@@ -12629,6 +12642,184 @@ async function startServer() {
       ],
       timestamp: new Date().toISOString()
     });
+  });
+
+  app.get('/api/starter/status', (_req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    res.setHeader('X-NH24-Http-Status', '200');
+    res.status(200).json({
+      status: 'ok',
+      message: 'Server is live 🚀',
+      version: '1.0.0',
+      time: new Date().toISOString()
+    });
+  });
+
+  app.get('/api/starter/health', (_req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    res.setHeader('X-NH24-Http-Status', '200');
+    res.status(200).json({
+      status: 'healthy',
+      uptimeSeconds: Math.round(process.uptime())
+    });
+  });
+
+  app.get('/api/items', (_req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    res.setHeader('X-NH24-Http-Status', '200');
+    const items = [
+      { id: 1, name: 'Starter', plan: 'free' },
+      { id: 2, name: 'Grow', plan: 'starter-tier' },
+      { id: 3, name: 'Scale', plan: 'cloud-run' }
+    ];
+    res.status(200).json({
+      status: 'ok',
+      count: items.length,
+      items
+    });
+  });
+
+  // Accept JSON POSTs and echo them back with HTTP 200
+  app.post('/api/echo', cors(), (req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    res.setHeader('X-NH24-Http-Status', '200');
+    res.status(200).json({
+      status: 'ok',
+      echo: req.body ?? {}
+    });
+  });
+
+  // Express Users JSON CRUD API (integrated from uploaded starter server)
+  const starterUsersEmailRe = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  let starterUsers = [
+    { id: 1, name: 'John', email: 'john@example.com' },
+    { id: 2, name: 'Jane', email: 'jane@example.com' }
+  ];
+  let starterUsersLastId = 2;
+
+  app.use('/api/users', cors());
+  app.use('/api/items', cors());
+  app.use('/api/starter', cors());
+
+  app.get('/api/users', (_req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    res.setHeader('X-NH24-Http-Status', '200');
+    res.status(200).json(starterUsers);
+  });
+
+  app.get('/api/users/:id', (req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      res.setHeader('X-NH24-Http-Status', '404');
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    const user = starterUsers.find((u) => u.id === id);
+    if (!user) {
+      res.setHeader('X-NH24-Http-Status', '404');
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    res.setHeader('X-NH24-Http-Status', '200');
+    res.status(200).json(user);
+  });
+
+  app.post('/api/users', (req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawName = typeof body.name === 'string' ? body.name.trim() : '';
+    const rawEmail = typeof body.email === 'string' ? body.email.trim() : '';
+
+    if (!rawName || !rawEmail) {
+      res.setHeader('X-NH24-Http-Status', '400');
+      res.status(400).json({ error: 'Name and email are required' });
+      return;
+    }
+    if (rawName.length > 120 || rawEmail.length > 160 || !starterUsersEmailRe.test(rawEmail)) {
+      res.setHeader('X-NH24-Http-Status', '400');
+      res.status(400).json({ error: 'Provide a valid name and email address' });
+      return;
+    }
+
+    const nowId = Date.now();
+    const nextId = nowId > starterUsersLastId ? nowId : starterUsersLastId + 1;
+    starterUsersLastId = nextId;
+
+    const newUser = {
+      id: nextId,
+      name: rawName,
+      email: rawEmail
+    };
+    starterUsers.push(newUser);
+    res.setHeader('X-NH24-Http-Status', '201');
+    res.status(201).json(newUser);
+  });
+
+  app.delete('/api/users/:id', (req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      res.setHeader('X-NH24-Http-Status', '404');
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    const initialLength = starterUsers.length;
+    starterUsers = starterUsers.filter((u) => u.id !== id);
+    if (starterUsers.length === initialLength) {
+      res.setHeader('X-NH24-Http-Status', '404');
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    res.setHeader('X-NH24-Http-Status', '200');
+    res.status(200).json({ message: 'User deleted successfully' });
+  });
+
+  app.get('/api/starter/kit', (_req: Request, res: Response) => {
+    attachStrictJsonSecurityHeaders(res);
+    const starterDir = path.resolve(__dirname, 'starter-website');
+    const allowlistedFiles = [
+      'package.json',
+      'server.js',
+      'public/index.html',
+      '.gitignore',
+      '.env.example'
+    ] as const;
+
+    const files: Record<string, string> = {};
+    for (const fileName of allowlistedFiles) {
+      const candidatePath = path.resolve(starterDir, fileName);
+      if (!candidatePath.startsWith(`${starterDir}${path.sep}`)) {
+        res.status(500).json({ ok: false, code: 500, error: 'Starter kit path validation failed.' });
+        return;
+      }
+      try {
+        files[fileName] = fs.readFileSync(candidatePath, 'utf8');
+      } catch {
+        res.status(404).json({ ok: false, code: 404, error: `Starter file ${fileName} is unavailable.` });
+        return;
+      }
+    }
+
+    res.setHeader('X-NH24-Http-Status', '200');
+    res.status(200).json({
+      ok: true,
+      code: 200,
+      directory: 'starter-website',
+      fileCount: allowlistedFiles.length,
+      files
+    });
+  });
+
+  app.get('/starter-html', (_req: Request, res: Response) => {
+    const htmlPath = path.resolve(__dirname, 'starter-website', 'public', 'index.html');
+    if (!fs.existsSync(htmlPath)) {
+      res.status(404).json({ status: 'not_found', code: 404, error: 'Starter HTML page not found.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.status(200).sendFile(htmlPath);
   });
 
   function isPrivateOrDisallowedIpAddress(ipRaw: string): boolean {

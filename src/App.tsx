@@ -19,6 +19,7 @@ import {
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { AccountAuthPage, type AccountAuthMode } from './components/AccountAuthPage';
+import { StarterWebsitePage } from './components/StarterWebsitePage';
 import { ArticleModal } from './components/ArticleModal';
 import { AuthorProfileDrawer, type SelectedAuthorTarget } from './components/AuthorProfileDrawer';
 import { BreakingNewsBanner } from './components/BreakingNewsBanner';
@@ -208,10 +209,13 @@ export default function App() {
   } | null>(null);
   const prevAuthUidRef = useRef<string | null>(auth.currentUser?.uid ?? null);
 
-  const [activeView, setActiveView] = useState<'stories' | 'updates' | 'account'>(() => {
+  const [activeView, setActiveView] = useState<'stories' | 'updates' | 'account' | 'starter'>(() => {
     if (typeof window === 'undefined') return 'stories';
     const params = new URLSearchParams(window.location.search);
     const cleanHash = window.location.hash.replace(/^#/, '').toLowerCase();
+    if (params.get('view') === 'starter' || cleanHash === 'starter') {
+      return 'starter';
+    }
     if (params.get('view') === 'account' || cleanHash in ACCOUNT_HASH_TO_MODE) {
       return 'account';
     }
@@ -846,11 +850,27 @@ export default function App() {
     }
   }, []);
 
+  const openStarterWebsitePage = useCallback(() => {
+    setActiveView('starter');
+    setMobileMenuOpen(false);
+    setPendingUpdatesHash(null);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.set('view', 'starter');
+      url.searchParams.delete('mode');
+      url.hash = '#starter';
+      window.history.replaceState({}, '', url.toString());
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, []);
+
   useEffect(() => {
     const syncRouteFromBrowser = () => {
       const params = new URLSearchParams(window.location.search);
       const cleanHash = window.location.hash.replace(/^#/, '').toLowerCase();
-      if (cleanHash in ACCOUNT_HASH_TO_MODE || params.get('view') === 'account') {
+      if (params.get('view') === 'starter' || cleanHash === 'starter') {
+        setActiveView('starter');
+      } else if (cleanHash in ACCOUNT_HASH_TO_MODE || params.get('view') === 'account') {
         const modeParam = params.get('mode')?.toLowerCase();
         const nextMode: AccountAuthMode =
           cleanHash in ACCOUNT_HASH_TO_MODE
@@ -2510,7 +2530,9 @@ export default function App() {
                 ? 'Member Account'
                 : activeView === 'updates'
                   ? 'Updates & Creator Studio'
-                  : 'Front Page Stories'}
+                  : activeView === 'starter'
+                    ? 'Express Starter Website'
+                    : 'Front Page Stories'}
             </span>
             <span aria-hidden="true">·</span>
             <span>Friday, November 13, 2026</span>
@@ -2522,6 +2544,14 @@ export default function App() {
             >
               <FolderOpen className="w-3.5 h-3.5" />
               <span>{activeView === 'updates' ? 'Return to Front Page Stories' : 'Open Updates Folder'}</span>
+            </button>
+            <span aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={() => (activeView === 'starter' ? openStoriesFrontPage() : openStarterWebsitePage())}
+              className="font-medium text-[#141413] dark:text-[#F5F3EE] hover:text-[#991B1B] dark:hover:text-[#F87171] underline underline-offset-4"
+            >
+              {activeView === 'starter' ? 'Front Page' : 'Express Starter (/api/items)'}
             </button>
             <span aria-hidden="true">·</span>
             <button
@@ -2615,6 +2645,8 @@ export default function App() {
               }
             }}
           />
+        ) : activeView === 'starter' ? (
+          <StarterWebsitePage onBackToStories={() => openStoriesFrontPage()} />
         ) : activeView === 'updates' ? (
           <UpdatesFolderHub
             onBackToStories={() => openStoriesFrontPage()}
@@ -3404,6 +3436,15 @@ export default function App() {
                     className="font-semibold text-[#991B1B] dark:text-[#F87171] hover:underline"
                   >
                     Open Separate Updates Folder →
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => openStarterWebsitePage()}
+                    className="hover:text-[#141413] dark:hover:text-[#F5F3EE] hover:underline"
+                  >
+                    Express Starter Website (/api/items)
                   </button>
                 </li>
                 <li>
