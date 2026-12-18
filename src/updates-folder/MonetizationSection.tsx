@@ -224,9 +224,9 @@ export function MonetizationSection({
   const [realSession, setRealSession] = useState<RealVerifiedSessionResponse | null>(null);
   const [loadingRealSession, setLoadingRealSession] = useState<boolean>(false);
   const [clearingSimulated, setClearingSimulated] = useState<boolean>(false);
-  const [verifyProvider, setVerifyProvider] = useState<'paystack' | 'solana' | 'flutterwave' | 'stripe' | 'paypal'>(
-    'paystack'
-  );
+  const [verifyProvider, setVerifyProvider] = useState<
+    'paystack' | 'element_pay' | 'solana' | 'flutterwave' | 'stripe' | 'paypal'
+  >('paystack');
   const [verifyReference, setVerifyReference] = useState<string>('');
   const [verifyingReference, setVerifyingReference] = useState<boolean>(false);
   const [realSessionFeedback, setRealSessionFeedback] = useState<{
@@ -1493,6 +1493,18 @@ export function MonetizationSection({
                       detail: 'Zero-API Direct Verifiable Settlement Ready'
                     },
                     {
+                      label: 'Element Pay (Mobile Money & Stablecoin API)',
+                      ready: Boolean(
+                        realSession?.capabilities?.elementPayConfigured ??
+                          data?.realCapabilities?.elementPayConfigured
+                      ),
+                      detail:
+                        realSession?.capabilities?.elementPayConfigured ??
+                        data?.realCapabilities?.elementPayConfigured
+                          ? `Connected (${(realSession?.capabilities?.elementPayEnv ?? data?.realCapabilities?.elementPayEnv) === 'sandbox' ? 'Sandbox' : 'Live'} API · Webhook ${(realSession?.capabilities?.elementPayWebhookConfigured ?? data?.realCapabilities?.elementPayWebhookConfigured) ? 'Signed' : 'Key Optional'})`
+                          : 'Set ELEMENT_PAY_API_KEY in Secrets to enable live orders'
+                    },
+                    {
                       label: 'Paystack Checkout & Merchant App (GHS · NGN · KES)',
                       ready: Boolean(
                         paystackConfiguredFlag ||
@@ -1556,12 +1568,19 @@ export function MonetizationSection({
                       value={verifyProvider}
                       onChange={(e) =>
                         setVerifyProvider(
-                          e.target.value as 'paystack' | 'solana' | 'flutterwave' | 'stripe' | 'paypal'
+                          e.target.value as
+                            | 'paystack'
+                            | 'element_pay'
+                            | 'solana'
+                            | 'flutterwave'
+                            | 'stripe'
+                            | 'paypal'
                         )
                       }
                       className="w-full px-3 py-2 bg-white dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
                     >
                       <option value="paystack">Paystack Checkout (Reference / T...)</option>
+                      <option value="element_pay">Element Pay (Order ID / 0x TX Hash)</option>
                       <option value="solana">Solana Mainnet (TX Signature)</option>
                       <option value="flutterwave">Flutterwave (Transaction ID)</option>
                       <option value="stripe">Stripe Checkout (Session ID cs_...)</option>
@@ -1581,13 +1600,15 @@ export function MonetizationSection({
                       placeholder={
                         verifyProvider === 'paystack'
                           ? 'e.g. T669186304362093'
-                          : verifyProvider === 'solana'
-                            ? 'Paste Base58 Solana Mainnet TX signature…'
-                            : verifyProvider === 'stripe'
-                              ? 'cs_live_... or cs_test_...'
-                              : verifyProvider === 'flutterwave'
-                                ? 'Flutterwave numeric transaction ID…'
-                                : 'PayPal Order ID…'
+                          : verifyProvider === 'element_pay'
+                            ? 'Element Pay order_id or 0x... tx_hash'
+                            : verifyProvider === 'solana'
+                              ? 'Paste Base58 Solana Mainnet TX signature…'
+                              : verifyProvider === 'stripe'
+                                ? 'cs_live_... or cs_test_...'
+                                : verifyProvider === 'flutterwave'
+                                  ? 'Flutterwave numeric transaction ID…'
+                                  : 'PayPal Order ID…'
                       }
                       className="w-full px-3 py-2 bg-white dark:bg-[#10100F] border border-[#D6D1C7] dark:border-[#3A3732] rounded-sm font-mono text-[#141413] dark:text-[#F5F3EE]"
                     />

@@ -119,6 +119,18 @@ async function inspectHtmlResponse(
   isRealAuth: boolean;
 }> {
   const ct = (res.headers.get('content-type') || '').toLowerCase();
+  const isVerifiedExpressJson =
+    res.headers.get('x-nh24-valid-json') === 'true' &&
+    (ct.includes('application/json') || ct.includes('+json'));
+  if (isVerifiedExpressJson && res.status >= 200 && res.status < 500) {
+    return {
+      isHtml: false,
+      isNonJsonFake200: false,
+      titleHint: null,
+      isStartingServer: false,
+      isRealAuth: false
+    };
+  }
   const extractTitle = (html: string): string | null => {
     const match = html.match(/<title[^>]*>([\s\S]{1,120}?)<\/title>/i);
     if (!match) return null;
@@ -158,6 +170,15 @@ async function inspectHtmlResponse(
     ct.includes('text/csv') ||
     ct.includes('application/vnd.android')
   ) {
+    if (res.ok && (ct.includes('application/json') || ct.includes('+json'))) {
+      return {
+        isHtml: false,
+        isNonJsonFake200: false,
+        titleHint: null,
+        isStartingServer: false,
+        isRealAuth: false
+      };
+    }
     try {
       const sample = await res.clone().text();
       if (isLikelyHtmlDocument(sample, '')) {
@@ -411,6 +432,7 @@ export async function retryWithExponentialBackoff<T>(
 }
 
 let activeWarmupPromise: Promise<ServerReadyResult> | null = null;
+let lastVerifiedApiActivityAtMs = 0;
 
 function resolveApiBaseOrigin(): string {
   if (typeof window === 'undefined') return '';
@@ -762,6 +784,7 @@ export async function apiFetch(
     (firstInspection.isHtml || firstInspection.isNonJsonFake200) && !looksLikeAuthPage;
 
   if (!firstInspection.isHtml && !firstInspection.isNonJsonFake200 && !coldStartGateway) {
+    lastVerifiedApiActivityAtMs = Date.now();
     return firstResponse;
   }
 
@@ -1354,17 +1377,21 @@ export async function wakePayoutStartingServer<T = Record<string, any>>(opts?: {
  * Runs an immediate non-blocking attested wake ping on mount, schedules tight heartbeats (default 45s),
  * and refreshes immediately on tab visibility/focus/reconnect.
  */
-export function startClientKeepWarmHeartbeat(intervalMs = 45_000): () => void {
+export function startClientKeepWarmHeartbeat(intervalMs = 60_000): () => void {
   if (typeof window === 'undefined' || !nativeWindowFetch) {
     return () => {};
   }
   let stopped = false;
   let lastPingAtMs = 0;
   let inFlight = false;
-  const effectiveIntervalMs = Math.max(15_000, intervalMs);
+  const effectiveIntervalMs = Math.max(20_000, intervalMs);
 
   const ping = async () => {
     if (stopped || inFlight) return;
+    if (Date.now() - lastVerifiedApiActivityAtMs < Math.min(35_000, effectiveIntervalMs * 0.75)) {
+      lastPingAtMs = lastVerifiedApiActivityAtMs;
+      return;
+    }
     inFlight = true;
     lastPingAtMs = Date.now();
     try {
@@ -1372,7 +1399,7 @@ export function startClientKeepWarmHeartbeat(intervalMs = 45_000): () => void {
       await fetchWithRetryBackoff(
         `/api/fast/initiate?nonce=${encodeURIComponent(nonce)}`,
         { method: 'GET', cache: 'no-store', keepalive: true },
-        { maxRetries: 3, baseDelayMs: 250, maxDelayMs: 3_000, jitter: 'equal' }
+        { maxRetries: 2, baseDelayMs: 300, maxDelayMs: 3_000, jitter: 'equal' }
       );
     } catch {
       // Non-fatal keep-warm ping error
@@ -1381,21 +1408,20 @@ export function startClientKeepWarmHeartbeat(intervalMs = 45_000): () => void {
     }
   };
 
-  // Fire an immediate warmup pass so the active preview container stays hot right from page mount
+  // Delay initial keep-warm check so it never competes with critical startup fetches
   const initialTimer = globalThis.setTimeout(() => {
     void ping();
-  }, 150);
+  }, 4_000);
 
   const timer = globalThis.setInterval(() => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      // Even in background tabs, still send a periodic wake ping if >= 90s elapsed to stop idle sleep
-      if (Date.now() - lastPingAtMs < 90_000) return;
+      if (Date.now() - Math.max(lastPingAtMs, lastVerifiedApiActivityAtMs) < 120_000) return;
     }
     void ping();
   }, effectiveIntervalMs);
 
   const wakeIfStale = () => {
-    if (Date.now() - lastPingAtMs >= Math.min(30_000, effectiveIntervalMs)) {
+    if (Date.now() - Math.max(lastPingAtMs, lastVerifiedApiActivityAtMs) >= Math.min(45_000, effectiveIntervalMs)) {
       void ping();
     }
   };

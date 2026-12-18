@@ -53,6 +53,9 @@ export interface GatewayCapabilities {
   solanaRpcUrl: string;
   adsensePublisherId: string | null;
   adsTxtConfigured: boolean;
+  elementPayConfigured: boolean;
+  elementPayWebhookConfigured: boolean;
+  elementPayEnv: 'live' | 'sandbox';
   anyFiatGatewayLive: boolean;
   anyRealPaymentRailLive: boolean;
 }
@@ -137,7 +140,16 @@ export interface TrendingAdBoost {
   boostedClicks: number;
   status: 'Active' | 'Paused' | 'Reversed';
   settlementMode: 'live_gateway' | 'owner_balance' | 'live_treasury_rail';
-  gatewayProvider: 'ghana_pay' | 'flutterwave' | 'ghana_momo' | 'solana' | 'paypal' | 'stripe' | 'owner_balance' | 'in_app_wallet';
+  gatewayProvider:
+    | 'ghana_pay'
+    | 'flutterwave'
+    | 'ghana_momo'
+    | 'element_pay'
+    | 'solana'
+    | 'paypal'
+    | 'stripe'
+    | 'owner_balance'
+    | 'in_app_wallet';
   paymentReference: string;
   sponsorName: string;
   ctaLabel: string;
@@ -946,6 +958,11 @@ export function calculateTransactionFeeQuote(params: {
       feeBreakdownLabel = '$0.00 News Hub 24+ App Wallet (In-App Zero Fee)';
       break;
     }
+    case 'element-pay': {
+      gatewayFeeUsd = Number(Math.max(0.05, gross * 0.015).toFixed(2));
+      feeBreakdownLabel = '1.5% Element Pay Instant Mobile Money & Stablecoin Rail';
+      break;
+    }
     default: {
       gatewayFeeUsd = Number((gross * 0.015).toFixed(2));
       feeBreakdownLabel = '1.5% Standard Settlement Fee';
@@ -1028,13 +1045,15 @@ export function getGatewayCapabilities(ownerSolanaAddress?: string | null): Gate
 
   const solanaRpcUrl = process.env.SOLANA_RPC_URL?.trim() || 'https://api.mainnet-beta.solana.com';
   const adsensePublisherId = process.env.GOOGLE_ADSENSE_PUBLISHER_ID?.trim() || null;
+  const elementPayCfg = getElementPayConfig();
 
   const anyFiatGatewayLive =
     mtnMomoConfigured ||
     ghanaPayConfigured ||
     flutterwaveConfigured ||
     paypalConfigured ||
-    stripeConfigured;
+    stripeConfigured ||
+    elementPayCfg.configured;
 
   return {
     stripeConfigured,
@@ -1056,6 +1075,9 @@ export function getGatewayCapabilities(ownerSolanaAddress?: string | null): Gate
     solanaRpcUrl,
     adsensePublisherId,
     adsTxtConfigured: Boolean(adsensePublisherId),
+    elementPayConfigured: elementPayCfg.configured,
+    elementPayWebhookConfigured: elementPayCfg.webhookConfigured,
+    elementPayEnv: elementPayCfg.env,
     anyFiatGatewayLive,
     anyRealPaymentRailLive: anyFiatGatewayLive || Boolean(validOwnerSolana)
   };
@@ -3648,3 +3670,485 @@ export async function verifySolanaTransactionOnChain(params: {
     blockTime: tx.blockTime ? new Date(tx.blockTime * 1000).toISOString() : new Date().toISOString()
   };
 }
+
+// ==========================================
+// ELEMENT PAY (elementpay.net) LIVE THIRD-PARTY GATEWAY
+// ==========================================
+
+const ELEMENT_PAY_BASE_URLS = {
+  live: 'https://api.elementpay.net/api/v1',
+  sandbox: 'https://sandbox.elementpay.net/api/v1'
+} as const;
+
+export interface ElementPayConfig {
+  configured: boolean;
+  webhookConfigured: boolean;
+  env: 'live' | 'sandbox';
+  baseUrl: string;
+  apiKey: string;
+  webhookSecret: string;
+  defaultSettlementAddress: string;
+  defaultTokenAddress: string;
+}
+
+export function getElementPayConfig(): ElementPayConfig {
+  const rawEnv = (process.env.ELEMENT_PAY_ENV || 'live').trim().toLowerCase();
+  const env: 'live' | 'sandbox' = rawEnv === 'sandbox' ? 'sandbox' : 'live';
+  const apiKey = (process.env.ELEMENT_PAY_API_KEY || '').trim();
+  const webhookSecret = (process.env.ELEMENT_PAY_WEBHOOK_SECRET || '').trim();
+  const defaultSettlementAddress = (
+    process.env.ELEMENT_PAY_SETTLEMENT_ADDRESS ||
+    process.env.ELEMENT_PAY_MERCHANT_ADDRESS ||
+    ''
+  ).trim();
+  const defaultTokenAddress = (process.env.ELEMENT_PAY_DEFAULT_TOKEN || '').trim();
+  return {
+    configured: apiKey.length >= 8,
+    webhookConfigured: webhookSecret.length >= 8,
+    env,
+    baseUrl: ELEMENT_PAY_BASE_URLS[env],
+    apiKey,
+    webhookSecret,
+    defaultSettlementAddress,
+    defaultTokenAddress
+  };
+}
+
+export interface ElementPayOrderRecord {
+  orderId: string;
+  txHash?: string;
+  status: 'submitted' | 'processing' | 'settled' | 'failed' | 'refunded';
+  orderType: 0 | 1;
+  cashoutType: 'PHONE' | 'TILL' | 'PAYBILL';
+  phoneNumber: string;
+  currency: string;
+  amountLocal: number;
+  amountUsd: number;
+  tokenAddress: string;
+  userAddress: string;
+  planId: string;
+  planName: string;
+  billingCycle: 'monthly' | 'annual' | 'one-time';
+  customerName: string;
+  customerEmail: string;
+  customerKycId?: string;
+  boostArticleId?: string;
+  boostTier?: BoostTierId;
+  motherAppStoryId?: string;
+  sponsorDetails?: {
+    advertiserName?: string;
+    headline?: string;
+    summary?: string;
+    targetUrl?: string;
+  };
+  rawStatus?: string;
+  credited: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface ElementPayStoreState {
+  orders: ElementPayOrderRecord[];
+  processedWebhookIds: string[];
+}
+
+const elementPayStorePath = path.join(process.cwd(), 'server', 'elementpay-orders.json');
+
+export function loadElementPayStore(): ElementPayStoreState {
+  try {
+    if (fs.existsSync(elementPayStorePath)) {
+      const parsed = JSON.parse(fs.readFileSync(elementPayStorePath, 'utf8')) as Partial<ElementPayStoreState>;
+      return {
+        orders: Array.isArray(parsed.orders) ? parsed.orders.slice(0, 200) : [],
+        processedWebhookIds: Array.isArray(parsed.processedWebhookIds)
+          ? parsed.processedWebhookIds.slice(0, 400)
+          : []
+      };
+    }
+  } catch {
+    // Fallback cleanly
+  }
+  return { orders: [], processedWebhookIds: [] };
+}
+
+export function saveElementPayStore(store: ElementPayStoreState): void {
+  writeJsonAtomic(elementPayStorePath, {
+    orders: store.orders.slice(0, 200),
+    processedWebhookIds: store.processedWebhookIds.slice(0, 400)
+  });
+}
+
+export interface ElementPayTokenMeta {
+  symbol: string;
+  name: string;
+  address: string;
+  chain?: string;
+  decimals?: number;
+}
+
+let elementPayTokensCache: {
+  env: string;
+  fetchedAt: number;
+  tokens: ElementPayTokenMeta[];
+} | null = null;
+
+export async function fetchElementPayTokens(): Promise<{
+  configured: boolean;
+  env: 'live' | 'sandbox';
+  tokens: ElementPayTokenMeta[];
+  source: 'live' | 'cached' | 'unconfigured';
+  error?: string;
+}> {
+  const cfg = getElementPayConfig();
+  if (!cfg.configured) {
+    return {
+      configured: false,
+      env: cfg.env,
+      tokens: [],
+      source: 'unconfigured',
+      error: 'ELEMENT_PAY_API_KEY is not configured in environment secrets.'
+    };
+  }
+
+  if (
+    elementPayTokensCache &&
+    elementPayTokensCache.env === cfg.env &&
+    Date.now() - elementPayTokensCache.fetchedAt < 5 * 60_000
+  ) {
+    return {
+      configured: true,
+      env: cfg.env,
+      tokens: elementPayTokensCache.tokens,
+      source: 'cached'
+    };
+  }
+
+  const res = await fetch(`${cfg.baseUrl}/meta/tokens`, {
+    method: 'GET',
+    headers: {
+      'X-API-Key': cfg.apiKey,
+      Accept: 'application/json'
+    },
+    signal: AbortSignal.timeout(8000)
+  });
+  const parsed = await safeParseGatewayJson<{
+    data?: Array<Record<string, unknown>>;
+    tokens?: Array<Record<string, unknown>>;
+    message?: string;
+    detail?: string;
+  }>(res);
+
+  if (!res.ok || !parsed.ok || !parsed.parsed) {
+    throw new Error(
+      parsed.parsed?.message ||
+        parsed.parsed?.detail ||
+        `Element Pay /meta/tokens returned HTTP ${res.status}.`
+    );
+  }
+
+  const rawList = Array.isArray(parsed.parsed.data)
+    ? parsed.parsed.data
+    : Array.isArray(parsed.parsed.tokens)
+      ? parsed.parsed.tokens
+      : Array.isArray(parsed.parsed)
+        ? (parsed.parsed as unknown as Array<Record<string, unknown>>)
+        : [];
+
+  const tokens: ElementPayTokenMeta[] = rawList
+    .map((item) => ({
+      symbol: String(item.symbol || item.ticker || 'USDC').toUpperCase(),
+      name: String(item.name || item.symbol || 'Token'),
+      address: String(item.address || item.token_address || item.mint || '').trim(),
+      chain: typeof item.chain === 'string' ? item.chain : typeof item.network === 'string' ? item.network : undefined,
+      decimals: typeof item.decimals === 'number' ? item.decimals : undefined
+    }))
+    .filter((t) => t.address.length > 0);
+
+  elementPayTokensCache = {
+    env: cfg.env,
+    fetchedAt: Date.now(),
+    tokens
+  };
+
+  return {
+    configured: true,
+    env: cfg.env,
+    tokens,
+    source: 'live'
+  };
+}
+
+export async function createElementPayOrder(params: {
+  amountFiat: number;
+  amountUsd: number;
+  currency: string;
+  phoneNumber: string;
+  cashoutType?: 'PHONE' | 'TILL' | 'PAYBILL';
+  orderType?: 0 | 1;
+  userAddress?: string;
+  tokenAddress?: string;
+}): Promise<{
+  orderId: string;
+  status: 'submitted' | 'processing' | 'settled' | 'failed' | 'refunded';
+  txHash?: string;
+  userAddress: string;
+  tokenAddress: string;
+  rawResponse: Record<string, unknown>;
+}> {
+  const cfg = getElementPayConfig();
+  if (!cfg.configured) {
+    throw new Error(
+      'Element Pay API is not configured. Set ELEMENT_PAY_API_KEY (and ELEMENT_PAY_WEBHOOK_SECRET) in Secrets to process real live Element Pay orders.'
+    );
+  }
+
+  const cleanPhone = params.phoneNumber.replace(/[\s()-]/g, '');
+  if (!/^\+?\d{8,15}$/.test(cleanPhone)) {
+    throw new Error('Enter a valid mobile money phone number (8–15 digits, e.g. +254712345678 or +233557711975).');
+  }
+  const normalizedFiat = Number(params.amountFiat.toFixed(2));
+  if (!Number.isFinite(normalizedFiat) || normalizedFiat <= 0) {
+    throw new Error('Element Pay order amount must be greater than zero.');
+  }
+
+  const resolvedUserAddress = (params.userAddress || cfg.defaultSettlementAddress || '').trim();
+  if (!/^0x[a-fA-F0-9]{40}$/.test(resolvedUserAddress)) {
+    throw new Error(
+      'A valid EVM settlement wallet address (0x...) is required (provide wallet address or set ELEMENT_PAY_SETTLEMENT_ADDRESS).'
+    );
+  }
+
+  let resolvedToken = (params.tokenAddress || cfg.defaultTokenAddress || '').trim();
+  if (!resolvedToken) {
+    try {
+      const tokenMeta = await fetchElementPayTokens();
+      if (tokenMeta.tokens.length > 0) {
+        const preferred =
+          tokenMeta.tokens.find((t) => t.symbol === 'USDC' || t.symbol === 'USDT') ||
+          tokenMeta.tokens[0];
+        resolvedToken = preferred.address;
+      }
+    } catch {
+      // Handled by validation below
+    }
+  }
+  if (!resolvedToken) {
+    throw new Error(
+      'Element Pay token address is required (select a token from /api/monetization/elementpay/tokens or set ELEMENT_PAY_DEFAULT_TOKEN).'
+    );
+  }
+
+  const payload = {
+    user_address: resolvedUserAddress,
+    token: resolvedToken,
+    order_type: params.orderType ?? 0,
+    fiat_payload: {
+      amount_fiat: normalizedFiat,
+      currency: params.currency.trim().toUpperCase() || 'KES',
+      cashout_type: params.cashoutType || 'PHONE',
+      phone_number: cleanPhone.startsWith('+') ? cleanPhone : `+${cleanPhone}`
+    }
+  };
+
+  const res = await fetch(`${cfg.baseUrl}/orders/create`, {
+    method: 'POST',
+    headers: {
+      'X-API-Key': cfg.apiKey,
+      'Content-Type': 'application/json',
+      Accept: 'application/json'
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(15000)
+  });
+
+  const parsed = await safeParseGatewayJson<Record<string, unknown>>(res);
+  if (!res.ok || !parsed.ok || !parsed.parsed) {
+    const errMsg =
+      (typeof parsed.parsed?.message === 'string' && parsed.parsed.message) ||
+      (typeof parsed.parsed?.detail === 'string' && parsed.parsed.detail) ||
+      (typeof parsed.parsed?.error === 'string' && parsed.parsed.error) ||
+      `Element Pay /orders/create failed (HTTP ${res.status}).`;
+    throw new Error(errMsg);
+  }
+
+  const body = parsed.parsed;
+  const dataObj =
+    body.data && typeof body.data === 'object' ? (body.data as Record<string, unknown>) : body;
+  const orderId = String(
+    dataObj.order_id || dataObj.id || body.order_id || body.id || ''
+  ).trim();
+  if (!orderId) {
+    throw new Error('Element Pay response did not return an order_id.');
+  }
+
+  const rawState = String(dataObj.status || body.status || 'submitted').toLowerCase();
+  const normalizedStatus: ElementPayOrderRecord['status'] =
+    rawState === 'settled' || rawState === 'completed' || rawState === 'paid'
+      ? 'settled'
+      : rawState === 'failed'
+        ? 'failed'
+        : rawState === 'refunded'
+          ? 'refunded'
+          : rawState === 'processing' || rawState === 'pending'
+            ? 'processing'
+            : 'submitted';
+
+  const txHash =
+    typeof dataObj.tx_hash === 'string' && dataObj.tx_hash.trim()
+      ? dataObj.tx_hash.trim()
+      : typeof dataObj.transaction_hash === 'string' && dataObj.transaction_hash.trim()
+        ? dataObj.transaction_hash.trim()
+        : undefined;
+
+  return {
+    orderId,
+    status: normalizedStatus,
+    txHash,
+    userAddress: resolvedUserAddress,
+    tokenAddress: resolvedToken,
+    rawResponse: dataObj
+  };
+}
+
+export async function verifyElementPayOrderStatus(
+  orderIdOrTxHash: string,
+  fxRates?: AfricaFxRates
+): Promise<{
+  orderId: string;
+  txHash?: string;
+  status: ElementPayOrderRecord['status'];
+  rawStatus: string;
+  settled: boolean;
+  amountLocal: number;
+  currency: string;
+  amountUsd: number;
+  phoneNumber?: string;
+  userAddress?: string;
+}> {
+  const cfg = getElementPayConfig();
+  if (!cfg.configured) {
+    throw new Error('ELEMENT_PAY_API_KEY is missing in Secrets. Cannot verify Element Pay orders live.');
+  }
+
+  const cleanRef = orderIdOrTxHash.trim();
+  if (!cleanRef || cleanRef.length < 4 || cleanRef.length > 140 || /[^a-zA-Z0-9_-]/.test(cleanRef)) {
+    throw new Error('Provide a valid Element Pay order ID or 0x transaction hash.');
+  }
+
+  const lookupPath = /^0x[a-fA-F0-9]{64}$/.test(cleanRef)
+    ? `/orders/tx/${encodeURIComponent(cleanRef)}`
+    : `/orders/${encodeURIComponent(cleanRef)}`;
+
+  const res = await fetch(`${cfg.baseUrl}${lookupPath}`, {
+    method: 'GET',
+    headers: {
+      'X-API-Key': cfg.apiKey,
+      Accept: 'application/json'
+    },
+    signal: AbortSignal.timeout(12000)
+  });
+
+  const parsed = await safeParseGatewayJson<Record<string, unknown>>(res);
+  if (!res.ok || !parsed.ok || !parsed.parsed) {
+    const errMsg =
+      (typeof parsed.parsed?.message === 'string' && parsed.parsed.message) ||
+      (typeof parsed.parsed?.detail === 'string' && parsed.parsed.detail) ||
+      `Element Pay order lookup failed (HTTP ${res.status}).`;
+    throw new Error(errMsg);
+  }
+
+  const body = parsed.parsed;
+  const d = body.data && typeof body.data === 'object' ? (body.data as Record<string, unknown>) : body;
+  const rawStatus = String(d.status || body.status || 'submitted').trim().toLowerCase();
+  const status: ElementPayOrderRecord['status'] =
+    rawStatus === 'settled' || rawStatus === 'completed' || rawStatus === 'success' || rawStatus === 'paid'
+      ? 'settled'
+      : rawStatus === 'failed' || rawStatus === 'cancelled'
+        ? 'failed'
+        : rawStatus === 'refunded'
+          ? 'refunded'
+          : rawStatus === 'processing' || rawStatus === 'pending'
+            ? 'processing'
+            : 'submitted';
+
+  const fiatObj =
+    d.fiat_payload && typeof d.fiat_payload === 'object'
+      ? (d.fiat_payload as Record<string, unknown>)
+      : d;
+  const amountLocal = Number(fiatObj.amount_fiat ?? d.amount_fiat ?? d.amount ?? 0) || 0;
+  const currency = String(fiatObj.currency || d.currency || 'KES').toUpperCase();
+  const usdRate =
+    fxRates?.rates?.[currency] ??
+    (currency === 'KES' ? fxRates?.KES ?? 129 : currency === 'GHS' ? fxRates?.GHS ?? 15.5 : 1);
+  const amountUsd =
+    typeof d.amount_usd === 'number' && d.amount_usd > 0
+      ? Number(d.amount_usd.toFixed(2))
+      : amountLocal > 0 && usdRate > 0
+        ? Number((amountLocal / usdRate).toFixed(2))
+        : 0;
+
+  return {
+    orderId: String(d.order_id || d.id || cleanRef),
+    txHash: typeof d.tx_hash === 'string' ? d.tx_hash : typeof d.transaction_hash === 'string' ? d.transaction_hash : undefined,
+    status,
+    rawStatus,
+    settled: status === 'settled',
+    amountLocal: Number(amountLocal.toFixed(2)),
+    currency,
+    amountUsd,
+    phoneNumber: typeof fiatObj.phone_number === 'string' ? fiatObj.phone_number : undefined,
+    userAddress: typeof d.user_address === 'string' ? d.user_address : undefined
+  };
+}
+
+export function verifyElementPayWebhookSignature(
+  rawBody: Buffer,
+  signatureHeader: string,
+  webhookSecret: string,
+  maxSkewSec = 300
+): { valid: boolean; reason?: string; timestampSec?: number } {
+  if (!webhookSecret || !signatureHeader || !Buffer.isBuffer(rawBody)) {
+    return { valid: false, reason: 'Missing Element Pay signature header, secret, or raw body.' };
+  }
+
+  let timestampStr = '';
+  const v1Sigs: string[] = [];
+  for (const part of signatureHeader.split(',')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const k = part.slice(0, eqIdx).trim();
+    const v = part.slice(eqIdx + 1).trim();
+    if (k === 't' && /^\d+$/.test(v)) {
+      timestampStr = v;
+    } else if (k === 'v1' && v.length > 0) {
+      v1Sigs.push(v);
+    }
+  }
+
+  if (!timestampStr || v1Sigs.length === 0) {
+    return { valid: false, reason: 'Malformed X-Webhook-Signature header format (expected t=<unix>,v1=<base64>).' };
+  }
+
+  const timestampSec = Number.parseInt(timestampStr, 10);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(timestampSec) || Math.abs(nowSec - timestampSec) > maxSkewSec) {
+    return { valid: false, reason: 'Element Pay webhook timestamp expired outside allowed replay window.' };
+  }
+
+  const signedPayload = `${timestampStr}.${rawBody.toString('utf8')}`;
+  const expectedB64 = crypto
+    .createHmac('sha256', webhookSecret)
+    .update(signedPayload, 'utf8')
+    .digest('base64');
+  const expectedBuf = Buffer.from(expectedB64, 'utf8');
+
+  for (const candidate of v1Sigs) {
+    const candBuf = Buffer.from(candidate, 'utf8');
+    if (candBuf.length === expectedBuf.length && crypto.timingSafeEqual(candBuf, expectedBuf)) {
+      return { valid: true, timestampSec };
+    }
+  }
+
+  return { valid: false, reason: 'Invalid Element Pay webhook HMAC-SHA256 signature.' };
+}
+

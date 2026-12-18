@@ -771,6 +771,20 @@ export class SecurityDefenseEngine {
     return { sanitized: val, strippedProto: false, exceededDepth: false };
   }
 
+  private readonly staticCspHeader = [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://apis.google.com https://www.gstatic.com",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob: https:",
+    "media-src 'self' blob: https:",
+    "connect-src 'self' https://api.coingecko.com https://open.er-api.com https://api.mainnet-beta.solana.com https://api.ghanapay.gh https://*.ghanapay.com.gh https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://api.flutterwave.com https://api-m.paypal.com https://api.stripe.com https://api.elementpay.net https://sandbox.elementpay.net ws: wss:",
+    "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "frame-ancestors 'self' https://aistudio.google.com https://*.googleusercontent.com https://*.google.com"
+  ].join('; ');
+
   public headersMiddleware = (req: Request, res: Response, next: NextFunction): void => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -787,22 +801,7 @@ export class SecurityDefenseEngine {
     }
     // Keep CSP compatible with Vite SPA + Google Fonts + external payment/RPC origins + AI Studio preview frame
     if (!req.path.startsWith('/api/') && !req.path.startsWith('/downloads/')) {
-      res.setHeader(
-        'Content-Security-Policy',
-        [
-          "default-src 'self'",
-          "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://apis.google.com https://www.gstatic.com",
-          "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-          "font-src 'self' https://fonts.gstatic.com data:",
-          "img-src 'self' data: blob: https:",
-          "media-src 'self' blob: https:",
-          "connect-src 'self' https://api.coingecko.com https://open.er-api.com https://api.mainnet-beta.solana.com https://api.ghanapay.gh https://*.ghanapay.com.gh https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://api.flutterwave.com https://api-m.paypal.com https://api.stripe.com ws: wss:",
-          "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com",
-          "object-src 'none'",
-          "base-uri 'self'",
-          "frame-ancestors 'self' https://aistudio.google.com https://*.googleusercontent.com https://*.google.com"
-        ].join('; ')
-      );
+      res.setHeader('Content-Security-Policy', this.staticCspHeader);
     }
     next();
   };
@@ -977,6 +976,9 @@ export class SecurityDefenseEngine {
     }
   }
 
+  private static readonly STATIC_ASSET_EXT_RE =
+    /\.(?:js|mjs|css|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|eot|map|webmanifest)$/i;
+
   public wafAndSanitizeMiddleware = (req: Request, res: Response, next: NextFunction): void => {
     const p = req.path;
     // Skip Vite dev assets & intentionally scanned sandbox payloads on /api/security/scan
@@ -991,10 +993,52 @@ export class SecurityDefenseEngine {
       return;
     }
 
+    // Fast-pass immutable static frontend assets after cheap traversal / null-byte guard
+    if (
+      req.method === 'GET' &&
+      (p.startsWith('/assets/') || SecurityDefenseEngine.STATIC_ASSET_EXT_RE.test(p)) &&
+      !p.includes('..') &&
+      !p.includes('\0') &&
+      !req.originalUrl.includes('..')
+    ) {
+      next();
+      return;
+    }
+
     const ip = extractClientIp(req);
     const maskedIp = maskClientIp(ip);
 
-    // 1. Inspect URL path + query string + User-Agent against WAF signatures
+    const ua = String(req.headers['user-agent'] ?? '');
+    if (/\b(sqlmap|nikto|acunetix|nessus|masscan|nuclei|havij)\b/i.test(ua)) {
+      this.flagStrikeAndBlock(req, res, {
+        category: 'Automated Exploit Scanner',
+        ruleMatched: 'Known Vulnerability Scanner User-Agent',
+        severity: 'High',
+        details: `Blocked automated exploit scanner user-agent probing ${req.path}.`
+      });
+      return;
+    }
+
+    // Fast-pass simple query-free GET API reads (or pure cache-bust nonce/wake pings) after O(1) traversal guard
+    const qIdx = req.originalUrl.indexOf('?');
+    const hasOnlySafeWakeQuery =
+      qIdx !== -1 &&
+      /^\?(?:nonce=[a-zA-Z0-9_-]{1,64}|_nh_wake=\d{1,16})(?:&(?:nonce=[a-zA-Z0-9_-]{1,64}|_nh_wake=\d{1,16}))?$/.test(
+        req.originalUrl.slice(qIdx)
+      );
+    if (
+      req.method === 'GET' &&
+      (qIdx === -1 || hasOnlySafeWakeQuery) &&
+      !p.includes('..') &&
+      !p.includes('%') &&
+      !p.includes('\\') &&
+      /^\/[a-zA-Z0-9/._-]*$/.test(p)
+    ) {
+      next();
+      return;
+    }
+
+    // 1. Inspect URL path + query string against WAF signatures
     let decodedUrl = req.originalUrl;
     try {
       decodedUrl = decodeURIComponent(req.originalUrl);
@@ -1011,17 +1055,6 @@ export class SecurityDefenseEngine {
         details: 'Rejected request containing malformed URI percent encoding.'
       });
       res.status(403).json({ error: 'Request blocked by security policy (malformed URI).' });
-      return;
-    }
-
-    const ua = String(req.headers['user-agent'] ?? '');
-    if (/\b(sqlmap|nikto|acunetix|nessus|masscan|nuclei|havij)\b/i.test(ua)) {
-      this.flagStrikeAndBlock(req, res, {
-        category: 'Automated Exploit Scanner',
-        ruleMatched: 'Known Vulnerability Scanner User-Agent',
-        severity: 'High',
-        details: `Blocked automated exploit scanner user-agent probing ${req.path}.`
-      });
       return;
     }
 

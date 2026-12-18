@@ -37,6 +37,7 @@ import {
   buildSolanaPayRequest,
   calculateTransactionFeeQuote,
   capturePayPalOrder,
+  createElementPayOrder,
   createFlutterwavePayment,
   createPayPalOrder,
   createPaystackCheckoutSession,
@@ -47,16 +48,19 @@ import {
   executeMtnMomoDisbursement,
   executePayPalPayout,
   fetchAfricaFxRates,
+  fetchElementPayTokens,
   fetchPaystackBanks,
   fetchPaystackTransferBalances,
   finalizePaystackTransferOtp,
   getAfricaFxRatesFast,
+  getElementPayConfig,
   getGatewayCapabilities,
   getNormalizedPaystackSecretKey,
   getPaystackKeyDiagnostics,
   getPaystackTransferBalancesFast,
   initiatePaystackTransfer,
   isBase58SolanaPubkey,
+  loadElementPayStore,
   loadGhanaPayLogs,
   loadPaystackTrackedTransactions,
   loadSponsoredCampaigns,
@@ -68,6 +72,7 @@ import {
   retrieveStripeCheckoutSession,
   safeParseGatewayJson,
   sanitizePayoutText,
+  saveElementPayStore,
   saveGhanaPayLogs,
   savePaystackTrackedTransactions,
   saveSponsoredCampaigns,
@@ -75,6 +80,8 @@ import {
   upsertPaystackTrackedTransaction,
   validatePayoutAddressCharacters,
   validateSafePaystackUrl,
+  verifyElementPayOrderStatus,
+  verifyElementPayWebhookSignature,
   verifyFlutterwaveTransaction,
   verifyFlutterwaveTransferStatus,
   verifyFlutterwaveWebhookHash,
@@ -88,6 +95,7 @@ import {
   writeJsonAtomic,
   PAYSTACK_ALLOWED_CHANNELS,
   type BoostTierId,
+  type ElementPayOrderRecord,
   type GhanaPayChannelCode,
   type GhanaPayTransactionLog,
   type PaystackBankEntry,
@@ -751,7 +759,16 @@ interface MonetizationTransaction {
   reversalId?: string;
   reversalReason?: string;
   settlementMode?: 'live_gateway' | 'live_treasury_rail' | 'owner_balance';
-  gatewayProvider?: 'stripe' | 'paypal' | 'solana' | 'ghana_pay' | 'flutterwave' | 'ghana_momo' | 'in_app_wallet' | 'bank_wire';
+  gatewayProvider?:
+    | 'stripe'
+    | 'paypal'
+    | 'solana'
+    | 'ghana_pay'
+    | 'flutterwave'
+    | 'ghana_momo'
+    | 'element_pay'
+    | 'in_app_wallet'
+    | 'bank_wire';
   verifiedRealFunds?: boolean;
   creatorNetAlreadyComputed?: boolean;
   currencyLocal?: string;
@@ -927,6 +944,7 @@ const trendingBoosts: TrendingAdBoost[] = loadTrendingBoosts();
 
 const ghanaPayLogs: GhanaPayTransactionLog[] = loadGhanaPayLogs();
 const paystackTrackedTransactions: PaystackTrackedTransaction[] = loadPaystackTrackedTransactions();
+const elementPayStore = loadElementPayStore();
 const siteApiKeysState = loadSiteApiKeysState();
 
 const seoSettingsPath = path.join(__dirname, 'server', 'seo-settings.json');
@@ -3370,6 +3388,14 @@ const PAYMENT_METHODS = [
     supportsPayout: true
   },
   {
+    id: 'element-pay',
+    name: 'Element Pay (Mobile Money & Stablecoin Rail)',
+    rails: 'M-Pesa · MTN MoMo · AirtelTigo · USDC/USDT Instant API',
+    settlement: 'Real-Time Webhook Settlement · Live API & Sandbox Verified',
+    supportsCheckout: true,
+    supportsPayout: false
+  },
+  {
     id: 'solana',
     name: 'Solana (SOL) Web3 Wallet',
     rails: 'Phantom · Solflare · Native SOL',
@@ -3427,7 +3453,19 @@ const PAYMENT_METHODS = [
   }
 ];
 
+const articleReadTimeCache = new WeakMap<NewsArticle, string>();
+for (const baseArt of NEWS_ARTICLES) {
+  articleReadTimeCache.set(baseArt, calculateEstimatedReadTime(baseArt).label);
+}
+let cachedArticlesList: NewsArticle[] | null = null;
+let cachedPublishedSnapshotCount = -1;
+
+function invalidateArticlesCache() {
+  cachedArticlesList = null;
+}
+
 function savePublishedArticles() {
+  invalidateArticlesCache();
   try {
     fs.mkdirSync(path.dirname(publishedArticlesPath), { recursive: true });
     fs.writeFileSync(publishedArticlesPath, JSON.stringify(publishedArticles, null, 2), 'utf8');
@@ -3437,6 +3475,7 @@ function savePublishedArticles() {
 }
 
 function saveArticleViews() {
+  invalidateArticlesCache();
   try {
     fs.mkdirSync(path.dirname(articleViewsPath), { recursive: true });
     fs.writeFileSync(articleViewsPath, JSON.stringify(articleViewOverrides, null, 2), 'utf8');
@@ -3446,11 +3485,24 @@ function saveArticleViews() {
 }
 
 function getAllArticles(): NewsArticle[] {
-  return [...publishedArticles, ...NEWS_ARTICLES].map((article) => ({
-    ...article,
-    views: articleViewOverrides[article.id] ?? article.views,
-    readTime: calculateEstimatedReadTime(article).label
-  }));
+  if (cachedArticlesList && cachedPublishedSnapshotCount === publishedArticles.length) {
+    return cachedArticlesList.slice();
+  }
+  const combined = [...publishedArticles, ...NEWS_ARTICLES];
+  cachedArticlesList = combined.map((article) => {
+    let label = articleReadTimeCache.get(article);
+    if (!label) {
+      label = calculateEstimatedReadTime(article).label;
+      articleReadTimeCache.set(article, label);
+    }
+    return {
+      ...article,
+      views: articleViewOverrides[article.id] ?? article.views,
+      readTime: label
+    };
+  });
+  cachedPublishedSnapshotCount = publishedArticles.length;
+  return cachedArticlesList.slice();
 }
 
 function buildAnalyticsPayload() {
@@ -3710,6 +3762,13 @@ async function startServer() {
       const originalWriteHead = res.writeHead.bind(res);
       const originalJson = res.json.bind(res);
       const originalSend = res.send.bind(res);
+      const reqStartNs = process.hrtime.bigint();
+      let trustedJsonSerialized = false;
+
+      if (cleanPath.toLowerCase() !== '/api/notifications/stream') {
+        serverWarmupController.noteFastRestActivity(req.path);
+      }
+      const warmupState = serverWarmupController.getSnapshot();
 
       // Default Content-Type to application/json; never allow text/html on API/payout JSON responses
       originalSetHeader('Content-Type', 'application/json; charset=utf-8');
@@ -3729,7 +3788,19 @@ async function startServer() {
         if (/text\/html|application\/xhtml/i.test(currentCt)) {
           originalSetHeader('Content-Type', 'application/json; charset=utf-8');
         }
+        const ms = Number(
+          Math.max(0.05, Number(process.hrtime.bigint() - reqStartNs) / 1_000_000).toFixed(2)
+        );
         originalSetHeader('X-NH24-Http-Status', String(statusCode));
+        originalSetHeader('X-NH24-Fast-Api', 'true');
+        originalSetHeader('X-NH24-Response-Time-Ms', String(ms));
+        originalSetHeader('Server-Timing', `app;dur=${ms}`);
+        originalSetHeader(
+          'X-NH24-Payout-Starting-Server',
+          warmupState.listenerBoundAt ? 'live_ready' : 'starting'
+        );
+        originalSetHeader('X-NH24-Fast-Initiate-Endpoint', '/api/fast/initiate');
+
         const maybeHeaders =
           typeof args[0] === 'object' && args[0] !== null
             ? (args[0] as Record<string, unknown>)
@@ -3750,11 +3821,16 @@ async function startServer() {
       }) as typeof res.writeHead;
 
       res.json = ((body?: unknown) => {
+        trustedJsonSerialized = true;
         originalSetHeader('Content-Type', 'application/json; charset=utf-8');
         return originalJson(body);
       }) as typeof res.json;
 
       res.send = ((body?: unknown) => {
+        // Fast-path: res.json() already serialized valid JSON, skip redundant JSON.parse/HTML regex scanning
+        if (trustedJsonSerialized) {
+          return originalSend(body as Parameters<typeof originalSend>[0]);
+        }
         if (typeof body === 'string') {
           const trimmedSample = body.trimStart().slice(0, 512);
           const trimmedHead = trimmedSample.slice(0, 80).toLowerCase();
@@ -3823,12 +3899,10 @@ async function startServer() {
     next();
   });
 
-  // Fast API telemetry & non-blocking starting-server keep-warm across all REST & payout endpoints
+  // Fast telemetry headers for non-/api root REST endpoints (/posts, /comments, /profile, /payout-methods, /withdrawals, /health, /healthz)
   app.use((req: Request, res: Response, next: express.NextFunction) => {
     const pLower = (req.path || '').toLowerCase();
-    const isRestEndpoint =
-      pLower === '/api' ||
-      pLower.startsWith('/api/') ||
+    const isRootRestEndpoint =
       pLower === '/posts' ||
       pLower.startsWith('/posts/') ||
       pLower === '/comments' ||
@@ -3841,16 +3915,15 @@ async function startServer() {
       pLower === '/_ah/health' ||
       pLower === '/webhook';
 
-    if (!isRestEndpoint) {
+    if (!isRootRestEndpoint) {
       next();
       return;
     }
 
     const reqStartNs = process.hrtime.bigint();
-    if (pLower !== '/healthz' && pLower !== '/api/notifications/stream') {
+    if (pLower !== '/healthz') {
       serverWarmupController.noteFastRestActivity(req.path);
     }
-
     const warmupState = serverWarmupController.getSnapshot();
     const originalWriteHead = res.writeHead.bind(res);
     res.writeHead = ((statusCode: number, ...args: unknown[]) => {
@@ -3858,35 +3931,15 @@ async function startServer() {
         const ms = Number(
           Math.max(0.05, Number(process.hrtime.bigint() - reqStartNs) / 1_000_000).toFixed(2)
         );
-        if (!res.hasHeader('X-Platform-Splash-Screen')) {
-          res.setHeader('X-Platform-Splash-Screen', 'disabled');
-        }
-        if (!res.hasHeader('X-NH24-Splash-Disabled')) {
-          res.setHeader('X-NH24-Splash-Disabled', 'true');
-        }
-        if (!res.hasHeader('X-NH24-Interstitial-Blocked')) {
-          res.setHeader('X-NH24-Interstitial-Blocked', 'true');
-        }
-        if (!res.hasHeader('X-NH24-Valid-Json')) {
-          res.setHeader('X-NH24-Valid-Json', 'true');
-        }
-        if (!res.hasHeader('X-NH24-Http-Status')) {
-          res.setHeader('X-NH24-Http-Status', String(statusCode));
-        }
-        if (!res.hasHeader('X-NH24-Fast-Api')) {
-          res.setHeader('X-NH24-Fast-Api', 'true');
-        }
-        if (!res.hasHeader('X-NH24-Response-Time-Ms')) {
-          res.setHeader('X-NH24-Response-Time-Ms', String(ms));
-        }
-        if (!res.hasHeader('Server-Timing')) {
-          res.setHeader('Server-Timing', `app;dur=${ms}`);
-        }
+        if (!res.hasHeader('X-NH24-Splash-Disabled')) res.setHeader('X-NH24-Splash-Disabled', 'true');
+        if (!res.hasHeader('X-NH24-Interstitial-Blocked')) res.setHeader('X-NH24-Interstitial-Blocked', 'true');
+        if (!res.hasHeader('X-NH24-Valid-Json')) res.setHeader('X-NH24-Valid-Json', 'true');
+        if (!res.hasHeader('X-NH24-Http-Status')) res.setHeader('X-NH24-Http-Status', String(statusCode));
+        if (!res.hasHeader('X-NH24-Fast-Api')) res.setHeader('X-NH24-Fast-Api', 'true');
+        if (!res.hasHeader('X-NH24-Response-Time-Ms')) res.setHeader('X-NH24-Response-Time-Ms', String(ms));
+        if (!res.hasHeader('Server-Timing')) res.setHeader('Server-Timing', `app;dur=${ms}`);
         if (!res.hasHeader('X-NH24-Payout-Starting-Server')) {
-          res.setHeader(
-            'X-NH24-Payout-Starting-Server',
-            warmupState.listenerBoundAt ? 'live_ready' : 'starting'
-          );
+          res.setHeader('X-NH24-Payout-Starting-Server', warmupState.listenerBoundAt ? 'live_ready' : 'starting');
         }
         if (!res.hasHeader('X-NH24-Fast-Initiate-Endpoint')) {
           res.setHeader('X-NH24-Fast-Initiate-Endpoint', '/api/fast/initiate');
@@ -4500,6 +4553,157 @@ async function startServer() {
       } catch {
         res.status(400).json({ error: 'Malformed Meta webhook JSON payload.' });
       }
+    }
+  );
+
+  // Real Element Pay (elementpay.net) Signed Webhook Listener (HMAC-SHA256 raw JSON verification + replay guard)
+  app.post(
+    '/api/webhooks/elementpay',
+    express.raw({ type: 'application/json' }),
+    async (req: Request, res: Response) => {
+      const epCfg = getElementPayConfig();
+      if (!epCfg.webhookConfigured) {
+        res.status(503).json({
+          error: 'Element Pay webhook secret (ELEMENT_PAY_WEBHOOK_SECRET) is not configured on the server.'
+        });
+        return;
+      }
+
+      const sigHeader = req.headers['x-webhook-signature'];
+      const webhookEventHeader = String(req.headers['x-webhook-event'] || '').trim().toLowerCase();
+      const webhookIdHeader = String(req.headers['x-webhook-id'] || '').trim();
+
+      if (typeof sigHeader !== 'string' || !Buffer.isBuffer(req.body)) {
+        res.status(401).json({ error: 'Missing X-Webhook-Signature header or raw JSON payload.' });
+        return;
+      }
+
+      const verification = verifyElementPayWebhookSignature(req.body, sigHeader, epCfg.webhookSecret);
+      if (!verification.valid) {
+        res.status(401).json({ error: verification.reason || 'Invalid Element Pay webhook signature.' });
+        return;
+      }
+
+      let payload: Record<string, unknown>;
+      try {
+        payload = JSON.parse(req.body.toString('utf8')) as Record<string, unknown>;
+      } catch {
+        res.status(400).json({ error: 'Malformed Element Pay webhook JSON payload.' });
+        return;
+      }
+
+      if (webhookIdHeader && elementPayStore.processedWebhookIds.includes(webhookIdHeader)) {
+        res.status(200).json({ received: true, duplicate: true, webhookId: webhookIdHeader });
+        return;
+      }
+
+      const dataObj =
+        payload.data && typeof payload.data === 'object'
+          ? (payload.data as Record<string, unknown>)
+          : payload;
+      const eventName = (
+        webhookEventHeader ||
+        (typeof payload.event === 'string' ? payload.event : '') ||
+        (typeof dataObj.event === 'string' ? dataObj.event : '')
+      ).toLowerCase();
+      const orderId = String(dataObj.order_id || dataObj.id || payload.order_id || '').trim();
+      const txHash =
+        typeof dataObj.tx_hash === 'string'
+          ? dataObj.tx_hash.trim()
+          : typeof dataObj.transaction_hash === 'string'
+            ? dataObj.transaction_hash.trim()
+            : undefined;
+      const rawStatus = String(dataObj.status || '').trim().toLowerCase();
+
+      await withPayoutLock(async () => {
+        if (webhookIdHeader) {
+          elementPayStore.processedWebhookIds.unshift(webhookIdHeader);
+          if (elementPayStore.processedWebhookIds.length > 400) {
+            elementPayStore.processedWebhookIds.length = 400;
+          }
+        }
+
+        const stored = elementPayStore.orders.find(
+          (o) => (orderId && o.orderId === orderId) || (txHash && o.txHash === txHash)
+        );
+
+        const isSettledEvent =
+          eventName === 'order.settled' ||
+          rawStatus === 'settled' ||
+          rawStatus === 'completed' ||
+          rawStatus === 'paid';
+
+        if (stored) {
+          if (txHash) stored.txHash = txHash;
+          stored.rawStatus = rawStatus || eventName || stored.rawStatus;
+          stored.updatedAt = new Date().toISOString();
+          if (isSettledEvent) {
+            stored.status = 'settled';
+          } else if (eventName === 'order.failed' || rawStatus === 'failed') {
+            stored.status = 'failed';
+          } else if (eventName === 'order.refunded' || rawStatus === 'refunded') {
+            stored.status = 'refunded';
+          } else if (
+            eventName === 'order.pending' ||
+            eventName === 'order.processing' ||
+            rawStatus === 'processing'
+          ) {
+            stored.status = 'processing';
+          }
+        }
+
+        if (isSettledEvent && orderId) {
+          const fx = getAfricaFxRatesFast(true);
+          const fiatObj =
+            dataObj.fiat_payload && typeof dataObj.fiat_payload === 'object'
+              ? (dataObj.fiat_payload as Record<string, unknown>)
+              : dataObj;
+          const amountLocal =
+            stored?.amountLocal ?? (Number(fiatObj.amount_fiat ?? dataObj.amount_fiat ?? 0) || 0);
+          const currency =
+            stored?.currency || String(fiatObj.currency || dataObj.currency || 'KES').toUpperCase();
+          const usdRate = fx.rates[currency] ?? 1;
+          const amountUsd =
+            stored?.amountUsd ??
+            (typeof dataObj.amount_usd === 'number' && dataObj.amount_usd > 0
+              ? Number(dataObj.amount_usd.toFixed(2))
+              : amountLocal > 0 && usdRate > 0
+                ? Number((amountLocal / usdRate).toFixed(2))
+                : 0);
+
+          if (amountUsd > 0 && (!stored || !stored.credited)) {
+            applyVerifiedRealCheckout({
+              externalRef: `elementpay:${orderId}`,
+              paymentReference: txHash || orderId,
+              gatewayProvider: 'element_pay',
+              paymentMethodId: 'element-pay',
+              paymentMethodName: `Element Pay (${stored?.cashoutType || 'PHONE'} · ${epCfg.env.toUpperCase()})`,
+              currencyLocal: currency,
+              amountLocal: amountLocal > 0 ? amountLocal : undefined,
+              planId: stored?.planId || 'custom-contribution',
+              planName: stored?.planName || 'Element Pay Verified Checkout',
+              billingCycle: stored?.billingCycle || 'one-time',
+              amountUsd,
+              customerName: stored?.customerName || 'Element Pay Customer',
+              customerEmail: stored?.customerEmail || domainConfig.contactEmail,
+              accountHint: `${currency} ${amountLocal.toFixed(2)} · Element Pay ${orderId}`,
+              verifiedRealFunds: true,
+              customerKycId: stored?.customerKycId,
+              boostArticleId: stored?.boostArticleId,
+              boostTier: stored?.boostTier,
+              motherAppStoryId: stored?.motherAppStoryId,
+              sponsorDetails: stored?.sponsorDetails
+            });
+            if (stored) {
+              stored.credited = true;
+            }
+          }
+        }
+
+        saveElementPayStore(elementPayStore);
+      });
+
+      res.status(200).json({ received: true, event: eventName || 'processed', orderId: orderId || null });
     }
   );
 
@@ -6010,11 +6214,9 @@ async function startServer() {
   });
 
   // 9e. API: Monetization, Pricing, Africa/Ghana Gateways, Trending Ad Boosts & Sponsored Campaigns
-  app.get('/api/monetization', async (_req: Request, res: Response) => {
-    const [caps, fxRates] = await Promise.all([
-      Promise.resolve(getGatewayCapabilities(getActiveOwnerSolanaAddress())),
-      fetchAfricaFxRates()
-    ]);
+  app.get('/api/monetization', (_req: Request, res: Response) => {
+    const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
+    const fxRates = getAfricaFxRatesFast(true);
     res.json({
       summary: getMonetizationSummaryPayload(),
       plans: MONETIZATION_PLANS,
@@ -6082,7 +6284,7 @@ async function startServer() {
   function applyVerifiedRealCheckout(params: {
     externalRef: string;
     paymentReference: string;
-    gatewayProvider: 'stripe' | 'paypal' | 'solana' | 'ghana_pay' | 'flutterwave' | 'ghana_momo';
+    gatewayProvider: 'stripe' | 'paypal' | 'solana' | 'ghana_pay' | 'flutterwave' | 'ghana_momo' | 'element_pay';
     paymentMethodId: string;
     paymentMethodName: string;
     currencyLocal?: string;
@@ -6292,7 +6494,8 @@ async function startServer() {
           solana: 'solana',
           ghana_pay: 'ghana_pay',
           flutterwave: 'flutterwave',
-          ghana_momo: 'ghana_momo'
+          ghana_momo: 'ghana_momo',
+          element_pay: 'element_pay'
         };
         trendingBoosts.unshift({
           id: `NH24-BST-${Date.now().toString(36).toUpperCase().slice(-5)}`,
@@ -6888,8 +7091,8 @@ async function startServer() {
     });
   });
 
-  app.get('/api/monetization/africa-rates', async (_req: Request, res: Response) => {
-    const fxRates = await fetchAfricaFxRates();
+  app.get('/api/monetization/africa-rates', (_req: Request, res: Response) => {
+    const fxRates = getAfricaFxRatesFast(true);
     const capabilities = getGatewayCapabilities(getActiveOwnerSolanaAddress());
     res.json({
       fxRates,
@@ -7130,7 +7333,7 @@ async function startServer() {
 
   async function buildRealVerifiedSessionPayload() {
     const caps = getGatewayCapabilities(getActiveOwnerSolanaAddress());
-    const fxRates = await fetchAfricaFxRates();
+    const fxRates = getAfricaFxRatesFast(true);
     const b = computeStrictRealBalances();
     const verifiedTransactions = monetizationState.transactions.filter(
       (tx) => tx.verifiedRealFunds === true
@@ -7457,10 +7660,363 @@ async function startServer() {
         return;
       }
 
-      res.status(400).json({ error: 'Unsupported provider. Choose solana, paystack, flutterwave, stripe, or paypal.' });
+      if (provider === 'element_pay') {
+        const fx = await fetchAfricaFxRates();
+        const verifiedEp = await verifyElementPayOrderStatus(cleanRef, fx);
+        if (!verifiedEp.settled) {
+          res.status(402).json({
+            error: `Element Pay order ${verifiedEp.orderId} is currently "${verifiedEp.status}". Settlement confirmation is required before crediting funds.`,
+            status: verifiedEp.status
+          });
+          return;
+        }
+        const stored = elementPayStore.orders.find(
+          (o) => o.orderId === verifiedEp.orderId || (verifiedEp.txHash && o.txHash === verifiedEp.txHash)
+        );
+        const resolvedAmountUsd =
+          verifiedEp.amountUsd > 0
+            ? verifiedEp.amountUsd
+            : stored?.amountUsd && stored.amountUsd > 0
+              ? stored.amountUsd
+              : typeof amountUsd === 'number' && amountUsd > 0
+                ? Number(amountUsd.toFixed(2))
+                : 0;
+        if (resolvedAmountUsd <= 0) {
+          res.status(400).json({ error: 'Unable to determine settled USD amount for Element Pay order.' });
+          return;
+        }
+        const recorded = await withPayoutLock(async () => {
+          const resCheckout = applyVerifiedRealCheckout({
+            externalRef: `elementpay:${verifiedEp.orderId}`,
+            paymentReference: verifiedEp.txHash || verifiedEp.orderId,
+            gatewayProvider: 'element_pay',
+            paymentMethodId: 'element-pay',
+            paymentMethodName: `Element Pay (${caps.elementPayEnv.toUpperCase()})`,
+            currencyLocal: verifiedEp.currency,
+            amountLocal: verifiedEp.amountLocal > 0 ? verifiedEp.amountLocal : undefined,
+            planId: stored?.planId || 'custom-contribution',
+            planName: stored?.planName || 'Verified Element Pay Settlement',
+            billingCycle: stored?.billingCycle || 'one-time',
+            amountUsd: resolvedAmountUsd,
+            customerName: stored?.customerName || 'Element Pay Payer',
+            customerEmail: stored?.customerEmail || domainConfig.contactEmail,
+            accountHint: `${verifiedEp.currency} ${verifiedEp.amountLocal.toFixed(2)} · Element Pay ${verifiedEp.orderId}`,
+            verifiedRealFunds: true,
+            customerKycId: stored?.customerKycId,
+            boostArticleId: stored?.boostArticleId,
+            boostTier: stored?.boostTier,
+            motherAppStoryId: linkedStoryId || stored?.motherAppStoryId,
+            sponsorDetails: stored?.sponsorDetails
+          });
+          if (stored) {
+            stored.status = 'settled';
+            stored.txHash = verifiedEp.txHash || stored.txHash;
+            stored.credited = true;
+            stored.updatedAt = new Date().toISOString();
+            saveElementPayStore(elementPayStore);
+          }
+          return resCheckout;
+        });
+        res.status(201).json({
+          alreadyRecorded: recorded.alreadyRecorded,
+          transaction: recorded.transaction,
+          realSession: await buildRealVerifiedSessionPayload(),
+          summary: getMonetizationSummaryPayload(),
+          recentTransactions: monetizationState.transactions.slice(0, 10),
+          ownerPayouts: await buildOwnerPayoutsPayload(),
+          motherApp: await buildMotherAppSummaryPayload(baseUrl),
+          message: `Element Pay order ${verifiedEp.orderId} verified (${verifiedEp.currency} ${verifiedEp.amountLocal.toFixed(2)} ≈ $${resolvedAmountUsd.toFixed(2)} USD).`
+        });
+        return;
+      }
+
+      res.status(400).json({ error: 'Unsupported provider. Choose solana, paystack, flutterwave, stripe, paypal, or element_pay.' });
     } catch (err: unknown) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Unable to verify external transaction.'
+      });
+    }
+  });
+
+  // 9e-4c. Element Pay (elementpay.net) Tokens, Order Creation & Live Verification
+  app.get('/api/monetization/elementpay/tokens', async (_req: Request, res: Response) => {
+    const cfg = getElementPayConfig();
+    if (!cfg.configured) {
+      res.status(200).json({
+        configured: false,
+        webhookConfigured: cfg.webhookConfigured,
+        env: cfg.env,
+        tokens: [],
+        source: 'unconfigured',
+        error: 'Set ELEMENT_PAY_API_KEY in Settings -> Secrets to load live Element Pay settlement tokens.'
+      });
+      return;
+    }
+    try {
+      const tokenPayload = await fetchElementPayTokens();
+      res.json({
+        ...tokenPayload,
+        webhookConfigured: cfg.webhookConfigured
+      });
+    } catch (err: unknown) {
+      res.status(502).json({
+        configured: true,
+        webhookConfigured: cfg.webhookConfigured,
+        env: cfg.env,
+        tokens: [],
+        error: err instanceof Error ? err.message : 'Failed to fetch Element Pay tokens.'
+      });
+    }
+  });
+
+  app.post('/api/monetization/elementpay/create-order', async (req: Request, res: Response) => {
+    const cfg = getElementPayConfig();
+    if (!cfg.configured) {
+      res.status(503).json({
+        error:
+          'Element Pay is not configured on the server yet. Add ELEMENT_PAY_API_KEY (and ELEMENT_PAY_WEBHOOK_SECRET) in Settings -> Secrets to initiate live orders.'
+      });
+      return;
+    }
+
+    const {
+      planId,
+      billingCycle,
+      customAmountUsd,
+      currency,
+      phoneNumber,
+      cashoutType,
+      userAddress,
+      tokenAddress,
+      customerName,
+      customerEmail,
+      customerKycId,
+      sponsorDetails,
+      boostArticleId,
+      boostTier,
+      motherAppStoryId
+    } = req.body ?? {};
+
+    const plan = MONETIZATION_PLANS.find((p) => p.id === planId);
+    const boostTierCfg = BOOST_TIERS.find((t) => t.id === boostTier);
+    const isTrendingBoost = planId === 'trending-boost';
+    const isCustom = planId === 'custom-contribution' || isTrendingBoost;
+
+    if (!plan && !isCustom) {
+      res.status(400).json({ error: 'Please select a valid monetization plan.' });
+      return;
+    }
+    if (
+      typeof customerName !== 'string' ||
+      customerName.trim().length < 2 ||
+      typeof customerEmail !== 'string' ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail.trim())
+    ) {
+      res.status(400).json({ error: 'Please enter a valid customer name and email address.' });
+      return;
+    }
+    if (typeof phoneNumber !== 'string' || phoneNumber.trim().length < 7) {
+      res.status(400).json({ error: 'Enter a valid mobile money phone number (e.g. +254712345678 or +233557711975).' });
+      return;
+    }
+
+    const cycle: 'monthly' | 'annual' | 'one-time' = isCustom
+      ? 'one-time'
+      : plan!.billingType === 'one-time'
+        ? 'one-time'
+        : billingCycle === 'annual'
+          ? 'annual'
+          : 'monthly';
+
+    const amountUsd =
+      isTrendingBoost && boostTierCfg
+        ? boostTierCfg.budgetUsd
+        : isCustom
+          ? Math.max(1, Number(Number(customAmountUsd || 15).toFixed(2)))
+          : cycle === 'annual'
+            ? plan!.annualPriceUsd
+            : plan!.monthlyPriceUsd;
+
+    const fx = await fetchAfricaFxRates();
+    const targetCurrency = (typeof currency === 'string' && currency.trim() ? currency.trim() : 'KES').toUpperCase();
+    const fxRate = fx.rates[targetCurrency] ?? (targetCurrency === 'KES' ? fx.KES : targetCurrency === 'GHS' ? fx.GHS : 1);
+    const amountLocal = Number((amountUsd * fxRate).toFixed(2));
+    const normalizedCashout: 'PHONE' | 'TILL' | 'PAYBILL' =
+      cashoutType === 'TILL' || cashoutType === 'PAYBILL' ? cashoutType : 'PHONE';
+
+    try {
+      const created = await createElementPayOrder({
+        amountFiat: amountLocal,
+        amountUsd,
+        currency: targetCurrency,
+        phoneNumber: phoneNumber.trim(),
+        cashoutType: normalizedCashout,
+        orderType: 0,
+        userAddress: typeof userAddress === 'string' ? userAddress.trim() : undefined,
+        tokenAddress: typeof tokenAddress === 'string' ? tokenAddress.trim() : undefined
+      });
+
+      const record: ElementPayOrderRecord = {
+        orderId: created.orderId,
+        txHash: created.txHash,
+        status: created.status,
+        orderType: 0,
+        cashoutType: normalizedCashout,
+        phoneNumber: phoneNumber.trim(),
+        currency: targetCurrency,
+        amountLocal,
+        amountUsd,
+        tokenAddress: created.tokenAddress,
+        userAddress: created.userAddress,
+        planId: isTrendingBoost ? 'trending-boost' : isCustom ? 'custom-contribution' : plan!.id,
+        planName:
+          isTrendingBoost && boostTierCfg
+            ? `Ad Boost: ${boostTierCfg.name}`
+            : isCustom
+              ? 'Reader Patron / Sponsor Contribution'
+              : plan!.name,
+        billingCycle: cycle,
+        customerName: customerName.trim(),
+        customerEmail: customerEmail.trim(),
+        customerKycId: typeof customerKycId === 'string' ? customerKycId : undefined,
+        boostArticleId: typeof boostArticleId === 'string' ? boostArticleId : undefined,
+        boostTier: boostTierCfg?.id,
+        motherAppStoryId: typeof motherAppStoryId === 'string' ? motherAppStoryId.trim() : undefined,
+        sponsorDetails:
+          sponsorDetails && typeof sponsorDetails === 'object' ? sponsorDetails : undefined,
+        credited: false,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      };
+
+      elementPayStore.orders.unshift(record);
+      if (elementPayStore.orders.length > 200) {
+        elementPayStore.orders.length = 200;
+      }
+      saveElementPayStore(elementPayStore);
+
+      res.status(201).json({
+        orderId: created.orderId,
+        txHash: created.txHash,
+        status: created.status,
+        env: cfg.env,
+        currency: targetCurrency,
+        amountLocal,
+        amountUsd,
+        userAddress: created.userAddress,
+        tokenAddress: created.tokenAddress,
+        message: `Element Pay order ${created.orderId} submitted (${targetCurrency} ${amountLocal.toFixed(2)} ≈ $${amountUsd.toFixed(2)} USD). Approve prompt on phone or verify settlement.`
+      });
+    } catch (err: unknown) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to create Element Pay order.'
+      });
+    }
+  });
+
+  app.post('/api/monetization/elementpay/verify', async (req: Request, res: Response) => {
+    const cfg = getElementPayConfig();
+    if (!cfg.configured) {
+      res.status(503).json({
+        error: 'ELEMENT_PAY_API_KEY is not configured in Settings -> Secrets.'
+      });
+      return;
+    }
+
+    const { orderId, txHash, motherAppStoryId } = req.body ?? {};
+    const ref =
+      typeof orderId === 'string' && orderId.trim()
+        ? orderId.trim()
+        : typeof txHash === 'string' && txHash.trim()
+          ? txHash.trim()
+          : '';
+    if (!ref) {
+      res.status(400).json({ error: 'Provide an Element Pay orderId or txHash to verify.' });
+      return;
+    }
+
+    try {
+      const fx = await fetchAfricaFxRates();
+      const verified = await verifyElementPayOrderStatus(ref, fx);
+      const stored = elementPayStore.orders.find(
+        (o) => o.orderId === verified.orderId || (verified.txHash && o.txHash === verified.txHash)
+      );
+      if (stored) {
+        stored.status = verified.status;
+        if (verified.txHash) stored.txHash = verified.txHash;
+        stored.rawStatus = verified.rawStatus;
+        stored.updatedAt = new Date().toISOString();
+        saveElementPayStore(elementPayStore);
+      }
+
+      if (!verified.settled) {
+        res.status(200).json({
+          settled: false,
+          status: verified.status,
+          orderId: verified.orderId,
+          txHash: verified.txHash,
+          message: `Element Pay order ${verified.orderId} is currently "${verified.status}". Waiting for mobile settlement.`
+        });
+        return;
+      }
+
+      const settledUsd =
+        verified.amountUsd > 0
+          ? verified.amountUsd
+          : stored?.amountUsd && stored.amountUsd > 0
+            ? stored.amountUsd
+            : 15;
+      const recorded = await withPayoutLock(async () => {
+        const resCheckout = applyVerifiedRealCheckout({
+          externalRef: `elementpay:${verified.orderId}`,
+          paymentReference: verified.txHash || verified.orderId,
+          gatewayProvider: 'element_pay',
+          paymentMethodId: 'element-pay',
+          paymentMethodName: `Element Pay (${cfg.env.toUpperCase()})`,
+          currencyLocal: verified.currency,
+          amountLocal: verified.amountLocal > 0 ? verified.amountLocal : stored?.amountLocal,
+          planId: stored?.planId || 'custom-contribution',
+          planName: stored?.planName || 'Verified Element Pay Settlement',
+          billingCycle: stored?.billingCycle || 'one-time',
+          amountUsd: settledUsd,
+          customerName: stored?.customerName || 'Element Pay Customer',
+          customerEmail: stored?.customerEmail || domainConfig.contactEmail,
+          accountHint: `${verified.currency} ${(verified.amountLocal || stored?.amountLocal || 0).toFixed(2)} · Element Pay ${verified.orderId}`,
+          verifiedRealFunds: true,
+          customerKycId: stored?.customerKycId,
+          boostArticleId: stored?.boostArticleId,
+          boostTier: stored?.boostTier,
+          motherAppStoryId:
+            (typeof motherAppStoryId === 'string' && motherAppStoryId.trim()) ||
+            stored?.motherAppStoryId,
+          sponsorDetails: stored?.sponsorDetails
+        });
+        if (stored) {
+          stored.credited = true;
+          saveElementPayStore(elementPayStore);
+        }
+        return resCheckout;
+      });
+
+      const baseUrl = resolveBaseUrl(req);
+      res.status(200).json({
+        settled: true,
+        alreadyRecorded: recorded.alreadyRecorded,
+        orderId: verified.orderId,
+        txHash: verified.txHash,
+        transaction: recorded.transaction,
+        summary: getMonetizationSummaryPayload(),
+        recentTransactions: monetizationState.transactions.slice(0, 10),
+        sponsoredCampaigns: sponsoredCampaigns.filter((c) => c.active).slice(0, 8),
+        trendingBoosts: trendingBoosts.slice(0, 20),
+        realSession: await buildRealVerifiedSessionPayload(),
+        ownerPayouts: await buildOwnerPayoutsPayload(),
+        motherApp: await buildMotherAppSummaryPayload(baseUrl),
+        message: `Element Pay order ${verified.orderId} settled and verified ($${settledUsd.toFixed(2)} USD).`
+      });
+    } catch (err: unknown) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to verify Element Pay order status.'
       });
     }
   });
@@ -9057,6 +9613,12 @@ async function startServer() {
         res.status(400).json({ error: 'Please select a supported payment method.' });
         return;
       }
+      if (method.id === 'element-pay') {
+        res.status(400).json({
+          error: 'Element Pay orders must be created via /api/monetization/elementpay/create-order and verified upon settlement.'
+        });
+        return;
+      }
       if (
         typeof customerName !== 'string' ||
         customerName.trim().length < 2 ||
@@ -9092,7 +9654,7 @@ async function startServer() {
       const feeQuote = calculateTransactionFeeQuote({
         methodId: method.id,
         amountUsd,
-        fxRates: await fetchAfricaFxRates(),
+        fxRates: getAfricaFxRatesFast(true),
         currencyLocal:
           method.id.startsWith('ghana') || method.id === 'ussd-789' || method.id === 'flutterwave-africa'
             ? 'GHS'
@@ -18690,7 +19252,7 @@ async function startServer() {
     const corridorType: 'domestic' | 'intra_africa' | 'cross_continent' =
       corridorRaw === 'intra_africa' || corridorRaw === 'cross_continent' ? corridorRaw : 'domestic';
 
-    const fxRates = await fetchAfricaFxRates();
+    const fxRates = getAfricaFxRatesFast(true);
     const quote = calculateTransactionFeeQuote({
       methodId,
       amountUsd,

@@ -94,6 +94,7 @@ export interface TrendingAdBoost {
     | 'ghana_pay'
     | 'flutterwave'
     | 'ghana_momo'
+    | 'element_pay'
     | 'solana'
     | 'paypal'
     | 'stripe'
@@ -148,6 +149,7 @@ export interface MonetizationTransaction {
     | 'ghana_pay'
     | 'flutterwave'
     | 'ghana_momo'
+    | 'element_pay'
     | 'in_app_wallet'
     | 'bank_wire';
   verifiedRealFunds?: boolean;
@@ -194,6 +196,9 @@ export interface GatewayCapabilities {
   solanaRpcUrl: string;
   adsensePublisherId: string | null;
   adsTxtConfigured: boolean;
+  elementPayConfigured?: boolean;
+  elementPayWebhookConfigured?: boolean;
+  elementPayEnv?: 'live' | 'sandbox';
   anyFiatGatewayLive: boolean;
   anyRealPaymentRailLive: boolean;
 }
@@ -289,6 +294,26 @@ export function PaymentModal({
   const [solanaSignature, setSolanaSignature] = useState('');
   const [preparingGateway, setPreparingGateway] = useState(false);
 
+  // Element Pay state
+  const [elementPayPhone, setElementPayPhone] = useState('');
+  const [elementPayCurrency, setElementPayCurrency] = useState<'KES' | 'GHS' | 'NGN' | 'UGX' | 'TZS' | 'USD'>('KES');
+  const [elementPayCashoutType, setElementPayCashoutType] = useState<'PHONE' | 'TILL' | 'PAYBILL'>('PHONE');
+  const [elementPayWalletAddress, setElementPayWalletAddress] = useState('');
+  const [elementPayTokenAddress, setElementPayTokenAddress] = useState('');
+  const [elementPayTokens, setElementPayTokens] = useState<
+    Array<{ symbol: string; name: string; address: string; chain?: string }>
+  >([]);
+  const [elementPayOrder, setElementPayOrder] = useState<{
+    orderId: string;
+    txHash?: string;
+    status: string;
+    currency: string;
+    amountLocal: number;
+    amountUsd: number;
+    message: string;
+  } | null>(null);
+  const [verifyingElementPay, setVerifyingElementPay] = useState(false);
+
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<{
@@ -302,6 +327,7 @@ export function PaymentModal({
     setReceipt(null);
     setSolanaQuote(null);
     setSolanaSignature('');
+    setElementPayOrder(null);
     setCustomAmountInput(String(plan.monthlyPriceUsd || 15));
     setSelectedMethodId(checkoutMethods[0]?.id || 'ghana-pay');
     setAfricaCurrency('GHS');
@@ -322,6 +348,26 @@ export function PaymentModal({
   useEffect(() => {
     setError(null);
     setSolanaQuote(null);
+    if (selectedMethodId === 'element-pay' && elementPayTokens.length === 0) {
+      apiFetch('/api/monetization/elementpay/tokens')
+        .then((res) =>
+          safeReadJsonOrNull<{
+            configured?: boolean;
+            tokens?: Array<{ symbol: string; name: string; address: string; chain?: string }>;
+          }>(res)
+        )
+        .then((json) => {
+          if (json && Array.isArray(json.tokens) && json.tokens.length > 0) {
+            setElementPayTokens(json.tokens);
+            if (!elementPayTokenAddress) {
+              setElementPayTokenAddress(json.tokens[0].address);
+            }
+          }
+        })
+        .catch(() => {
+          // Handled cleanly in Element Pay card
+        });
+    }
   }, [selectedMethodId]);
 
   useEffect(() => {
@@ -348,11 +394,13 @@ export function PaymentModal({
   useEffect(() => {
     if (!plan || priceUsd <= 0) return;
     const targetCurrency =
-      selectedMethodId === 'ghana-pay' ||
-      selectedMethodId === 'ghana-momo' ||
-      selectedMethodId === 'ussd-789'
-        ? 'GHS'
-        : africaCurrency;
+      selectedMethodId === 'element-pay'
+        ? elementPayCurrency
+        : selectedMethodId === 'ghana-pay' ||
+            selectedMethodId === 'ghana-momo' ||
+            selectedMethodId === 'ussd-789'
+          ? 'GHS'
+          : africaCurrency;
 
     const controller = new AbortController();
     apiFetch(
@@ -370,7 +418,7 @@ export function PaymentModal({
       });
 
     return () => controller.abort();
-  }, [plan, selectedMethodId, priceUsd, africaCurrency, corridorType]);
+  }, [plan, selectedMethodId, priceUsd, africaCurrency, elementPayCurrency, corridorType]);
 
   if (!plan) return null;
 
@@ -408,7 +456,8 @@ export function PaymentModal({
   const isUssd789Method = selectedMethodId === 'ussd-789';
   const isAppWalletMethod = selectedMethodId === 'newshub-app-wallet';
   const isFlutterwaveMethod = selectedMethodId === 'flutterwave-africa';
-  const isAfricaRail = isGhanaPayMethod || isFlutterwaveMethod || isUssd789Method;
+  const isElementPayMethod = selectedMethodId === 'element-pay';
+  const isAfricaRail = isGhanaPayMethod || isFlutterwaveMethod || isUssd789Method || isElementPayMethod;
   const isBankWireMethod = selectedMethodId === 'bank-wire';
   const isSolanaMethod = selectedMethodId === 'solana';
 
@@ -420,6 +469,7 @@ export function PaymentModal({
     'ussd-789': 'e.g. *789*6# Mobile Number (+233 / International)',
     'newshub-app-wallet': 'e.g. Android APK / Base44 App Wallet ID or Stars Credit',
     'flutterwave-africa': 'e.g. Pan-Africa MoMo / USSD / Verve Card',
+    'element-pay': 'e.g. Element Pay M-Pesa / MTN MoMo (+254712345678)',
     card: 'e.g. Visa ending in 4242',
     paypal: 'e.g. billing@youraccount.com',
     'digital-wallet': 'e.g. Apple Pay / Google Pay Wallet',
@@ -448,6 +498,7 @@ export function PaymentModal({
       if (!customerEmail.trim()) setCustomerEmail(chosen.email);
       if (!ussdMsisdn.trim()) setUssdMsisdn(chosen.phone);
       if (!momoPhone.trim()) setMomoPhone(chosen.phone);
+      if (!elementPayPhone.trim()) setElementPayPhone(chosen.phone);
     }
   };
 
@@ -527,6 +578,54 @@ export function PaymentModal({
     }
 
     if (isGhanaPayMethod) {
+      return;
+    }
+
+    if (isElementPayMethod) {
+      if (elementPayPhone.replace(/[\s()-]/g, '').length < 8) {
+        setError('Enter a valid mobile money phone number for Element Pay (e.g. +254712345678).');
+        return;
+      }
+      setSubmitting(true);
+      try {
+        const res = await apiFetch('/api/monetization/elementpay/create-order', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            planId: plan.id,
+            billingCycle: effectiveCycle,
+            customAmountUsd: priceUsd,
+            currency: elementPayCurrency,
+            phoneNumber: elementPayPhone.trim(),
+            cashoutType: elementPayCashoutType,
+            userAddress: elementPayWalletAddress.trim() || undefined,
+            tokenAddress: elementPayTokenAddress.trim() || undefined,
+            customerName: customerName.trim(),
+            customerEmail: customerEmail.trim(),
+            customerKycId: selectedKycId || undefined,
+            sponsorDetails: sponsorDetailsPayload,
+            boostArticleId: plan.boostArticleId,
+            boostTier: plan.boostTier
+          })
+        });
+        const data = await safeReadJson(res);
+        if (!res.ok) {
+          throw new Error(data.error || 'Element Pay order creation failed.');
+        }
+        setElementPayOrder({
+          orderId: String(data.orderId || ''),
+          txHash: typeof data.txHash === 'string' ? data.txHash : undefined,
+          status: String(data.status || 'submitted'),
+          currency: String(data.currency || elementPayCurrency),
+          amountLocal: Number(data.amountLocal || 0),
+          amountUsd: Number(data.amountUsd || priceUsd),
+          message: String(data.message || 'Element Pay order submitted.')
+        });
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : 'Unable to initiate Element Pay order.');
+      } finally {
+        setSubmitting(false);
+      }
       return;
     }
 
@@ -797,19 +896,21 @@ export function PaymentModal({
                   const methodIsRealReady =
                     method.id === 'solana'
                       ? Boolean(realCapabilities?.solanaTreasuryAddress)
-                      : method.id === 'paypal'
-                        ? Boolean(realCapabilities?.paypalConfigured)
-                        : method.id === 'ghana-pay' || method.id === 'ghana-momo'
-                          ? Boolean(
-                              realCapabilities?.ghanaPayConfigured ||
-                                realCapabilities?.ghanaMomoConfigured ||
-                                realCapabilities?.ghanaPayTreasuryLedgerReady
-                            )
-                          : method.id === 'flutterwave-africa'
-                            ? Boolean(realCapabilities?.flutterwaveConfigured)
-                            : isUssdOpt
-                              ? true
-                              : Boolean(realCapabilities?.stripeConfigured);
+                      : method.id === 'element-pay'
+                        ? Boolean(realCapabilities?.elementPayConfigured)
+                        : method.id === 'paypal'
+                          ? Boolean(realCapabilities?.paypalConfigured)
+                          : method.id === 'ghana-pay' || method.id === 'ghana-momo'
+                            ? Boolean(
+                                realCapabilities?.ghanaPayConfigured ||
+                                  realCapabilities?.ghanaMomoConfigured ||
+                                  realCapabilities?.ghanaPayTreasuryLedgerReady
+                              )
+                            : method.id === 'flutterwave-africa'
+                              ? Boolean(realCapabilities?.flutterwaveConfigured)
+                              : isUssdOpt
+                                ? true
+                                : Boolean(realCapabilities?.stripeConfigured);
 
                   return (
                     <button
@@ -842,15 +943,19 @@ export function PaymentModal({
                           ? '3rd Option · In-App ($0 Fee)'
                           : isUssdOpt
                             ? '*789# Shortcode Ready (0.75%)'
-                            : method.id === 'ghana-pay' || method.id === 'ghana-momo'
-                              ? 'GhanaPay & MTN MoMo (0.5%)'
-                              : method.id === 'bank-wire'
-                                ? methodIsRealReady
-                                  ? 'Live Wire Ready (0.8%)'
-                                  : 'Wire Ledger (0.8% Fee)'
-                                : methodIsRealReady
-                                  ? 'Live Gateway Ready'
-                                  : 'Gateway Key Required'}
+                            : method.id === 'element-pay'
+                              ? methodIsRealReady
+                                ? `Element Pay ${realCapabilities?.elementPayEnv === 'sandbox' ? 'Sandbox' : 'Live'} (1.5%)`
+                                : 'Element Pay Key Required'
+                              : method.id === 'ghana-pay' || method.id === 'ghana-momo'
+                                ? 'GhanaPay & MTN MoMo (0.5%)'
+                                : method.id === 'bank-wire'
+                                  ? methodIsRealReady
+                                    ? 'Live Wire Ready (0.8%)'
+                                    : 'Wire Ledger (0.8% Fee)'
+                                  : methodIsRealReady
+                                    ? 'Live Gateway Ready'
+                                    : 'Gateway Key Required'}
                       </span>
                     </button>
                   );
@@ -1051,6 +1156,176 @@ export function PaymentModal({
               </div>
             )}
 
+            {/* Element Pay Third-Party Mobile Money & Stablecoin Checkout Rail */}
+            {isElementPayMethod && (
+              <div className="p-4 bg-[#F0FDF4] dark:bg-[#0E2416] border border-[#BBF7D0] dark:border-[#166534] rounded-md space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-[#14532D] dark:text-[#86EFAC] flex items-center gap-1.5">
+                    <Smartphone className="w-4 h-4" />
+                    <span>Element Pay Live API (Mobile Money &amp; USDC Settlement)</span>
+                  </span>
+                  <span className="font-mono text-[11px] font-semibold text-[#14532D] dark:text-[#86EFAC]">
+                    {realCapabilities?.elementPayConfigured
+                      ? `Connected · ${realCapabilities.elementPayEnv === 'sandbox' ? 'SANDBOX' : 'LIVE'}`
+                      : 'ELEMENT_PAY_API_KEY needed'}
+                  </span>
+                </div>
+                {!realCapabilities?.elementPayConfigured && (
+                  <p className="text-[11px] text-[#92400E] dark:text-[#FBBF24] bg-[#FEF3C7] dark:bg-[#291F0E] border border-[#FDE68A] dark:border-[#78350F] px-3 py-2 rounded-sm">
+                    Add <strong>ELEMENT_PAY_API_KEY</strong> and <strong>ELEMENT_PAY_WEBHOOK_SECRET</strong> in Settings → Secrets to authorize real live Element Pay orders.
+                  </p>
+                )}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label htmlFor="ep-phone" className="block text-[11px] font-medium text-[#14532D] dark:text-[#BBF7D0] mb-1">
+                      Mobile Money Phone *
+                    </label>
+                    <input
+                      id="ep-phone"
+                      type="tel"
+                      value={elementPayPhone}
+                      onChange={(e) => setElementPayPhone(e.target.value)}
+                      placeholder="+254712345678"
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-[#10100F] border border-[#BBF7D0] dark:border-[#166534] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="ep-currency" className="block text-[11px] font-medium text-[#14532D] dark:text-[#BBF7D0] mb-1">
+                      Fiat Currency
+                    </label>
+                    <select
+                      id="ep-currency"
+                      value={elementPayCurrency}
+                      onChange={(e) =>
+                        setElementPayCurrency(
+                          e.target.value as 'KES' | 'GHS' | 'NGN' | 'UGX' | 'TZS' | 'USD'
+                        )
+                      }
+                      className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-[#10100F] border border-[#BBF7D0] dark:border-[#166534] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                    >
+                      <option value="KES">KES (Kenyan Shilling)</option>
+                      <option value="GHS">GHS (Ghana Cedi)</option>
+                      <option value="NGN">NGN (Nigerian Naira)</option>
+                      <option value="UGX">UGX (Ugandan Shilling)</option>
+                      <option value="TZS">TZS (Tanzanian Shilling)</option>
+                      <option value="USD">USD (US Dollar)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="ep-cashout-type" className="block text-[11px] font-medium text-[#14532D] dark:text-[#BBF7D0] mb-1">
+                      Channel Type
+                    </label>
+                    <select
+                      id="ep-cashout-type"
+                      value={elementPayCashoutType}
+                      onChange={(e) =>
+                        setElementPayCashoutType(e.target.value as 'PHONE' | 'TILL' | 'PAYBILL')
+                      }
+                      className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-[#10100F] border border-[#BBF7D0] dark:border-[#166534] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                    >
+                      <option value="PHONE">PHONE (M-Pesa / MoMo)</option>
+                      <option value="TILL">TILL (Buy Goods)</option>
+                      <option value="PAYBILL">PAYBILL</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="ep-wallet" className="block text-[11px] font-medium text-[#14532D] dark:text-[#BBF7D0] mb-1">
+                      Settlement EVM Wallet (0x..., optional if default set)
+                    </label>
+                    <input
+                      id="ep-wallet"
+                      type="text"
+                      value={elementPayWalletAddress}
+                      onChange={(e) => setElementPayWalletAddress(e.target.value)}
+                      placeholder="0x..."
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-[#10100F] border border-[#BBF7D0] dark:border-[#166534] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="ep-token" className="block text-[11px] font-medium text-[#14532D] dark:text-[#BBF7D0] mb-1">
+                      Settlement Token Address {elementPayTokens.length > 0 ? `(${elementPayTokens.length} loaded)` : '(optional)'}
+                    </label>
+                    {elementPayTokens.length > 0 ? (
+                      <select
+                        id="ep-token"
+                        value={elementPayTokenAddress}
+                        onChange={(e) => setElementPayTokenAddress(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-[#10100F] border border-[#BBF7D0] dark:border-[#166534] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                      >
+                        {elementPayTokens.map((t) => (
+                          <option key={t.address} value={t.address}>
+                            {t.symbol} {t.chain ? `(${t.chain})` : ''} — {t.address.slice(0, 8)}…
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        id="ep-token"
+                        type="text"
+                        value={elementPayTokenAddress}
+                        onChange={(e) => setElementPayTokenAddress(e.target.value)}
+                        placeholder="0x... (USDC / USDT token contract)"
+                        className="w-full px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-[#10100F] border border-[#BBF7D0] dark:border-[#166534] rounded-sm text-[#141413] dark:text-[#F5F3EE]"
+                      />
+                    )}
+                  </div>
+                </div>
+                {elementPayOrder && (
+                  <div className="p-3 bg-white dark:bg-[#10100F] border border-[#BBF7D0] dark:border-[#166534] rounded-sm space-y-2">
+                    <p className="font-semibold text-[#14532D] dark:text-[#86EFAC]">
+                      Pending Order: <span className="font-mono">{elementPayOrder.orderId}</span> · Status: {elementPayOrder.status}
+                    </p>
+                    <p className="text-[11px] text-[#44403C] dark:text-[#D6D3CD]">{elementPayOrder.message}</p>
+                    <button
+                      type="button"
+                      disabled={verifyingElementPay}
+                      onClick={async () => {
+                        setError(null);
+                        setVerifyingElementPay(true);
+                        try {
+                          const vRes = await apiFetch('/api/monetization/elementpay/verify', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ orderId: elementPayOrder.orderId })
+                          });
+                          const vData = await safeReadJson(vRes);
+                          if (!vRes.ok) {
+                            throw new Error(vData.error || 'Unable to check Element Pay order status.');
+                          }
+                          if (!vData.settled) {
+                            setElementPayOrder((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    status: String(vData.status || prev.status),
+                                    message: String(vData.message || prev.message)
+                                  }
+                                : prev
+                            );
+                            return;
+                          }
+                          setReceipt({
+                            transaction: vData.transaction as MonetizationTransaction,
+                            message: String(vData.message || 'Element Pay order settled.')
+                          });
+                          onSuccess(vData as Parameters<typeof onSuccess>[0]);
+                        } catch (err: unknown) {
+                          setError(err instanceof Error ? err.message : 'Element Pay status verification failed.');
+                        } finally {
+                          setVerifyingElementPay(false);
+                        }
+                      }}
+                      className="px-3.5 py-1.5 text-xs font-semibold text-white bg-[#14532D] hover:bg-[#166534] rounded-sm disabled:opacity-50"
+                    >
+                      {verifyingElementPay ? 'Verifying on Element Pay…' : 'Check & Verify Element Pay Settlement'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* 3rd Payment Option: News Hub 24+ App Wallet */}
             {isAppWalletMethod && (
               <div className="p-4 bg-[#F0FDF4] dark:bg-[#0E2416] border border-[#BBF7D0] dark:border-[#166534] rounded-md space-y-2 text-xs">
@@ -1209,15 +1484,17 @@ export function PaymentModal({
                     <span>
                       {isUssd789Method
                         ? '*789# Universal Shortcode Rail'
-                        : isAppWalletMethod
-                          ? 'News Hub 24+ App Wallet'
-                          : isFlutterwaveMethod
-                            ? 'Flutterwave Africa · Zero-API Verifiable Ledger'
-                            : canUseSolanaLive
-                              ? 'Solana Mainnet RPC Verified'
-                              : isBankWireMethod
-                                ? 'Bank Wire · Zero-API Verifiable Ledger'
-                                : `${selectedMethod?.name || 'Direct Rail'} · Zero-API Verifiable Ledger`}
+                        : isElementPayMethod
+                          ? 'Element Pay · Signed Webhook & API Verified'
+                          : isAppWalletMethod
+                            ? 'News Hub 24+ App Wallet'
+                            : isFlutterwaveMethod
+                              ? 'Flutterwave Africa · Zero-API Verifiable Ledger'
+                              : canUseSolanaLive
+                                ? 'Solana Mainnet RPC Verified'
+                                : isBankWireMethod
+                                  ? 'Bank Wire · Zero-API Verifiable Ledger'
+                                  : `${selectedMethod?.name || 'Direct Rail'} · Zero-API Verifiable Ledger`}
                     </span>
                   </span>
                   <div className="flex items-center gap-2.5">
@@ -1231,18 +1508,22 @@ export function PaymentModal({
                     {!canUseSolanaLive && (
                       <button
                         type="submit"
-                        disabled={submitting}
+                        disabled={submitting || (isElementPayMethod && !realCapabilities?.elementPayConfigured)}
                         className="px-5 py-2 text-xs font-semibold text-white rounded-md disabled:opacity-50 transition-colors bg-[#14532D] hover:bg-[#166534]"
                       >
                         {submitting
                           ? 'Processing…'
-                          : isUssd789Method
-                            ? `Authorize *789# Pay ($${priceUsd} · GH₵ ${(priceUsd * fxRates.GHS).toFixed(2)})`
-                            : isAppWalletMethod
-                              ? `Pay $${priceUsd} via App Wallet`
-                              : isFlutterwaveMethod
-                                ? `Pay ${localSymbol} ${localAmount.toFixed(2)} via ${selectedMethod?.name || 'Africa Rail'}`
-                                : `Pay $${priceUsd} via ${selectedMethod?.name || 'Direct Ledger'}`}
+                          : isElementPayMethod
+                            ? elementPayOrder
+                              ? `Resubmit Element Pay Order ($${priceUsd})`
+                              : `Initiate Element Pay Order ($${priceUsd})`
+                            : isUssd789Method
+                              ? `Authorize *789# Pay ($${priceUsd} · GH₵ ${(priceUsd * fxRates.GHS).toFixed(2)})`
+                              : isAppWalletMethod
+                                ? `Pay $${priceUsd} via App Wallet`
+                                : isFlutterwaveMethod
+                                  ? `Pay ${localSymbol} ${localAmount.toFixed(2)} via ${selectedMethod?.name || 'Africa Rail'}`
+                                  : `Pay $${priceUsd} via ${selectedMethod?.name || 'Direct Ledger'}`}
                       </button>
                     )}
                   </div>

@@ -17,19 +17,14 @@ import {
   X
 } from 'lucide-react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { AccountAuthPage, type AccountAuthMode } from './components/AccountAuthPage';
-import { StarterWebsitePage } from './components/StarterWebsitePage';
-import { ArticleModal } from './components/ArticleModal';
-import { AuthorProfileDrawer, type SelectedAuthorTarget } from './components/AuthorProfileDrawer';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import type { AccountAuthMode } from './components/AccountAuthPage';
 import { BreakingNewsBanner } from './components/BreakingNewsBanner';
 import { EditorialImage } from './components/EditorialImage';
 import { FollowerAlertsSection } from './components/FollowerAlertsSection';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { PublicCommercialPortal, type PublicCommercialData } from './components/PublicCommercialPortal';
-import { ReelPlayerModal, type ActiveCommercialSlot } from './components/ReelPlayerModal';
-import { AiNewsroomModal } from './updates-folder/AiNewsroomModal';
-import { ApkInspectionModal } from './updates-folder/ApkInspectionModal';
+import type { ActiveCommercialSlot } from './components/ReelPlayerModal';
 import type {
   CommunitySnapshotResponse,
   DeployStatusResponse,
@@ -40,11 +35,9 @@ import type {
   ContinentalRankedStory,
   TargetContinent
 } from './updates-folder/ContinentalNetworkSection';
-import { ConfidentialTipBotModal } from './updates-folder/ConfidentialTipBotModal';
-import {
-  CreatorNotificationCenter,
-  type CreatorNotificationItem,
-  type NotificationsStateResponse
+import type {
+  CreatorNotificationItem,
+  NotificationsStateResponse
 } from './updates-folder/CreatorNotificationCenter';
 import type {
   ApkInfoState,
@@ -55,32 +48,73 @@ import type { EmailAlertsOverview } from './updates-folder/FollowerEmailAlertsSe
 import type { MonetizationStateResponse, PayoutConfig } from './updates-folder/MonetizationSection';
 import type { DomainConfigResponse, DomainConfigState } from './updates-folder/OfficialDomainSection';
 import type { OwnerPayoutsResponse, RewardsSummaryResponse } from './updates-folder/OwnerWithdrawalSection';
-import {
-  PaymentModal,
-  type MonetizationPlan,
-  type MonetizationSummary,
-  type MonetizationTransaction,
-  type SponsoredCampaign,
-  type TrendingAdBoost
+import type {
+  MonetizationPlan,
+  MonetizationSummary,
+  MonetizationTransaction,
+  SponsoredCampaign,
+  TrendingAdBoost
 } from './updates-folder/PaymentModal';
 import type { AnalyticsResponse } from './updates-folder/PerformanceDashboardSection';
 import type {
   ConnectedVideoPlatform,
   PlatformThresholdsResponse
 } from './updates-folder/PlatformThresholdSection';
-import { PublishStoryModal } from './updates-folder/PublishStoryModal';
 import type { SearchVisibilityAuditResponse } from './updates-folder/SearchVisibilityDiagnostics';
 import type { AutoUpdateStatusResponse } from './updates-folder/AutoUpdateSystemSection';
-import { SeoInspectorModal } from './updates-folder/SeoInspectorModal';
-import { DEFAULT_GLOBAL_SEO_SETTINGS, SeoSettingsModal } from './updates-folder/SeoSettingsModal';
-import { UpdatesFolderHub } from './updates-folder/UpdatesFolderHub';
 import type { CreatorProfileDashboardResponse } from './updates-folder/CreatorProfileDashboardSection';
-import { UploadVideoModal } from './updates-folder/UploadVideoModal';
 import type {
   RevenueChannel,
   RevenueEngineResponse,
   RevenueEventItem
 } from './updates-folder/VideoReelsHubSection';
+
+const AccountAuthPage = lazy(() =>
+  import('./components/AccountAuthPage').then((m) => ({ default: m.AccountAuthPage }))
+);
+const StarterWebsitePage = lazy(() =>
+  import('./components/StarterWebsitePage').then((m) => ({ default: m.StarterWebsitePage }))
+);
+const ArticleModal = lazy(() =>
+  import('./components/ArticleModal').then((m) => ({ default: m.ArticleModal }))
+);
+const AuthorProfileDrawer = lazy(() =>
+  import('./components/AuthorProfileDrawer').then((m) => ({ default: m.AuthorProfileDrawer }))
+);
+const ReelPlayerModal = lazy(() =>
+  import('./components/ReelPlayerModal').then((m) => ({ default: m.ReelPlayerModal }))
+);
+const UpdatesFolderHub = lazy(() =>
+  import('./updates-folder/UpdatesFolderHub').then((m) => ({ default: m.UpdatesFolderHub }))
+);
+const PaymentModal = lazy(() =>
+  import('./updates-folder/PaymentModal').then((m) => ({ default: m.PaymentModal }))
+);
+const PublishStoryModal = lazy(() =>
+  import('./updates-folder/PublishStoryModal').then((m) => ({ default: m.PublishStoryModal }))
+);
+const AiNewsroomModal = lazy(() =>
+  import('./updates-folder/AiNewsroomModal').then((m) => ({ default: m.AiNewsroomModal }))
+);
+const ApkInspectionModal = lazy(() =>
+  import('./updates-folder/ApkInspectionModal').then((m) => ({ default: m.ApkInspectionModal }))
+);
+const ConfidentialTipBotModal = lazy(() =>
+  import('./updates-folder/ConfidentialTipBotModal').then((m) => ({ default: m.ConfidentialTipBotModal }))
+);
+const CreatorNotificationCenter = lazy(() =>
+  import('./updates-folder/CreatorNotificationCenter').then((m) => ({ default: m.CreatorNotificationCenter }))
+);
+const SeoInspectorModal = lazy(() =>
+  import('./updates-folder/SeoInspectorModal').then((m) => ({ default: m.SeoInspectorModal }))
+);
+const SeoSettingsModal = lazy(() =>
+  import('./updates-folder/SeoSettingsModal').then((m) => ({ default: m.SeoSettingsModal }))
+);
+const UploadVideoModal = lazy(() =>
+  import('./updates-folder/UploadVideoModal').then((m) => ({ default: m.UploadVideoModal }))
+);
+type SelectedAuthorTarget = { name: string; role: string; bureau: string };
 import { calculateEstimatedReadTime } from './utils/readingTime';
 import {
   auth,
@@ -94,6 +128,19 @@ import {
   syncPostReactionToFirestore,
   type GlobalSeoSettings
 } from './lib/firebase';
+
+const DEFAULT_GLOBAL_SEO_SETTINGS: GlobalSeoSettings = {
+  title: 'News Hub 24+ – Global Breaking News & World Wire',
+  description:
+    'Independent 24/7 global breaking news, investigations, video reels, and regional feeds across Africa, Europe, America, and Asia on newshub24plus.com.',
+  news_keywords:
+    'newshub24plus.com, News Hub 24+, Ghana News, Africa News, Europe News, America News, Asia News, breaking news, investigative journalism, video reels, Android APK',
+  author: 'News Hub 24+ Editorial Desk (newshub24plus.com)',
+  ogTitle: 'News Hub 24+ – Global Breaking News & World Wire',
+  ogDescription:
+    'Independent 24/7 global breaking news, investigations, video reels, and regional feeds across Africa, Europe, America, and Asia on newshub24plus.com.',
+  canonicalUrl: 'https://www.newshub24plus.com'
+};
 import {
   apiFetch,
   getServerWakeState,
@@ -526,39 +573,37 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [liveToastNotification]);
 
+  const secondaryDataLoadedRef = useRef<boolean>(false);
+
   useEffect(() => {
+    if (!authReady || !firebaseUser) return;
     let cancelled = false;
     let es: EventSource | null = null;
 
-    apiFetch('/api/notifications')
-      .then((res) => (res.ok ? safeReadJsonOrNull<NotificationsStateResponse>(res) : null))
-      .then((data: NotificationsStateResponse | null) => {
-        if (!cancelled && data) setNotificationsState(data);
-      })
-      .catch(() => {
-        // Ignore non-fatal initial load error
-      });
-
-    const stopKeepWarm = startClientKeepWarmHeartbeat(45_000);
+    const stopKeepWarm = startClientKeepWarmHeartbeat(60_000);
     const stopWakeSub = subscribeServerWakeState((next) => {
       if (!cancelled) setServerWakeState(next);
     });
 
-    if (typeof EventSource === 'undefined') {
-      return () => {
-        cancelled = true;
-        stopKeepWarm();
-        stopWakeSub();
-      };
-    }
+    const connectTimer = window.setTimeout(() => {
+      if (cancelled) return;
+      apiFetch('/api/notifications')
+        .then((res) => (res.ok ? safeReadJsonOrNull<NotificationsStateResponse>(res) : null))
+        .then((data: NotificationsStateResponse | null) => {
+          if (!cancelled && data) setNotificationsState(data);
+        })
+        .catch(() => {
+          // Ignore non-fatal initial load error
+        });
 
-    void waitForLiveServerJsonReady(25_000).then((wake) => {
-      if (cancelled || !wake.ready) return;
-      es = new EventSource('/api/notifications/stream');
+      if (typeof EventSource === 'undefined') return;
+      void waitForLiveServerJsonReady(25_000).then((wake) => {
+        if (cancelled || !wake.ready) return;
+        es = new EventSource('/api/notifications/stream');
 
-      es.onopen = () => {
-        setSseConnected(true);
-      };
+        es.onopen = () => {
+          setSseConnected(true);
+        };
 
       es.addEventListener('init', (event) => {
         try {
@@ -640,16 +685,18 @@ export default function App() {
       es.onerror = () => {
         setSseConnected(false);
       };
-    });
+      });
+    }, 900);
 
     return () => {
       cancelled = true;
+      window.clearTimeout(connectTimer);
       stopKeepWarm();
       stopWakeSub();
       es?.close();
       setSseConnected(false);
     };
-  }, []);
+  }, [authReady, firebaseUser]);
 
   const handleMarkNotificationRead = useCallback(async (id: string, read: boolean) => {
     const res = await apiFetch(`/api/notifications/${encodeURIComponent(id)}/read`, {
@@ -1029,11 +1076,17 @@ export default function App() {
         : `${window.location.origin}${window.location.pathname}`
     );
 
+    if (!authReady || !firebaseUser) {
+      return;
+    }
+
+    // Tier 1: Critical front-page fetches (loaded immediately so above-the-fold UI renders without contention)
     apiFetch('/api/articles')
       .then((res) => (res.ok ? safeReadJson<{ articles?: NewsArticle[] }>(res) : Promise.reject(new Error('Failed to load articles'))))
       .then((data: { articles?: NewsArticle[] }) => {
         if (Array.isArray(data.articles) && data.articles.length > 0) {
           setArticles(data.articles);
+          setFrontPageDbInfo((prev) => ({ ...prev, count: data.articles!.length }));
           if (storySlug) {
             const matchedFromApi = data.articles.find((a) => a.slug === storySlug);
             if (matchedFromApi) {
@@ -1046,35 +1099,14 @@ export default function App() {
         // Keep static initial articles fallback
       });
 
-    apiFetch('/api/apk-info')
-      .then((res) => (res.ok ? safeReadJson<ApkInfoResponse>(res) : Promise.reject(new Error('Failed to load APK info'))))
-      .then((data: ApkInfoResponse) => {
-        setApkInfo(data);
-        setApkInfoLoading(false);
+    apiFetch('/api/domain-config')
+      .then((res) => (res.ok ? safeReadJson<DomainConfigResponse>(res) : Promise.reject(new Error('Failed to load domain config'))))
+      .then((data: DomainConfigResponse) => {
+        setDomainConfig(data);
       })
       .catch(() => {
-        setApkInfoLoading(false);
+        // Ignore non-fatal fetch error
       });
-
-    apiFetch('/api/search-index-status')
-      .then((res) => (res.ok ? safeReadJson<SearchIndexStatusResponse>(res) : Promise.reject(new Error('Failed to load index status'))))
-      .then((data: SearchIndexStatusResponse) => {
-        setSearchStatus(data);
-      })
-      .catch(() => {
-        // Keep static fallback rendering cleanly
-      });
-
-    apiFetch('/api/base44-link')
-      .then((res) => (res.ok ? safeReadJson<Base44LinkResponse>(res) : Promise.reject(new Error('Failed to load Base44 link'))))
-      .then((data: Base44LinkResponse) => {
-        setBase44Link(data);
-      })
-      .catch(() => {
-        // Keep fallback
-      });
-
-    refreshAnalytics();
 
     apiFetch('/api/monetization')
       .then((res) => (res.ok ? safeReadJson<MonetizationStateResponse>(res) : Promise.reject(new Error('Failed to load monetization state'))))
@@ -1085,53 +1117,8 @@ export default function App() {
         // Ignore non-fatal fetch error
       });
 
-    apiFetch('/api/revenue-engine')
-      .then((res) => (res.ok ? safeReadJson<RevenueEngineResponse>(res) : Promise.reject(new Error('Failed to load revenue engine'))))
-      .then((data: RevenueEngineResponse) => {
-        setRevenueEngine(data);
-      })
-      .catch(() => {
-        // Ignore non-fatal fetch error
-      });
-
-    apiFetch('/api/platform-thresholds')
-      .then((res) => (res.ok ? safeReadJson<PlatformThresholdsResponse>(res) : Promise.reject(new Error('Failed to load platform thresholds'))))
-      .then((data: PlatformThresholdsResponse) => {
-        setPlatformThresholds(data);
-      })
-      .catch(() => {
-        // Ignore non-fatal fetch error
-      });
-
-    apiFetch('/api/domain-config')
-      .then((res) => (res.ok ? safeReadJson<DomainConfigResponse>(res) : Promise.reject(new Error('Failed to load domain config'))))
-      .then((data: DomainConfigResponse) => {
-        setDomainConfig(data);
-      })
-      .catch(() => {
-        // Ignore non-fatal fetch error
-      });
-
-    refreshOwnerPayouts();
-    refreshRewardsSummary();
-    refreshEmailAlertsOverview();
-    refreshCreatorProfile();
     void refreshCommercialPublic();
-    void refreshSearchVisibilityAudit();
-    void refreshCommunityState();
-    void refreshContinentalNetwork();
-    void refreshDeployStatus();
 
-    apiFetch('/api/auto-update/status')
-      .then((res) => (res.ok ? safeReadJsonOrNull<AutoUpdateStatusResponse>(res) : null))
-      .then((data: AutoUpdateStatusResponse | null) => {
-        if (data?.currentRelease) setAutoUpdateStatus(data);
-      })
-      .catch(() => {
-        // Ignore non-fatal auto-update fetch error
-      });
-
-    // Load Dynamic Global SEO Settings (Server + Firestore override if present)
     apiFetch('/api/seo-settings')
       .then((res) => (res.ok ? safeReadJsonOrNull<{ settings?: GlobalSeoSettings }>(res) : null))
       .then((data: { settings?: GlobalSeoSettings } | null) => {
@@ -1143,37 +1130,116 @@ export default function App() {
         // Keep defaults
       });
 
-    void loadSeoSettingsFromFirestore()
-      .then((fsSeo) => {
-        if (fsSeo && fsSeo.title) {
-          setSeoSettings(fsSeo);
-        }
-      })
-      .catch(() => {
-        // Firestore read fallback silently ignored
-      });
+    const loadSecondaryAndDashboardData = () => {
+      if (secondaryDataLoadedRef.current) return;
+      secondaryDataLoadedRef.current = true;
 
-    // Load Front-Page Updates Database summary (Express + Firestore)
-    apiFetch('/api/frontpage-updates')
-      .then((res) => (res.ok ? safeReadJsonOrNull<{ count?: number }>(res) : null))
-      .then((data: { count?: number } | null) => {
-        if (typeof data?.count === 'number') {
-          setFrontPageDbInfo((prev) => ({ ...prev, count: data.count! }));
-        }
-      })
-      .catch(() => {
-        // Keep article array count
-      });
+      apiFetch('/api/revenue-engine')
+        .then((res) => (res.ok ? safeReadJson<RevenueEngineResponse>(res) : Promise.reject(new Error('Failed to load revenue engine'))))
+        .then((data: RevenueEngineResponse) => {
+          setRevenueEngine(data);
+        })
+        .catch(() => {
+          // Ignore non-fatal fetch error
+        });
 
-    void loadFrontPageUpdatesFromFirestore()
-      .then((fsUpdates) => {
-        if (Array.isArray(fsUpdates) && fsUpdates.length > 0) {
-          setFrontPageDbInfo((prev) => ({ ...prev, firestoreCount: fsUpdates.length }));
-        }
-      })
-      .catch(() => {
-        // Firestore collection not yet seeded
-      });
+      refreshAnalytics();
+      refreshEmailAlertsOverview();
+      refreshCreatorProfile();
+      refreshOwnerPayouts();
+      refreshRewardsSummary();
+      void refreshCommunityState();
+      void refreshContinentalNetwork();
+
+      apiFetch('/api/apk-info')
+        .then((res) => (res.ok ? safeReadJson<ApkInfoResponse>(res) : Promise.reject(new Error('Failed to load APK info'))))
+        .then((data: ApkInfoResponse) => {
+          setApkInfo(data);
+          setApkInfoLoading(false);
+        })
+        .catch(() => {
+          setApkInfoLoading(false);
+        });
+
+      apiFetch('/api/search-index-status')
+        .then((res) => (res.ok ? safeReadJson<SearchIndexStatusResponse>(res) : Promise.reject(new Error('Failed to load index status'))))
+        .then((data: SearchIndexStatusResponse) => {
+          setSearchStatus(data);
+        })
+        .catch(() => {
+          // Keep static fallback rendering cleanly
+        });
+
+      apiFetch('/api/base44-link')
+        .then((res) => (res.ok ? safeReadJson<Base44LinkResponse>(res) : Promise.reject(new Error('Failed to load Base44 link'))))
+        .then((data: Base44LinkResponse) => {
+          setBase44Link(data);
+        })
+        .catch(() => {
+          // Keep fallback
+        });
+
+      apiFetch('/api/platform-thresholds')
+        .then((res) => (res.ok ? safeReadJson<PlatformThresholdsResponse>(res) : Promise.reject(new Error('Failed to load platform thresholds'))))
+        .then((data: PlatformThresholdsResponse) => {
+          setPlatformThresholds(data);
+        })
+        .catch(() => {
+          // Ignore non-fatal fetch error
+        });
+
+      void refreshSearchVisibilityAudit();
+      void refreshDeployStatus();
+
+      apiFetch('/api/auto-update/status')
+        .then((res) => (res.ok ? safeReadJsonOrNull<AutoUpdateStatusResponse>(res) : null))
+        .then((data: AutoUpdateStatusResponse | null) => {
+          if (data?.currentRelease) setAutoUpdateStatus(data);
+        })
+        .catch(() => {
+          // Ignore non-fatal auto-update fetch error
+        });
+
+      void loadSeoSettingsFromFirestore()
+        .then((fsSeo) => {
+          if (fsSeo && fsSeo.title) {
+            setSeoSettings(fsSeo);
+          }
+        })
+        .catch(() => {
+          // Firestore read fallback silently ignored
+        });
+
+      void loadFrontPageUpdatesFromFirestore()
+        .then((fsUpdates) => {
+          if (Array.isArray(fsUpdates) && fsUpdates.length > 0) {
+            setFrontPageDbInfo((prev) => ({ ...prev, firestoreCount: fsUpdates.length }));
+          }
+        })
+        .catch(() => {
+          // Firestore collection not yet seeded
+        });
+    };
+
+    let cleanupIdle: (() => void) | undefined;
+    const winWithIdle = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (activeView === 'updates') {
+      loadSecondaryAndDashboardData();
+    } else if (typeof winWithIdle.requestIdleCallback === 'function') {
+      const idleId = winWithIdle.requestIdleCallback(
+        () => loadSecondaryAndDashboardData(),
+        { timeout: 1200 }
+      );
+      cleanupIdle = () => {
+        winWithIdle.cancelIdleCallback?.(idleId);
+      };
+    } else {
+      const timerId = window.setTimeout(loadSecondaryAndDashboardData, 650);
+      cleanupIdle = () => window.clearTimeout(timerId);
+    }
 
     const urlParams = new URLSearchParams(window.location.search);
     const commercialOrderId = urlParams.get('commercial_order');
@@ -1348,7 +1414,11 @@ export default function App() {
           window.history.replaceState({}, '', cleanUrl.toString());
         });
     }
+    return cleanupIdle;
   }, [
+    authReady,
+    firebaseUser,
+    activeView,
     refreshCommercialPublic,
     refreshCommunityState,
     refreshContinentalNetwork,
@@ -2210,20 +2280,28 @@ export default function App() {
         </header>
 
         <main className="flex-1">
-          <AccountAuthPage
-            user={null}
-            authReady={authReady}
-            initialMode={accountMode === 'signup' ? 'signup' : accountMode === 'logout' ? 'logout' : 'login'}
-            primaryDomain={domainConfig?.config.primaryDomain ?? 'newshub24plus.com'}
-            requireAuthGate={true}
-            externalLoggedOutReceipt={lastLoggedOutReceipt}
-            onLoggedOut={(receipt) => setLastLoggedOutReceipt(receipt)}
-            onBackToStories={() => {}}
-            onOpenUpdatesWallet={() => {}}
-            onModeChanged={(nextMode) => {
-              setAccountMode(nextMode);
-            }}
-          />
+          <Suspense
+            fallback={
+              <div className="max-w-md mx-auto px-4 py-16 text-center text-xs text-[#57534E] dark:text-[#A8A29E]">
+                Loading sign-in portal…
+              </div>
+            }
+          >
+            <AccountAuthPage
+              user={null}
+              authReady={authReady}
+              initialMode={accountMode === 'signup' ? 'signup' : accountMode === 'logout' ? 'logout' : 'login'}
+              primaryDomain={domainConfig?.config.primaryDomain ?? 'newshub24plus.com'}
+              requireAuthGate={true}
+              externalLoggedOutReceipt={lastLoggedOutReceipt}
+              onLoggedOut={(receipt) => setLastLoggedOutReceipt(receipt)}
+              onBackToStories={() => {}}
+              onOpenUpdatesWallet={() => {}}
+              onModeChanged={(nextMode) => {
+                setAccountMode(nextMode);
+              }}
+            />
+          </Suspense>
         </main>
 
         <OfflineIndicator />
@@ -2625,30 +2703,53 @@ export default function App() {
 
       <main>
         {activeView === 'account' ? (
-          <AccountAuthPage
-            user={firebaseUser}
-            authReady={authReady}
-            initialMode={accountMode}
-            primaryDomain={domainConfig?.config.primaryDomain ?? 'newshub24plus.com'}
-            externalLoggedOutReceipt={lastLoggedOutReceipt}
-            onLoggedOut={(receipt) => setLastLoggedOutReceipt(receipt)}
-            onBackToStories={() => openStoriesFrontPage()}
-            onOpenUpdatesWallet={() => openUpdatesFolder('creator-profile')}
-            onModeChanged={(nextMode) => {
-              setAccountMode(nextMode);
-              if (typeof window !== 'undefined') {
-                const url = new URL(window.location.href);
-                url.searchParams.set('view', 'account');
-                url.searchParams.set('mode', nextMode);
-                url.hash = `#${nextMode}`;
-                window.history.replaceState({}, '', url.toString());
-              }
-            }}
-          />
+          <Suspense
+            fallback={
+              <div className="max-w-3xl mx-auto px-4 py-12 text-xs text-[#57534E] dark:text-[#A8A29E]">
+                Loading account portal…
+              </div>
+            }
+          >
+            <AccountAuthPage
+              user={firebaseUser}
+              authReady={authReady}
+              initialMode={accountMode}
+              primaryDomain={domainConfig?.config.primaryDomain ?? 'newshub24plus.com'}
+              externalLoggedOutReceipt={lastLoggedOutReceipt}
+              onLoggedOut={(receipt) => setLastLoggedOutReceipt(receipt)}
+              onBackToStories={() => openStoriesFrontPage()}
+              onOpenUpdatesWallet={() => openUpdatesFolder('creator-profile')}
+              onModeChanged={(nextMode) => {
+                setAccountMode(nextMode);
+                if (typeof window !== 'undefined') {
+                  const url = new URL(window.location.href);
+                  url.searchParams.set('view', 'account');
+                  url.searchParams.set('mode', nextMode);
+                  url.hash = `#${nextMode}`;
+                  window.history.replaceState({}, '', url.toString());
+                }
+              }}
+            />
+          </Suspense>
         ) : activeView === 'starter' ? (
-          <StarterWebsitePage onBackToStories={() => openStoriesFrontPage()} />
+          <Suspense
+            fallback={
+              <div className="max-w-5xl mx-auto px-4 py-12 text-xs text-[#57534E] dark:text-[#A8A29E]">
+                Loading Express Starter…
+              </div>
+            }
+          >
+            <StarterWebsitePage onBackToStories={() => openStoriesFrontPage()} />
+          </Suspense>
         ) : activeView === 'updates' ? (
-          <UpdatesFolderHub
+          <Suspense
+            fallback={
+              <div className="max-w-7xl mx-auto px-4 sm:px-8 py-12 text-xs text-[#57534E] dark:text-[#A8A29E]">
+                Loading Updates Folder &amp; Dashboards…
+              </div>
+            }
+          >
+            <UpdatesFolderHub
             onBackToStories={() => openStoriesFrontPage()}
             targetHash={pendingUpdatesHash}
             articles={articles}
@@ -2756,6 +2857,7 @@ export default function App() {
             formReceipt={formReceipt}
             onPressSubmit={handlePressSubmit}
           />
+          </Suspense>
         ) : (
           <>
         {/* SECTION 1: BROADSHEET FRONT PAGE STORIES */}
@@ -3488,147 +3590,197 @@ export default function App() {
       </footer>
 
       {/* Reader Modal */}
-      <ArticleModal
-        article={activeArticle}
-        onClose={closeArticle}
-        isSaved={activeArticle ? savedArticleIds.includes(activeArticle.id) : false}
-        onToggleSave={toggleSaveArticle}
-        onSelectAuthor={(name, role, bureau) => setSelectedAuthor({ name, role, bureau })}
-        onReadingEngage={handleReadingEngage}
-        reactionTally={activeArticle ? communityState?.reactionsByArticle[activeArticle.id] : undefined}
-        onReact={handleReactToArticle}
-        onSyndicateAcrossPlatforms={handleSyndicateArticleAcrossPlatforms}
-        onEmailAlertSubscribed={refreshEmailAlertsOverview}
-        articleReel={
-          activeArticle
-            ? reelsByArticleId.get(activeArticle.id) ?? buildArticleReel(activeArticle, 0)
-            : undefined
-        }
-        onWatchReel={openReelPlayer}
-      />
+      {activeArticle && (
+        <Suspense fallback={null}>
+          <ArticleModal
+            article={activeArticle}
+            onClose={closeArticle}
+            isSaved={savedArticleIds.includes(activeArticle.id)}
+            onToggleSave={toggleSaveArticle}
+            onSelectAuthor={(name, role, bureau) =>
+              setSelectedAuthor({
+                name,
+                role: role || 'Correspondent',
+                bureau: bureau || 'Global Desk'
+              })
+            }
+            onReadingEngage={handleReadingEngage}
+            reactionTally={communityState?.reactionsByArticle[activeArticle.id]}
+            onReact={handleReactToArticle}
+            onSyndicateAcrossPlatforms={handleSyndicateArticleAcrossPlatforms}
+            onEmailAlertSubscribed={refreshEmailAlertsOverview}
+            articleReel={reelsByArticleId.get(activeArticle.id) ?? buildArticleReel(activeArticle, 0)}
+            onWatchReel={openReelPlayer}
+          />
+        </Suspense>
+      )}
 
       {/* Story Reel Player Modal (Beneath & Above 1m up to 2m Max + Pre-Roll/Mid-Roll Commercials) */}
-      <ReelPlayerModal
-        reel={activeReelPlayer?.reel ?? null}
-        article={activeReelPlayer?.article}
-        activeCommercial={activeReelCommercial}
-        onClose={() => setActiveReelPlayer(null)}
-        onReadArticle={(art) => {
-          setActiveReelPlayer(null);
-          openArticle(art);
-        }}
-        onBookCommercial={() => {
-          setActiveReelPlayer(null);
-          openStoriesFrontPage('business-model');
-        }}
-        onCommercialMetered={() => {
-          void refreshCommercialPublic();
-          refreshOwnerPayouts();
-          refreshCreatorProfile();
-          apiFetch('/api/revenue-engine')
-            .then((r) => (r.ok ? safeReadJsonOrNull<RevenueEngineResponse>(r) : null))
-            .then((d: RevenueEngineResponse | null) => {
-              if (d) setRevenueEngine(d);
-            })
-            .catch(() => {});
-        }}
-      />
+      {activeReelPlayer && (
+        <Suspense fallback={null}>
+          <ReelPlayerModal
+            reel={activeReelPlayer.reel}
+            article={activeReelPlayer.article}
+            activeCommercial={activeReelCommercial}
+            onClose={() => setActiveReelPlayer(null)}
+            onReadArticle={(art) => {
+              setActiveReelPlayer(null);
+              openArticle(art);
+            }}
+            onBookCommercial={() => {
+              setActiveReelPlayer(null);
+              openStoriesFrontPage('business-model');
+            }}
+            onCommercialMetered={() => {
+              void refreshCommercialPublic();
+              refreshOwnerPayouts();
+              refreshCreatorProfile();
+              apiFetch('/api/revenue-engine')
+                .then((r) => (r.ok ? safeReadJsonOrNull<RevenueEngineResponse>(r) : null))
+                .then((d: RevenueEngineResponse | null) => {
+                  if (d) setRevenueEngine(d);
+                })
+                .catch(() => {});
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Editorial Author Profile Side-View Drawer */}
-      <AuthorProfileDrawer
-        target={selectedAuthor}
-        articles={articles}
-        onClose={() => setSelectedAuthor(null)}
-        onSelectArticle={openArticle}
-      />
+      {selectedAuthor && (
+        <Suspense fallback={null}>
+          <AuthorProfileDrawer
+            target={selectedAuthor}
+            articles={articles}
+            onClose={() => setSelectedAuthor(null)}
+            onSelectArticle={openArticle}
+          />
+        </Suspense>
+      )}
 
       {/* Publish New Story Modal */}
-      <PublishStoryModal
-        isOpen={publishModalOpen}
-        defaultCategory={selectedCategory === 'Saved' ? 'All' : selectedCategory}
-        onClose={() => setPublishModalOpen(false)}
-        onPublished={handleStoryPublished}
-      />
+      {publishModalOpen && (
+        <Suspense fallback={null}>
+          <PublishStoryModal
+            isOpen={publishModalOpen}
+            defaultCategory={selectedCategory === 'Saved' ? 'All' : selectedCategory}
+            onClose={() => setPublishModalOpen(false)}
+            onPublished={handleStoryPublished}
+          />
+        </Suspense>
+      )}
 
       {/* AI Trending Newsroom Desk Modal (World, Europe & Asia) */}
-      <AiNewsroomModal
-        isOpen={aiNewsroomOpen}
-        defaultCatalog={selectedCategory === 'Saved' ? 'All' : selectedCategory}
-        onClose={() => setAiNewsroomOpen(false)}
-        onArticlesPublished={handleAiArticlesPublished}
-        onOpenArticleById={(articleId) => {
-          const found = articles.find((a) => a.id === articleId);
-          if (found) {
-            setAiNewsroomOpen(false);
-            openArticle(found);
-          }
-        }}
-      />
+      {aiNewsroomOpen && (
+        <Suspense fallback={null}>
+          <AiNewsroomModal
+            isOpen={aiNewsroomOpen}
+            defaultCatalog={selectedCategory === 'Saved' ? 'All' : selectedCategory}
+            onClose={() => setAiNewsroomOpen(false)}
+            onArticlesPublished={handleAiArticlesPublished}
+            onOpenArticleById={(articleId) => {
+              const found = articles.find((a) => a.id === articleId);
+              if (found) {
+                setAiNewsroomOpen(false);
+                openArticle(found);
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* APK Inspection & Changelog Modal */}
-      <ApkInspectionModal
-        isOpen={apkInspectionModalOpen}
-        onClose={() => setApkInspectionModalOpen(false)}
-        apkInfo={apkInfo}
-        manifestFiles={APK_MANIFEST_FILES}
-        releaseHistory={APK_RELEASE_HISTORY}
-        onDownloadClick={handleApkDownloadClick}
-      />
+      {apkInspectionModalOpen && (
+        <Suspense fallback={null}>
+          <ApkInspectionModal
+            isOpen={apkInspectionModalOpen}
+            onClose={() => setApkInspectionModalOpen(false)}
+            apkInfo={apkInfo}
+            manifestFiles={APK_MANIFEST_FILES}
+            releaseHistory={APK_RELEASE_HISTORY}
+            onDownloadClick={handleApkDownloadClick}
+          />
+        </Suspense>
+      )}
 
       {/* Live SEO / Crawler Payload Inspector */}
-      <SeoInspectorModal
-        endpointPath={inspectorTarget?.path || null}
-        label={inspectorTarget?.label || ''}
-        onClose={() => setInspectorTarget(null)}
-      />
+      {inspectorTarget && (
+        <Suspense fallback={null}>
+          <SeoInspectorModal
+            endpointPath={inspectorTarget.path}
+            label={inspectorTarget.label}
+            onClose={() => setInspectorTarget(null)}
+          />
+        </Suspense>
+      )}
 
       {/* Dynamic Global SEO Meta Tags Settings Modal */}
-      <SeoSettingsModal
-        isOpen={seoSettingsModalOpen}
-        initialSettings={seoSettings}
-        onClose={() => setSeoSettingsModalOpen(false)}
-        onSaved={(nextSettings) => {
-          setSeoSettings(nextSettings);
-        }}
-      />
+      {seoSettingsModalOpen && (
+        <Suspense fallback={null}>
+          <SeoSettingsModal
+            isOpen={seoSettingsModalOpen}
+            initialSettings={seoSettings}
+            onClose={() => setSeoSettingsModalOpen(false)}
+            onSaved={(nextSettings) => {
+              setSeoSettings(nextSettings);
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Monetization Checkout & Payment Methods Modal */}
-      <PaymentModal
-        plan={checkoutTarget?.plan || null}
-        billingCycle={checkoutTarget?.cycle || 'monthly'}
-        paymentMethods={monetization?.paymentMethods || []}
-        realCapabilities={monetization?.realCapabilities || null}
-        africaFxRates={monetization?.fxRates || null}
-        onClose={() => setCheckoutTarget(null)}
-        onSuccess={handleCheckoutSuccess}
-      />
+      {checkoutTarget?.plan && (
+        <Suspense fallback={null}>
+          <PaymentModal
+            plan={checkoutTarget.plan}
+            billingCycle={checkoutTarget.cycle || 'monthly'}
+            paymentMethods={monetization?.paymentMethods || []}
+            realCapabilities={monetization?.realCapabilities || null}
+            africaFxRates={monetization?.fxRates || null}
+            onClose={() => setCheckoutTarget(null)}
+            onSuccess={handleCheckoutSuccess}
+          />
+        </Suspense>
+      )}
 
       {/* Unlimited-Size Video Upload Modal */}
-      <UploadVideoModal
-        isOpen={uploadVideoModalOpen}
-        onClose={() => setUploadVideoModalOpen(false)}
-        onUploaded={handleVideoUploaded}
-      />
+      {uploadVideoModalOpen && (
+        <Suspense fallback={null}>
+          <UploadVideoModal
+            isOpen={uploadVideoModalOpen}
+            onClose={() => setUploadVideoModalOpen(false)}
+            onUploaded={handleVideoUploaded}
+          />
+        </Suspense>
+      )}
 
       {/* Anonymous Confidential Tip & High-Profile Case Chatbot Modal */}
-      <ConfidentialTipBotModal
-        isOpen={tipBotOpen}
-        onClose={() => setTipBotOpen(false)}
-      />
+      {tipBotOpen && (
+        <Suspense fallback={null}>
+          <ConfidentialTipBotModal
+            isOpen={tipBotOpen}
+            onClose={() => setTipBotOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* Creator Revenue Milestones & Withdrawal Alert Center */}
-      <CreatorNotificationCenter
-        isOpen={notificationCenterOpen}
-        onClose={() => setNotificationCenterOpen(false)}
-        state={notificationsState}
-        sseConnected={sseConnected}
-        browserNotifyEnabled={browserNotifyEnabled}
-        onToggleBrowserNotify={handleToggleBrowserNotify}
-        onMarkRead={handleMarkNotificationRead}
-        onMarkAllRead={handleMarkAllNotificationsRead}
-        onClearRead={handleClearReadNotifications}
-        onSaveSettings={handleSaveNotificationSettings}
-      />
+      {notificationCenterOpen && (
+        <Suspense fallback={null}>
+          <CreatorNotificationCenter
+            isOpen={notificationCenterOpen}
+            onClose={() => setNotificationCenterOpen(false)}
+            state={notificationsState}
+            sseConnected={sseConnected}
+            browserNotifyEnabled={browserNotifyEnabled}
+            onToggleBrowserNotify={handleToggleBrowserNotify}
+            onMarkRead={handleMarkNotificationRead}
+            onMarkAllRead={handleMarkAllNotificationsRead}
+            onClearRead={handleClearReadNotifications}
+            onSaveSettings={handleSaveNotificationSettings}
+          />
+        </Suspense>
+      )}
 
       {/* Live Incoming Revenue Milestone / Withdrawal Toast Alert (Updates Folder only) */}
       {activeView === 'updates' && liveToastNotification && (
